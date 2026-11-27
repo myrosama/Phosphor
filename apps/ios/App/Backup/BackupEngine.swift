@@ -298,7 +298,6 @@ final class BackupEngine {
     /// Ein Objekt des Laufs sichern und zählen. true = Lauf anhalten (pausiert/abgebrochen).
     private func backupOne(_ lid: String) async -> Bool {
         guard let a = PHAsset.fetchAssets(withLocalIdentifiers: [lid], options: nil).firstObject else { return false }
-        let api = ImmichClient.shared
         let name = PHAssetResource.assetResources(for: a).first?.originalFilename ?? ""
         current = name
         uploading[lid] = 0
@@ -329,7 +328,6 @@ final class BackupEngine {
         guard let main = res.first(where: { $0.type == mainType }) else { throw BackupError.noOriginal }
         // Vor dem Import liegt alles schon auf dem Server: nie aus iCloud nachladen, nur Lokales prüfen.
         let allowNetwork = importCutoff.map { (a.creationDate ?? .distantPast) >= $0 } ?? true
-        let api = ImmichClient.shared
 
         // Live Photo: zuerst das Video, damit das Foto darauf zeigen kann.
         var liveID: String?

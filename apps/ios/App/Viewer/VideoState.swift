@@ -245,7 +245,7 @@ final class VideoState {
             out.append("asset: \(d.originalMimeType ?? "?"), \(size), \((d.duration?.value ?? 0) / 1000) s, thumbhash \(d.thumbhash == nil ? "missing" : "ok")")
         }
         out.append("")
-        var probes: [(String, URL?)] = [("thumbnail", api.thumbnailURL(asset.id, .thumbnail)), ("preview", api.thumbnailURL(asset.id, .preview)),
+        let probes: [(String, URL?)] = [("thumbnail", api.thumbnailURL(asset.id, .thumbnail)), ("preview", api.thumbnailURL(asset.id, .preview)),
                                         ("playback", try? api.url("assets/\(asset.id)/video/playback")), ("original", api.originalURL(asset.id))]
         for (name, url) in probes {
             guard let url else { continue }

@@ -56,10 +56,10 @@ struct BucketColumns: Decodable {
     /// nil when a column's length differs from `id`'s (a worker bug must not crash the app on every launch).
     func assets() -> [Asset]? {
         let n = id.count
-        let lengths = [isImage.count, isFavorite.count, fileCreatedAt.count, ratio.count, livePhotoVideoId.count,
-                       localOffsetHours?.count, duration?.count, city?.count, country?.count, thumbhash?.count,
-                       createdAt?.count, ownerId?.count, visibility?.count].compactMap { $0 }
-        guard lengths.allSatisfy({ $0 == n }) else { return nil }
+        let required: [Int] = [isImage.count, isFavorite.count, fileCreatedAt.count, ratio.count, livePhotoVideoId.count]
+        let optional: [Int?] = [localOffsetHours?.count, duration?.count, city?.count, country?.count,
+                                thumbhash?.count, createdAt?.count, ownerId?.count, visibility?.count]
+        guard required.allSatisfy({ $0 == n }), optional.allSatisfy({ $0 == nil || $0 == n }) else { return nil }
         return id.indices.map { i in
             ImageCache.shared.setHash(id[i], thumbhash?[i] ?? nil, video: !isImage[i])
             let utc = DateParsing.wallClock(fileCreatedAt[i]) ?? .distantPast
