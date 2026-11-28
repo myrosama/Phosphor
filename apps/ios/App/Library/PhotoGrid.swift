@@ -42,7 +42,7 @@ final class GridController {
             v.contentOffset.y = min(maxY, max(-v.contentInset.top, f.midY - v.bounds.height / 2))
             v.layoutIfNeeded()
         }
-        return f.offsetBy(dx: 0, dy: -v.contentOffset.y)
+        return v.convert(f, to: nil)   // window coordinates, like the viewer's cover
     }
 }
 

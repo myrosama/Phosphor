@@ -18,9 +18,20 @@ struct ViewerView: View {
     /// Wischen nach unten zum Schließen: Versatz des Fotos (eigene Geste, siehe ViewerDismissGesture)
     @State private var drag: CGSize = .zero
     private var dragProgress: CGFloat { min(1, max(0, drag.height / 400)) }
-    @Environment(\.dismiss) private var dismiss
+    /// The photo flying between its tile and the screen (opening, closing); nil = the pages show.
+    /// Not the system zoom transition: that grew the whole black page out of the tile and cut back to the grid.
+    @State private var flight: Flight?
+    /// How black the background is: 0 = the library behind shows through (the cover is clear)
+    @State private var backdrop: CGFloat = 0
+    /// The photo is in place: the pages show (under a flight that is about to go, so the swap shows nothing)
+    @State private var landed = false
+    /// The bars may show: they fade in while the photo flies in (like Apple), out as soon as it flies back
+    @State private var bars = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(TimelineStore.self) private var timeline
     @Environment(AppModel.self) private var app
+
+    private struct Flight { let id: String; var rect: CGRect; var opacity: CGFloat = 1 }
 
     init(assets: [Asset], start: Int) {
         _assets = State(initialValue: assets)
@@ -32,7 +43,7 @@ struct ViewerView: View {
 
     var body: some View {
         ZStack {
-            Color.black.opacity(1 - dragProgress).ignoresSafeArea()
+            Color.black.opacity(backdrop * (1 - dragProgress)).ignoresSafeArea()
             TabView(selection: $selection) {
                 ForEach(assets) { a in
                     Page(asset: a, isCurrent: a.id == selection, chrome: $chrome, video: video,
@@ -45,12 +56,23 @@ struct ViewerView: View {
             // wie in Fotos: nur das Foto folgt dem Finger und wird kleiner, Leisten und Hintergrund blenden aus
             .scaleEffect(1 - dragProgress * 0.3)
             .offset(drag)
+            .opacity(landed ? 1 : 0)
             .background(ViewerDismissGesture(changed: { drag = $0 }, ended: { t, v in
-                if t.height > 110 || (t.height > 40 && v.y > 900) { dismiss() }
+                if t.height > 110 || (t.height > 40 && v.y > 900) { close(velocity: v) }
                 else { withAnimation(.spring(duration: 0.3)) { drag = .zero } }
             }))
 
-            if chrome, drag == .zero, let a = current {
+            if let f = flight {
+                AssetThumb(id: f.id, size: .preview)
+                    .frame(width: f.rect.width, height: f.rect.height)
+                    .position(x: f.rect.midX, y: f.rect.midY)
+                    .opacity(f.opacity)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .ignoresSafeArea()
+                    .allowsHitTesting(false)
+            }
+
+            if chrome, drag == .zero, bars, let a = current {
                 VStack {
                     topBar(a)
                     if a.isLivePhoto && a.isImage { liveMenu(a).frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 18) }
@@ -68,23 +90,24 @@ struct ViewerView: View {
                 .transition(.opacity)
             }
         }
+        .allowsHitTesting(landed && flight == nil)
         .statusBarHidden(!chrome)
         .onChange(of: selection, initial: true) { _, id in
-            app.zoomID = id   // beim Schließen zur gerade gezeigten Kachel zurückzoomen
             if stripScrubbing { video.stop(); return }
             settled(id)
         }
         // Während ein Video läuft, blenden sich die Leisten nach kurzer Zeit aus; angehalten kommen sie zurück
-        .task(id: "\(video.playing)\(chrome)") {
-            if video.playing, chrome {
+        .task(id: "\(video.playing)\(video.waiting)\(chrome)") {
+            // only once it really plays: a video stuck loading at 0:00 hid its bars and looked frozen
+            if video.playing, !video.waiting, chrome {
                 try? await Task.sleep(for: .seconds(2.5))
-                if video.playing, !Task.isCancelled { withAnimation(.easeInOut(duration: 0.25)) { chrome = false } }
+                if video.playing, !video.waiting, !Task.isCancelled { withAnimation(.easeInOut(duration: 0.25)) { chrome = false } }
             }
         }
         .onChange(of: video.playing) { _, p in if !p { withAnimation(.easeInOut(duration: 0.2)) { chrome = true } } }
         .onDisappear { video.stop(); Orientation.set(.portrait) }
         // Quer drehen nur in der Einzelansicht selbst – Bearbeiten, Info und Teilen bleiben im Hochformat
-        .onAppear { Orientation.set(.allButUpsideDown); ViewerZoom.zoomed = false }
+        .onAppear { Orientation.set(.allButUpsideDown); ViewerZoom.zoomed = false; flyIn() }
         .onChange(of: showInfo || sheet != nil, initial: true) { _, busy in
             Orientation.set(busy ? .portrait : .allButUpsideDown)
         }
@@ -104,16 +127,78 @@ struct ViewerView: View {
         }
     }
 
+    /// The window the cover fills; tile frames come in its coordinates.
+    private var screen: CGRect {
+        UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first?.bounds ?? .zero
+    }
+
+    /// Where the photo sits unzoomed: fitted into the screen, centred (as `ZoomScrollView` lays it out).
+    private func fitted(_ a: Asset) -> CGRect { screen.fitting(ratio: a.ratio) }
+
+    /// Open: the photo grows out of its tile while the black fades in, then the pages take over.
+    private func flyIn() {
+        guard let a = current else { return }
+        guard !reduceMotion, let from = app.tileFrame?(a.id) else {
+            withAnimation(.easeOut(duration: 0.2)) { backdrop = 1; landed = true; bars = true }
+            return
+        }
+        flight = Flight(id: a.id, rect: from)
+        // one frame at the tile first, then the flight
+        DispatchQueue.main.async {
+            withAnimation(.spring(duration: 0.4, bounce: 0.1)) {
+                flight?.rect = fitted(a); backdrop = 1; bars = true
+            } completion: {
+                // pages first (drawn under the photo), then the photo goes: same place, same picture
+                landed = true
+                DispatchQueue.main.async { flight = nil }
+            }
+        }
+    }
+
+    /// Close: the photo flies from where it is (dragged, shrunk) back into its tile, which the grid scrolls into view;
+    /// with no tile it shrinks a little and fades. A flick's speed carries into the spring.
+    private func close(velocity: CGPoint = .zero) {
+        guard flight == nil else { return }
+        guard let a = current, screen != .zero else { finish(); return }
+        let s = 1 - dragProgress * 0.3
+        let fit = fitted(a)
+        let from = CGRect(x: screen.midX + drag.width - fit.width * s / 2, y: screen.midY + drag.height - fit.height * s / 2,
+                          width: fit.width * s, height: fit.height * s)
+        video.stop()
+        flight = Flight(id: a.id, rect: from); landed = false; bars = false
+        guard !reduceMotion, let to = app.tileFrame?(a.id) else {
+            withAnimation(.easeOut(duration: 0.22)) {
+                flight?.rect = from.insetBy(dx: from.width * 0.06, dy: from.height * 0.06); flight?.opacity = 0; backdrop = 0
+            } completion: { finish() }
+            return
+        }
+        let dx = to.midX - from.midX, dy = to.midY - from.midY, d = max(1, hypot(dx, dy))
+        let toward = (velocity.x * dx + velocity.y * dy) / d / d    // share of the way per second
+        withAnimation(.interpolatingSpring(duration: 0.36, bounce: 0.08, initialVelocity: min(8, max(0, toward)))) {
+            flight?.rect = to; backdrop = 0
+        } completion: { finish() }
+    }
+
+    /// The cover goes without an animation of its own: the photo already sits on its tile.
+    private func finish() {
+        var t = Transaction(); t.disablesAnimations = true
+        withTransaction(t) { app.viewer = nil }
+    }
+
     /// Foto steht (nicht nur vorbeigewischt): merken, Video starten (wie Apple sofort), sonst anhalten.
     private func settled(_ id: String) {
         guard !id.isEmpty else { return }
         RecentStore.add(id, to: .recentlyViewed)
+        // the neighbours' previews before the swipe, not after it
+        if let i = assets.firstIndex(where: { $0.id == id }) {
+            ThumbPrefetcher.shared.prefetch([i + 1, i - 1, i + 2].filter(assets.indices.contains).map { assets[$0].id }, size: .preview)
+        }
         if let a = current, a.isVideo, !Connectivity.shared.serverOffline { video.attach(a); video.play() } else { video.stop() }
     }
 
     private func topBar(_ a: Asset) -> some View {
         HStack {
-            Button { dismiss() } label: {
+            Button { close() } label: {
                 Image(systemName: "chevron.left").font(.system(size: 19, weight: .semibold))
                     .foregroundStyle(.white).frame(width: 46, height: 46).contentShape(.rect)
             }
@@ -259,7 +344,7 @@ struct ViewerView: View {
     private func removeLocal(_ a: Asset) {
         guard let i = assets.firstIndex(where: { $0.id == a.id }) else { return }
         assets.remove(at: i)
-        if assets.isEmpty { dismiss(); return }
+        if assets.isEmpty { finish(); return }
         selection = assets[min(i, assets.count - 1)].id
     }
 }
@@ -362,7 +447,8 @@ private struct ZoomableImage: View {
             try? await Task.sleep(for: .seconds(3))
             if vitality != nil { withAnimation(.easeOut(duration: 0.3)) { vitality = nil } }
         }
-        .task(id: "\(analysis != nil)\(app.alwaysOriginal || scale > 1.01)") {
+        // the offline flag in the id: back online, the original is asked for again
+        .task(id: "\(analysis != nil)\(app.alwaysOriginal || scale > 1.01)\(Connectivity.shared.serverOffline)") {
             // nur das gerade gezeigte Foto, kurz verzögert (beim schnellen Wischen nichts laden);
             // „Original immer anzeigen“ aus → erst beim Hineinzoomen (Immichs Vorschau ist ohne HDR)
             guard analysis != nil, full == nil, app.alwaysOriginal || scale > 1.01 else { return }
@@ -419,7 +505,10 @@ private struct VideoPage: View {
         ZStack {
             AssetThumb(id: asset.id, size: .preview).aspectRatio(asset.ratio, contentMode: .fit)
             if video.id == asset.id, video.unplayable { UnplayableVideoNote() }
-            else if video.id == asset.id, let p = video.player { PlayerSurface(player: p) }
+            else if video.id == asset.id, let p = video.player {
+                PlayerSurface(player: p)
+                if video.waiting { ProgressView().controlSize(.large).tint(.white) }
+            }
             else if Connectivity.shared.serverOffline {
                 VStack(spacing: 10) {
                     Image(systemName: "play.slash.fill").font(.system(size: 40))
@@ -727,6 +816,15 @@ private struct InfoSheet: View {
 }
 
 extension String { var nonEmpty: String? { isEmpty ? nil : self } }
+
+extension CGRect {
+    /// The largest rect of this width/height `ratio` inside this one, centred.
+    func fitting(ratio: CGFloat) -> CGRect {
+        let r = max(0.05, ratio)
+        let size = width / max(1, height) > r ? CGSize(width: height * r, height: height) : CGSize(width: width, height: width / r)
+        return CGRect(x: midX - size.width / 2, y: midY - size.height / 2, width: size.width, height: size.height)
+    }
+}
 
 /// Woher ein Foto stammt – aus dem Dateinamen, wie ihn Apps beim Speichern vergeben (Apple: „Gespeichert aus …“).
 enum Provenance {

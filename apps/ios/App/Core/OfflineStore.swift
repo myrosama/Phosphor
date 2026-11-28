@@ -136,6 +136,8 @@ final class Connectivity {
             Task { @MainActor in
                 Connectivity.shared.onWiFi = wifi
                 if p.status != .satisfied { Connectivity.shared.serverOffline = true }
+                // back on a network: one cheap request decides, instead of waiting for the next thumbnail
+                else if Connectivity.shared.serverOffline { Task { _ = try? await ImmichClient.shared.me() } }
                 OfflineSync.shared.kick()
             }
         }
@@ -146,7 +148,9 @@ final class Connectivity {
         let offline: Bool
         if let e = error as? URLError {
             switch e.code {
-            case .notConnectedToInternet, .cannotConnectToHost, .cannotFindHost, .timedOut, .networkConnectionLost, .dnsLookupFailed,
+            // not .timedOut / .networkConnectionLost: one slow or dropped request (a busy worker, a 5G handoff) said
+            // "offline" for the whole app, and originals and videos stopped loading
+            case .notConnectedToInternet, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed,
                  .secureConnectionFailed, .internationalRoamingOff, .dataNotAllowed: offline = true
             default: return
             }

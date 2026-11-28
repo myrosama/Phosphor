@@ -4,7 +4,6 @@ struct RootView: View {
     @State private var backupConsent = false
     @Environment(AppModel.self) private var app
     @Environment(TimelineStore.self) private var timeline
-    @Namespace private var zoom
     @Environment(\.scenePhase) private var phase
 
     var body: some View {
@@ -17,7 +16,6 @@ struct RootView: View {
                 case .collections: CollectionsView()
                 }
             }
-            .environment(\.zoomNamespace, zoom)
             if app.tab == .library { BottomBlur() }
             Group {
                 if app.selecting { SelectionBar() } else { BottomBar() }
@@ -75,7 +73,8 @@ struct RootView: View {
         }
         .fullScreenCover(item: $app.viewer) { req in
             ViewerView(assets: req.assets, start: req.index)
-                .navigationTransition(.zoom(sourceID: app.zoomID, in: zoom))
+                // clear: the library stays visible behind the photo while it flies or is dragged down
+                .presentationBackground(.clear)
                 .preferredColorScheme(.dark)   // Fotos-Ansicht und Editor bleiben auch im hellen Modus dunkel
         }
     }

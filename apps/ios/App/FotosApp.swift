@@ -156,13 +156,14 @@ final class AppModel {
     /// Untere Leiste in der Mediathek aufgeklappt (Mediathek/Sammlungen wie bei Apple)
     var tabsExpanded = false
 
-    /// Kachel, in die die Einzelansicht beim Schließen zurückzoomt.
-    var zoomID = ""
+    /// Where the viewer's photo flies from and back to: an asset's tile in window coordinates, scrolled into view
+    /// (nil = the viewer fades). Given by the grid that opened it.
+    @ObservationIgnored var tileFrame: ((String) -> CGRect?)?
 
-    func open(_ assets: [Asset], at index: Int) {
+    func open(_ assets: [Asset], at index: Int, tile: ((String) -> CGRect?)? = nil) {
         guard !assets.isEmpty else { return }
         var i = min(max(index, 0), assets.count - 1)
-        zoomID = assets[i].id
+        tileFrame = tile
         // Einzelansicht baut je Objekt Seite + Vorschauleiste → bei 80 000 Objekten Sekunden zum Auf-/Abbauen.
         // Ein Fenster von 1 000 um das angetippte Foto reicht zum Wischen.
         var list = assets
@@ -170,6 +171,8 @@ final class AppModel {
             let lo = max(0, i - 500), hi = min(assets.count, lo + 1001)
             list = Array(assets[max(0, hi - 1001)..<hi]); i -= max(0, hi - 1001)
         }
-        viewer = ViewerRequest(assets: list, index: i)
+        // no slide-up of its own: the viewer flies the photo itself
+        var t = Transaction(); t.disablesAnimations = true
+        withTransaction(t) { viewer = ViewerRequest(assets: list, index: i) }
     }
 }

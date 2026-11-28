@@ -8,6 +8,8 @@ final class VideoState {
     private(set) var id = ""
     private(set) var player: AVPlayer?
     private(set) var playing = false
+    /// Asked to play but no frames yet (loading, stalled): the time sits still, so a spinner shows and the bars stay
+    private(set) var waiting = false
     var muted = false { didSet {
         player?.isMuted = muted
         if playing { muted ? PlaybackAudioSession.release() : PlaybackAudioSession.activate() }
@@ -190,7 +192,7 @@ final class VideoState {
         if let e = endObserver { NotificationCenter.default.removeObserver(e) }
         timeObserver = nil; endObserver = nil
         framesTask?.cancel(); framesTask = nil
-        player = nil; playing = false; time = 0; frames = []; id = ""; slowMo = nil; unplayable = false; pendingPlay = false
+        player = nil; playing = false; waiting = false; time = 0; frames = []; id = ""; slowMo = nil; unplayable = false; pendingPlay = false
         seeking = false; pendingSeek = nil; scrubbing = false
         watchers = []
         if let o = stallObserver { NotificationCenter.default.removeObserver(o) }
@@ -210,6 +212,7 @@ final class VideoState {
             p.observe(\.timeControlStatus, options: [.new]) { [weak self] p, _ in
                 let s = p.timeControlStatus, why = p.reasonForWaitingToPlay?.rawValue ?? "-"
                 MainActor.assumeIsolated {
+                    self?.waiting = s == .waitingToPlayAtSpecifiedRate
                     self?.note(s == .playing ? "player: playing" : s == .paused ? "player: paused" : "player: waiting (\(why))")
                 }
             },

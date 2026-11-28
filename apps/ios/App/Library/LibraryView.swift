@@ -174,7 +174,8 @@ struct TopBlur: View {
             Rectangle().fill(.ultraThinMaterial)
                 .mask(LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.45),
                                              .init(color: .clear, location: 1)], startPoint: .top, endPoint: .bottom))
-            LinearGradient(colors: [Color.appBackground.opacity(0.7), Color.appBackground.opacity(0.3), .clear], startPoint: .top, endPoint: .bottom)
+            // light: a heavy white band at the top and bottom made the app look like a cheap copy (operator, 2026-11-28)
+            LinearGradient(colors: [Color.appBackground.opacity(0.35), Color.appBackground.opacity(0.1), .clear], startPoint: .top, endPoint: .bottom)
         }
         .ignoresSafeArea(edges: .top)
         .allowsHitTesting(false)
@@ -188,9 +189,9 @@ struct BottomBlur: View {
             Rectangle().fill(.ultraThinMaterial)
                 .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.55),
                                              .init(color: .black, location: 1)], startPoint: .top, endPoint: .bottom))
-            LinearGradient(colors: [.clear, Color.appBackground.opacity(0.35), Color.appBackground.opacity(0.75)], startPoint: .top, endPoint: .bottom)
+            LinearGradient(colors: [.clear, Color.appBackground.opacity(0.1), Color.appBackground.opacity(0.35)], startPoint: .top, endPoint: .bottom)
         }
-        .frame(height: 190)
+        .frame(height: 140)
         .frame(maxHeight: .infinity, alignment: .bottom)
         .ignoresSafeArea()
         .allowsHitTesting(false)
@@ -236,9 +237,6 @@ struct AllGrid: View {
     }
 
     @State private var grid = GridController()
-    /// Rahmen der Kachel, aus der die Einzelansicht aufzoomt (und in die sie beim Schließen zurückzoomt)
-    @State private var zoomRect: CGRect?
-    @Environment(\.zoomNamespace) private var zoomNS
 
     var body: some View {
         let items = cells
@@ -268,12 +266,16 @@ struct AllGrid: View {
                       }
                   },
                   onColumns: { c in app.columns = c },
-                  onOpen: { i, rect in
+                  onOpen: { i, _ in
                       guard i < items.count, case .asset(let a, _) = items[i] else { return }
-                      zoomRect = rect
                       // noch nicht gesicherte iPhone-Fotos stehen hinter der Server-Zeitleiste
                       let all = app.libraryCustomized ? (query.list ?? []) : timeline.allLoaded + timeline.localAssets.sorted { $0.date < $1.date }
-                      app.open(all, at: all.firstIndex { $0.id == a.id } ?? 0)
+                      let index = cellIndex, grid = grid, fit = app.aspectGrid && app.columns > 1
+                      app.open(all, at: all.firstIndex { $0.id == a.id } ?? 0, tile: { id in
+                          guard let r = index[id].flatMap({ grid.frame(of: $0, reveal: true) }) else { return nil }
+                          // aspect grid: the photo sits fitted inside its square tile
+                          return fit ? r.fitting(ratio: all.first { $0.id == id }?.ratio ?? 1) : r
+                      })
                   },
                   onToggle: { app.toggle($0) },
                   onSelect: { app.selected = $0.filter { !$0.hasPrefix(LocalPending.prefix) } },
@@ -290,19 +292,6 @@ struct AllGrid: View {
                   },
                   footer: app.libraryCustomized ? nil : AnyView(LibraryFooter(refresh: timeline.totalCount) { app.showBackup = true }))
             .ignoresSafeArea()
-            .overlay {
-                // Quelle des Zoom-Übergangs: unsichtbar über der Kachel (UIKit-Kacheln können selbst keine sein)
-                ZStack(alignment: .topLeading) {
-                    if let r = zoomRect, !app.zoomID.isEmpty {
-                        Color.clear.frame(width: r.width, height: r.height)
-                            .zoomSource(app.zoomID, zoomNS)
-                            .offset(x: r.minX, y: r.minY)
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .ignoresSafeArea()
-                .allowsHitTesting(false)
-            }
             .overlay {
                 if app.libraryCustomized {
                     if query.list == nil { ProgressView().tint(Color.primary) }
@@ -352,11 +341,6 @@ struct AllGrid: View {
                 grid.scroll(to: first, anchor: .top); app.scrollTarget = nil
             }
             .onChange(of: app.revealID) { reveal() }
-            // In der Einzelansicht weitergewischt → Kachel dieses Fotos ins Bild holen, dorthin zurückzoomen
-            .onChange(of: app.zoomID) { _, id in
-                guard app.viewer != nil, let i = cellIndex[id] else { return }
-                zoomRect = grid.frame(of: i, reveal: true)
-            }
             .onReceive(NotificationCenter.default.publisher(for: .scrollToNewest)) { _ in grid.scrollToEnd() }
             .task(id: query.key(app, timeline)) {
                 if app.libraryCustomized { await query.refresh(app: app, timeline: timeline) }
@@ -418,7 +402,6 @@ struct GridCell: View {
     var fit = false
     /// nil = keine Auswahl aktiv
     var selected: Bool? = nil
-    @Environment(\.zoomNamespace) private var zoomNS
 
     var body: some View {
         Color.clear
@@ -465,21 +448,6 @@ struct GridCell: View {
             .accessibilityLabel((asset.isVideo ? String(localized: "Video, ") : String(localized: "Foto, ")) + Fmt.dayLongMonthYear.string(from: asset.date))
             .accessibilityValue(asset.isFavorite ? String(localized: "Favorit") : "")
             .accessibilityAddTraits(selected == true ? [.isImage, .isSelected] : .isImage)
-            .zoomSource(asset.id, zoomNS)
-    }
-}
-
-/// Zoom-Übergang Raster → Einzelansicht (iOS 18+ Navigation-Transition).
-private struct ZoomNamespaceKey: EnvironmentKey { static let defaultValue: Namespace.ID? = nil }
-extension EnvironmentValues {
-    var zoomNamespace: Namespace.ID? {
-        get { self[ZoomNamespaceKey.self] }
-        set { self[ZoomNamespaceKey.self] = newValue }
-    }
-}
-extension View {
-    @ViewBuilder func zoomSource(_ id: String, _ ns: Namespace.ID?) -> some View {
-        if let ns { matchedTransitionSource(id: id, in: ns) } else { self }
     }
 }
 

@@ -98,7 +98,11 @@ struct AssetGridScreen: View {
                           fit: false, selection: app.selecting ? app.selected : nil, highlight: nil, me: app.userID,
                           onTop: { _ in }, onShow: { _ in },
                           onColumns: { columns = $0 },
-                          onOpen: { i, _ in app.open(list, at: i) },
+                          onOpen: { i, _ in
+                              app.open(list, at: i, tile: { [grid] id in
+                                  list.firstIndex { $0.id == id }.flatMap { grid.frame(of: $0, reveal: true) }
+                              })
+                          },
                           onToggle: { app.toggle($0) }, onSelect: { app.selected = $0 },
                           menu: { a in AssetMenuUIKit.context(a, app: app, timeline: timeline) { onRemove?(a.id) } },
                           autoplay: app.autoplay && app.viewer == nil, startAtTop: newestFirst)

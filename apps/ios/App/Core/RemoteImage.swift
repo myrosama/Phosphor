@@ -231,6 +231,15 @@ struct AssetThumb: View {
     @State private var blur: UIImage?
     @State private var reload = 0
 
+    init(id: String, size: ImmichClient.Size = .thumbnail) {
+        self.id = id; self.size = size
+        // from memory in the very first frame: a swiped-to page showed grey until the task had run
+        let c = ImageCache.shared
+        let hit = c.get("\(id)-\(size.rawValue)") ?? (size != .thumbnail ? c.get("\(id)-thumbnail") : nil)
+        _image = State(initialValue: hit)
+        _blur = State(initialValue: hit == nil ? c.placeholder(id) : nil)
+    }
+
     var body: some View {
         Rectangle()
             .fill(Color.appFill)
