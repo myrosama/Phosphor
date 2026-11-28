@@ -157,10 +157,10 @@ final class AppModel {
     var tabsExpanded = false
 
     /// Where the viewer's photo flies from and back to: an asset's tile in window coordinates, scrolled into view
-    /// (nil = the viewer fades). Given by the grid that opened it.
-    @ObservationIgnored var tileFrame: ((String) -> CGRect?)?
+    /// when `reveal` (nil = the viewer fades). Given by the grid that opened it; dropped when the viewer goes.
+    @ObservationIgnored var tileFrame: ((Asset, _ reveal: Bool) -> CGRect?)?
 
-    func open(_ assets: [Asset], at index: Int, tile: ((String) -> CGRect?)? = nil) {
+    func open(_ assets: [Asset], at index: Int, tile: ((Asset, _ reveal: Bool) -> CGRect?)? = nil) {
         guard !assets.isEmpty else { return }
         var i = min(max(index, 0), assets.count - 1)
         tileFrame = tile

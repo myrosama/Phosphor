@@ -270,11 +270,11 @@ struct AllGrid: View {
                       guard i < items.count, case .asset(let a, _) = items[i] else { return }
                       // noch nicht gesicherte iPhone-Fotos stehen hinter der Server-Zeitleiste
                       let all = app.libraryCustomized ? (query.list ?? []) : timeline.allLoaded + timeline.localAssets.sorted { $0.date < $1.date }
-                      let index = cellIndex, grid = grid, fit = app.aspectGrid && app.columns > 1
-                      app.open(all, at: all.firstIndex { $0.id == a.id } ?? 0, tile: { id in
-                          guard let r = index[id].flatMap({ grid.frame(of: $0, reveal: true) }) else { return nil }
+                      let grid = grid, fit = app.aspectGrid && app.columns > 1
+                      app.open(all, at: all.firstIndex { $0.id == a.id } ?? 0, tile: { a, reveal in
+                          guard let r = grid.frame(of: a.id, reveal: reveal) else { return nil }
                           // aspect grid: the photo sits fitted inside its square tile
-                          return fit ? r.fitting(ratio: all.first { $0.id == id }?.ratio ?? 1) : r
+                          return fit ? r.fitting(ratio: a.ratio) : r
                       })
                   },
                   onToggle: { app.toggle($0) },

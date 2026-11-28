@@ -49,6 +49,27 @@ real", there is "a white top and bottom", and opening photos or videos had
     by frame with the Apple recording.
   - `SignInTests` pastes with ⌘V when iOS 27 shows no edit menu.
 
+## Gate 3 (two reviewers) — fixed
+
+- A drag that ended during the opening flight left the page offset and dimmed.
+  It now springs back.
+- Opening no longer scrolls the grid: the tile is on screen. Only closing
+  reveals it.
+- Tiles are looked up by id in the grid as it is now, so closing after a
+  delete in the viewer no longer lands one tile off.
+- The tile closure is dropped when the viewer goes, and the opening flight
+  checks for a window.
+- **Offline:** three failed requests in a row, not one. While offline on a
+  working network, the app asks the server again after 0, 3, 9, 27 and then
+  every 30 s, and the offline download restarts once the server answers.
+- **Video:**
+  - the bars hide only while frames really move (`rolling`);
+  - a failed item is no longer "playing";
+  - a neighbouring video page no longer starts off screen when the
+    connection returns.
+- **Previews:** the viewer's preview prefetch replaces earlier queues
+  (`focus`) and is cancelled when the viewer closes.
+
 ## Not in this pass
 
 - The sideways poster of some videos: the thumbnail on the worker is wrong.

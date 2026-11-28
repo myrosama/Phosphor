@@ -10,6 +10,8 @@ final class VideoState {
     private(set) var playing = false
     /// Asked to play but no frames yet (loading, stalled): the time sits still, so a spinner shows and the bars stay
     private(set) var waiting = false
+    /// Frames really moving (the player's own state, not what was asked): only then may the bars hide
+    private(set) var rolling = false
     var muted = false { didSet {
         player?.isMuted = muted
         if playing { muted ? PlaybackAudioSession.release() : PlaybackAudioSession.activate() }
@@ -192,7 +194,7 @@ final class VideoState {
         if let e = endObserver { NotificationCenter.default.removeObserver(e) }
         timeObserver = nil; endObserver = nil
         framesTask?.cancel(); framesTask = nil
-        player = nil; playing = false; waiting = false; time = 0; frames = []; id = ""; slowMo = nil; unplayable = false; pendingPlay = false
+        player = nil; playing = false; waiting = false; rolling = false; time = 0; frames = []; id = ""; slowMo = nil; unplayable = false; pendingPlay = false
         seeking = false; pendingSeek = nil; scrubbing = false
         watchers = []
         if let o = stallObserver { NotificationCenter.default.removeObserver(o) }
@@ -213,6 +215,7 @@ final class VideoState {
                 let s = p.timeControlStatus, why = p.reasonForWaitingToPlay?.rawValue ?? "-"
                 MainActor.assumeIsolated {
                     self?.waiting = s == .waitingToPlayAtSpecifiedRate
+                    self?.rolling = s == .playing
                     self?.note(s == .playing ? "player: playing" : s == .paused ? "player: paused" : "player: waiting (\(why))")
                 }
             },
@@ -220,7 +223,10 @@ final class VideoState {
                 let st = p.currentItem?.status, err = p.currentItem?.error?.localizedDescription
                 MainActor.assumeIsolated {
                     if st == .readyToPlay { self?.note("item: ready to play") }
-                    if st == .failed { self?.note("item: failed \(err ?? "")") }
+                    if st == .failed {
+                        self?.note("item: failed \(err ?? "")")
+                        self?.playing = false; self?.waiting = false   // not "playing" over a frozen frame
+                    }
                 }
             },
         ]

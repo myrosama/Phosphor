@@ -129,15 +129,19 @@ final class Connectivity {
     private(set) var serverOffline = false
     private(set) var onWiFi = false
     private let monitor = NWPathMonitor()
+    /// Failed requests in a row; any answer resets it
+    @ObservationIgnored private var failures = 0
+    @ObservationIgnored private var pathUp = true
+    @ObservationIgnored private var probing: Task<Void, Never>?
 
     init() {
         monitor.pathUpdateHandler = { p in
             let wifi = p.status == .satisfied && !p.isExpensive && !p.isConstrained
             Task { @MainActor in
-                Connectivity.shared.onWiFi = wifi
-                if p.status != .satisfied { Connectivity.shared.serverOffline = true }
-                // back on a network: one cheap request decides, instead of waiting for the next thumbnail
-                else if Connectivity.shared.serverOffline { Task { _ = try? await ImmichClient.shared.me() } }
+                let c = Connectivity.shared
+                c.onWiFi = wifi
+                c.pathUp = p.status == .satisfied
+                if !c.pathUp { c.set(offline: true) } else if c.serverOffline { c.probe() }
                 OfflineSync.shared.kick()
             }
         }
@@ -145,18 +149,40 @@ final class Connectivity {
     }
 
     nonisolated static func report(_ error: Error?) {
-        let offline: Bool
+        let failed: Bool
         if let e = error as? URLError {
             switch e.code {
-            // not .timedOut / .networkConnectionLost: one slow or dropped request (a busy worker, a 5G handoff) said
-            // "offline" for the whole app, and originals and videos stopped loading
-            case .notConnectedToInternet, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed,
-                 .secureConnectionFailed, .internationalRoamingOff, .dataNotAllowed: offline = true
+            case .notConnectedToInternet, .cannotConnectToHost, .cannotFindHost, .timedOut, .networkConnectionLost, .dnsLookupFailed,
+                 .secureConnectionFailed, .internationalRoamingOff, .dataNotAllowed: failed = true
             default: return
             }
-        } else if error == nil { offline = false } else { return }
+        } else if error == nil { failed = false } else { return }
         Task { @MainActor in
-            if Connectivity.shared.serverOffline != offline { Connectivity.shared.serverOffline = offline }
+            let c = Connectivity.shared
+            // one slow or dropped request (a busy worker, a 5G handoff) is not "offline" for the whole app – it
+            // stopped originals and videos; three in a row are
+            c.failures = failed ? c.failures + 1 : 0
+            if !failed { c.set(offline: false) } else if c.failures >= 3 { c.set(offline: true) }
+        }
+    }
+
+    private func set(offline: Bool) {
+        guard serverOffline != offline else { return }
+        serverOffline = offline
+        if offline { probe() } else { OfflineSync.shared.kick() }
+    }
+
+    /// While offline on a working network: ask the server now, then after 3, 9, 27, 30 … s, until it answers.
+    private func probe() {
+        guard probing == nil else { return }
+        probing = Task {
+            var wait = 0.0
+            while serverOffline, pathUp, !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(wait))
+                _ = try? await ImmichClient.shared.me()      // its answer or error comes back through `report`
+                wait = min(30, max(3, wait * 3))
+            }
+            probing = nil
         }
     }
 }

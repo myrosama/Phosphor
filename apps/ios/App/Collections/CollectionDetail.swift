@@ -99,9 +99,7 @@ struct AssetGridScreen: View {
                           onTop: { _ in }, onShow: { _ in },
                           onColumns: { columns = $0 },
                           onOpen: { i, _ in
-                              app.open(list, at: i, tile: { [grid] id in
-                                  list.firstIndex { $0.id == id }.flatMap { grid.frame(of: $0, reveal: true) }
-                              })
+                              app.open(list, at: i, tile: { [grid] a, reveal in grid.frame(of: a.id, reveal: reveal) })
                           },
                           onToggle: { app.toggle($0) }, onSelect: { app.selected = $0 },
                           menu: { a in AssetMenuUIKit.context(a, app: app, timeline: timeline) { onRemove?(a.id) } },

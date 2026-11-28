@@ -44,6 +44,11 @@ final class GridController {
         }
         return v.convert(f, to: nil)   // window coordinates, like the viewer's cover
     }
+    /// The same by asset id, in the grid as it is now (a delete in the viewer shifts every later tile).
+    func frame(of id: String, reveal: Bool) -> CGRect? {
+        guard let c = view?.delegate as? PhotoGrid.Coordinator, let i = c.parent.items.firstIndex(where: { $0.id == id }) else { return nil }
+        return frame(of: i, reveal: reveal)
+    }
 }
 
 /// Führt einen gemerkten Sprung erst aus, wenn Breite und Inhalt da sind.

@@ -97,15 +97,18 @@ struct ViewerView: View {
             settled(id)
         }
         // Während ein Video läuft, blenden sich die Leisten nach kurzer Zeit aus; angehalten kommen sie zurück
-        .task(id: "\(video.playing)\(video.waiting)\(chrome)") {
+        .task(id: "\(video.rolling)\(chrome)") {
             // only once it really plays: a video stuck loading at 0:00 hid its bars and looked frozen
-            if video.playing, !video.waiting, chrome {
+            if video.rolling, chrome {
                 try? await Task.sleep(for: .seconds(2.5))
-                if video.playing, !video.waiting, !Task.isCancelled { withAnimation(.easeInOut(duration: 0.25)) { chrome = false } }
+                if video.rolling, !Task.isCancelled { withAnimation(.easeInOut(duration: 0.25)) { chrome = false } }
             }
         }
         .onChange(of: video.playing) { _, p in if !p { withAnimation(.easeInOut(duration: 0.2)) { chrome = true } } }
-        .onDisappear { video.stop(); Orientation.set(.portrait) }
+        .onDisappear {
+            video.stop(); Orientation.set(.portrait); app.tileFrame = nil
+            ThumbPrefetcher.shared.focus(on: [], size: .preview)   // nothing keeps loading for a closed viewer
+        }
         // Quer drehen nur in der Einzelansicht selbst – Bearbeiten, Info und Teilen bleiben im Hochformat
         .onAppear { Orientation.set(.allButUpsideDown); ViewerZoom.zoomed = false; flyIn() }
         .onChange(of: showInfo || sheet != nil, initial: true) { _, busy in
@@ -138,7 +141,8 @@ struct ViewerView: View {
     /// Open: the photo grows out of its tile while the black fades in, then the pages take over.
     private func flyIn() {
         guard let a = current else { return }
-        guard !reduceMotion, let from = app.tileFrame?(a.id) else {
+        // reveal: false — the tapped tile is on screen; scrolling now would move it out from under the finger
+        guard !reduceMotion, screen != .zero, let from = app.tileFrame?(a, false) else {
             withAnimation(.easeOut(duration: 0.2)) { backdrop = 1; landed = true; bars = true }
             return
         }
@@ -158,7 +162,8 @@ struct ViewerView: View {
     /// Close: the photo flies from where it is (dragged, shrunk) back into its tile, which the grid scrolls into view;
     /// with no tile it shrinks a little and fades. A flick's speed carries into the spring.
     private func close(velocity: CGPoint = .zero) {
-        guard flight == nil else { return }
+        // a drag ending while the photo still flies: let it spring back, or the page stays offset and dimmed
+        guard flight == nil else { withAnimation(.spring(duration: 0.3)) { drag = .zero }; return }
         guard let a = current, screen != .zero else { finish(); return }
         let s = 1 - dragProgress * 0.3
         let fit = fitted(a)
@@ -166,7 +171,7 @@ struct ViewerView: View {
                           width: fit.width * s, height: fit.height * s)
         video.stop()
         flight = Flight(id: a.id, rect: from); landed = false; bars = false
-        guard !reduceMotion, let to = app.tileFrame?(a.id) else {
+        guard !reduceMotion, let to = app.tileFrame?(a, true) else {
             withAnimation(.easeOut(duration: 0.22)) {
                 flight?.rect = from.insetBy(dx: from.width * 0.06, dy: from.height * 0.06); flight?.opacity = 0; backdrop = 0
             } completion: { finish() }
@@ -189,9 +194,10 @@ struct ViewerView: View {
     private func settled(_ id: String) {
         guard !id.isEmpty else { return }
         RecentStore.add(id, to: .recentlyViewed)
-        // the neighbours' previews before the swipe, not after it
+        // the neighbours' previews before the swipe, not after it; focus drops what earlier swipes queued (this
+        // photo stays in the list: its load may have only the page waiting on it)
         if let i = assets.firstIndex(where: { $0.id == id }) {
-            ThumbPrefetcher.shared.prefetch([i + 1, i - 1, i + 2].filter(assets.indices.contains).map { assets[$0].id }, size: .preview)
+            ThumbPrefetcher.shared.focus(on: [i, i + 1, i - 1, i + 2].filter(assets.indices.contains).map { assets[$0].id }, size: .preview)
         }
         if let a = current, a.isVideo, !Connectivity.shared.serverOffline { video.attach(a); video.play() } else { video.stop() }
     }
@@ -360,7 +366,7 @@ private struct Page: View {
     var body: some View {
         Group {
             if asset.isVideo {
-                VideoPage(asset: asset, video: video, chrome: $chrome)
+                VideoPage(asset: asset, isCurrent: isCurrent, video: video, chrome: $chrome)
             } else {
                 ZoomableImage(asset: asset, chrome: $chrome, live: isCurrent ? live : .live,
                               analysis: isCurrent ? analysis : nil)
@@ -498,6 +504,7 @@ private struct ZoomableImage: View {
 
 private struct VideoPage: View {
     let asset: Asset
+    let isCurrent: Bool
     let video: VideoState
     @Binding var chrome: Bool
 
@@ -520,7 +527,8 @@ private struct VideoPage: View {
         .contentShape(Rectangle())
         .onTapGesture { withAnimation(.easeInOut(duration: 0.2)) { chrome.toggle() } }
         .onChange(of: Connectivity.shared.serverOffline) { _, off in
-            if !off, video.id.isEmpty || video.id == asset.id { video.attach(asset); video.play() }
+            // only the page on screen: a neighbouring video page started off-screen, with sound
+            if !off, isCurrent, video.id.isEmpty || video.id == asset.id { video.attach(asset); video.play() }
         }
     }
 }
