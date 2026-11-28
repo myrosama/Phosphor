@@ -76,5 +76,11 @@ real", there is "a white top and bottom", and opening photos or videos had
   That one is for Linux (NOW.md).
 - Fast-scroll blur in the grid: that is I5, the core's media server.
 - Hiding the tile while its photo flies.
+- **Still open from the recording:**
+  - Collections (152–154 s): the Media Types rows show empty boxes, and the
+    section jumps when switching tabs. Not looked into yet.
+  - Cold start (2–5 s): an empty grid with one tiny floating thumbnail for
+    about 3 s. It does not happen on the Simulator, which has no photos of its
+    own; it is probably a not-yet-backed-up iPhone photo. It needs the phone.
 - A look of our own ("a little different from Apple's"): the operator
   chooses after trying this build.
