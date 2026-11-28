@@ -70,6 +70,33 @@ real", there is "a white top and bottom", and opening photos or videos had
 - **Previews:** the viewer's preview prefetch replaces earlier queues
   (`focus`) and is cancelled when the viewer closes.
 
+## Second phone test (2026-11-28 17:48) — "fake smoothness"
+
+The operator: it is still not native and laggy; "if we can't achieve
+smoothness, let's fake it"; "the zoom is still broken"; the swipe-down is
+good but sloppy. The recording showed:
+
+- **Grid pinch (80–86 s):** the old grid shrank over black, and the new
+  level faded in afterwards. Now the next level is laid out under the fingers
+  as soon as the pinch's direction is clear, and both scale together, so the
+  screen stays full of tiles. The level follows the pinch's current
+  direction, a pinch let go short puts the grid back exactly where it was,
+  and tap-zoom grows the new level the same way.
+- **Close landing (13.0 s, 28.0 s):** the flying photo was a loading view,
+  and on landing it became a big blur, then a grey box. It now carries one
+  fixed picture, taken when you let go (the original, preview, thumbnail or
+  blur already in memory).
+- **"Offline – previews only" on 5G (70–91 s):** timeouts and dropped
+  connections mean a slow worker, not offline. Only "can't connect" errors,
+  three in a row, count.
+- **Thumbnails stored on the phone on any network,** not only Wi-Fi: the
+  newest 5,000 on mobile data (about 75 MB), all of them on Wi-Fi, so the
+  grid scrolls and zooms from local files. Large previews stay Wi-Fi only.
+- **Dense levels:** a tile shows its photo's average colour (from the hash
+  header) in the first frame, never a dark hole.
+- **Simulator note:** a synthesized zoom-out pinch never reaches the grid
+  (it scrolls instead), so zooming out is checked on the phone.
+
 ## Not in this pass
 
 - The sideways poster of some videos: the thumbnail on the worker is wrong.

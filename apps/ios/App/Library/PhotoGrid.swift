@@ -359,6 +359,8 @@ final class DenseCell: UICollectionViewCell {
         let c = ImageCache.shared
         if let i = c.get("\(a.id)-thumbnail") { image.image = i; return }
         image.image = nil
+        // the photo's average colour at once (from its hash header, no pixels): a mosaic, never a dark hole
+        image.backgroundColor = c.averageColor(a.id) ?? .systemGray6
         guard c.hash(a.id) != nil || a.isLocalOnly else { return }
         let want = a.id
         // Beim Wechsel in diese Stufe entstehen ~600 Kacheln auf einmal → Unschärfe-Bild und Datei vom iPhone
@@ -825,6 +827,10 @@ struct PhotoGrid: UIViewRepresentable {
         /// Standbild des Rasters, das den Fingern folgt (das Raster selbst nie transformieren: SwiftUI setzt
         /// dessen Rahmen neu, dann stimmen Breite und Spalten nicht mehr).
         private var pinchSnap: UIView?
+        /// The level a pinch is heading for, laid out under the snapshot as soon as the direction is clear
+        private var pinchTarget: (from: Int, to: Int)?
+        /// Where the grid was when the pinch began: a pinch let go short of a level puts it back exactly
+        private var pinchStart: (columns: Int, offset: CGPoint)?
 
         @objc func pinch(_ g: UIPinchGestureRecognizer) {
             guard let v = view, let host = v.superview else { return }
@@ -841,6 +847,7 @@ struct PhotoGrid: UIViewRepresentable {
                 let p = g.location(in: v)
                 let idx = v.indexPathForItem(at: p)?.item ?? centerIndex() ?? 0
                 pinchAnchor = (idx, CGPoint(x: p.x, y: p.y - v.contentOffset.y))
+                pinchStart = (columns, v.contentOffset)
                 if let snap = v.snapshotView(afterScreenUpdates: false) {
                     snap.frame = v.frame
                     host.insertSubview(snap, aboveSubview: v)
@@ -849,28 +856,58 @@ struct PhotoGrid: UIViewRepresentable {
                 }
             case .changed:
                 guard let a = pinchAnchor else { return }
-                pinchSnap?.transform = around(a.point, max(0.25, min(4, g.scale)))
+                let s = max(0.25, min(4, g.scale))
+                // The first clear direction picks the next level and lays it out under the snapshot at once; the pinch
+                // then scales both, so the screen stays full of tiles (it showed the old grid shrinking over black).
+                // Fingers can start a little the wrong way: the level follows the pinch's current direction.
+                if let start = pinchStart, s < 0.95 || s > 1.05 {
+                    let steps = GridZoom.steps, i = steps.firstIndex(of: start.columns) ?? 1
+                    let next = steps[s < 1 ? min(steps.count - 1, i + 1) : max(0, i - 1)]
+                    if next != start.columns, pinchTarget?.to != next {
+                        pinchTarget = (start.columns, next)
+                        v.transform = .identity
+                        parent.onColumns(next)      // zuerst: Überschrift/Kapsel richten sich nach der neuen Stufe
+                        apply(columns: next, anchorIndex: a.index, anchorY: a.point.y)
+                        v.alpha = 1
+                    }
+                }
+                guard let t = pinchTarget else { pinchSnap?.transform = around(a.point, s); return }
+                let ratio = CGFloat(t.from) / CGFloat(t.to)             // > 1 = hineinzoomen
+                let k = ratio < 1 ? max(ratio, min(1, s)) : max(1, min(ratio, s))   // within this one step
+                pinchSnap?.transform = around(a.point, k)
+                pinchSnap?.alpha = 1 - (k - 1) / (ratio - 1)
+                v.transform = around(a.point, k / ratio)
             case .ended, .cancelled, .failed:
                 guard let a = pinchAnchor else { return }
                 pinchAnchor = nil
                 let snap = pinchSnap; pinchSnap = nil
-                let steps = GridZoom.steps
-                let i = steps.firstIndex(of: columns) ?? 1
-                let s = g.scale
-                let next = s > 1.12 ? max(0, i - (s > 2.2 ? 2 : 1)) : s < 0.88 ? min(steps.count - 1, i + (s < 0.45 ? 2 : 1)) : i
-                if next == i {
+                let start = pinchStart; pinchStart = nil
+                guard let t = pinchTarget else {
                     UIView.animate(withDuration: 0.2) { snap?.transform = .identity } completion: { _ in
                         v.alpha = 1; snap?.removeFromSuperview(); PerfLog.motionEnded()
                     }
                     return
                 }
-                let new = steps[next]
-                let ratio = CGFloat(columns) / CGFloat(new)          // > 1 = hineinzoomen
-                parent.onColumns(new)          // zuerst: Überschrift/Kapsel richten sich nach der neuen Stufe
-                apply(columns: new, anchorIndex: a.index, anchorY: a.point.y)
-                UIView.animate(withDuration: 0.28, delay: 0, options: [.curveEaseOut]) {
-                    snap?.transform = around(a.point, ratio); snap?.alpha = 0; v.alpha = 1
-                } completion: { _ in snap?.removeFromSuperview(); PerfLog.motionEnded() }
+                pinchTarget = nil
+                let ratio = CGFloat(t.from) / CGFloat(t.to)
+                let progress = (g.scale - 1) / (ratio - 1)               // 0 = old level, 1 = new level
+                let flick = ratio < 1 ? g.velocity < -0.4 : g.velocity > 0.4
+                if g.state == .ended, progress > 0.3 || flick {
+                    UIView.animate(withDuration: 0.26, delay: 0, options: [.curveEaseOut, .beginFromCurrentState]) {
+                        snap?.transform = around(a.point, ratio); snap?.alpha = 0; v.transform = .identity
+                    } completion: { _ in snap?.removeFromSuperview(); PerfLog.motionEnded() }
+                } else {
+                    // not far enough: back to the old level, which returns under the snapshot before it goes
+                    UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut, .beginFromCurrentState]) {
+                        snap?.transform = .identity; snap?.alpha = 1; v.transform = around(a.point, 1 / ratio)
+                    } completion: { _ in
+                        v.transform = .identity
+                        self.parent.onColumns(t.from)
+                        self.apply(columns: t.from, anchorIndex: a.index, anchorY: a.point.y)
+                        if let start { v.layoutIfNeeded(); v.contentOffset = start.offset }   // exactly where it was
+                        snap?.removeFromSuperview(); PerfLog.motionEnded()
+                    }
+                }
             default: break
             }
         }
@@ -907,11 +944,13 @@ struct PhotoGrid: UIViewRepresentable {
             parent.onColumns(new)
             apply(columns: new, anchorIndex: anchorIndex, anchorY: anchorY)
             guard let snap else { return }
-            v.alpha = 0
-            UIView.animate(withDuration: 0.28, delay: 0, options: [.curveEaseOut]) {
-                snap.transform = CGAffineTransform(translationX: p.x - c.x, y: p.y - c.y)
-                    .scaledBy(x: ratio, y: ratio).translatedBy(x: c.x - p.x, y: c.y - p.y)
-                snap.alpha = 0; v.alpha = 1
+            func around(_ s: CGFloat) -> CGAffineTransform {
+                CGAffineTransform(translationX: p.x - c.x, y: p.y - c.y).scaledBy(x: s, y: s).translatedBy(x: c.x - p.x, y: c.y - p.y)
+            }
+            // the new level is there from the first frame, grown from the old scale (it faded in from black)
+            v.transform = around(1 / ratio)
+            UIView.animate(withDuration: 0.3, delay: 0, options: [.curveEaseOut]) {
+                snap.transform = around(ratio); snap.alpha = 0; v.transform = .identity
             } completion: { _ in snap.removeFromSuperview() }
         }
     }

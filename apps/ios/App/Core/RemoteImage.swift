@@ -69,6 +69,13 @@ final class ImageCache: @unchecked Sendable {
         return img
     }
 
+    /// The photo's average colour from its hash header (no pixels decoded) — for tiles before any image.
+    func averageColor(_ id: String) -> UIColor? {
+        guard var h = hash(id) else { return nil }
+        while h.count % 4 != 0 { h += "=" }
+        return ThumbHash.averageColor(base64: h)
+    }
+
     /// Nach dem Bearbeiten: neue Bildfassung erzwingen (bleibt über Neustarts gemerkt).
     func version(_ id: String) -> String? {
         lock.lock(); let h = hashes[id], v = versions[id]; lock.unlock()

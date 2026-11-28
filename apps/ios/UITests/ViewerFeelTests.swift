@@ -1,14 +1,15 @@
 import XCTest
 
 /// Gate 2 for the viewer's motion: opens a photo, swipes, half-drags (cancels), drags down to close, opens another
-/// and closes it with the back button. Meant to run while `simctl io <sim> recordVideo` records, so the frames can be
+/// and closes it with the back button, then pinches the grid through its zoom levels. Meant to run while `simctl io <sim> recordVideo` records, so the frames can be
 /// set beside Apple Photos'. Needs a signed-in app (`testSignInAndStay`) and TEST_RUNNER_DC_TEST_FEEL=1.
 final class ViewerFeelTests: XCTestCase {
     func testOpenSwipeClose() throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_FEEL"] != nil, "only for the motion check")
         let app = XCUIApplication()
         app.launchEnvironment = ["FOTOS_BACKUP_OFF": "1"]
-        app.launchArguments = ["-AppleLanguages", "(en)"]
+        // the grid's zoom level is remembered: start from 3 columns every run
+        app.launchArguments = ["-AppleLanguages", "(en)", "-lib.columns", "3"]
         app.launch()
         // the grid's tiles are images to accessibility ("Photo, 5 August 2026"), not cells
         let photos = app.collectionViews.images
@@ -31,6 +32,11 @@ final class ViewerFeelTests: XCTestCase {
         try XCTUnwrap(tiles().dropFirst(4).first).tap(); sleep(2)
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.09, dy: 0.075)).tap()   // the back button
         sleep(2)
+        XCTAssert(app.staticTexts["Library"].exists, app.debugDescription)
+
+        // grid zoom in a level — the screen must stay full of tiles. (A synthesized zoom-OUT pinch never reaches the
+        // grid's recognizer on the Simulator — it scrolls instead; check zooming out on the phone.)
+        app.collectionViews.firstMatch.pinch(withScale: 2.2, velocity: 1.5); sleep(2)
         XCTAssert(app.staticTexts["Library"].exists, app.debugDescription)
     }
 }

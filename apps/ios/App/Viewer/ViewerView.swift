@@ -31,7 +31,14 @@ struct ViewerView: View {
     @Environment(TimelineStore.self) private var timeline
     @Environment(AppModel.self) private var app
 
-    private struct Flight { let id: String; var rect: CGRect; var opacity: CGFloat = 1 }
+    /// `image` is fixed when the flight starts: a view that loads could swap it for a blur or a grey box mid-air
+    private struct Flight { let image: UIImage?; var rect: CGRect; var opacity: CGFloat = 1 }
+
+    /// The sharpest picture already in memory: the page's original, its preview, the grid's thumbnail, the blur.
+    private func picture(_ id: String) -> UIImage? {
+        let c = ImageCache.shared
+        return OriginalImages.shared.cached(id) ?? c.get("\(id)-preview") ?? c.get("\(id)-thumbnail") ?? c.placeholder(id)
+    }
 
     init(assets: [Asset], start: Int) {
         _assets = State(initialValue: assets)
@@ -63,8 +70,9 @@ struct ViewerView: View {
             }))
 
             if let f = flight {
-                AssetThumb(id: f.id, size: .preview)
+                Group { if let img = f.image { Image(uiImage: img).resizable().scaledToFill() } }
                     .frame(width: f.rect.width, height: f.rect.height)
+                    .clipped()
                     .position(x: f.rect.midX, y: f.rect.midY)
                     .opacity(f.opacity)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -146,7 +154,7 @@ struct ViewerView: View {
             withAnimation(.easeOut(duration: 0.2)) { backdrop = 1; landed = true; bars = true }
             return
         }
-        flight = Flight(id: a.id, rect: from)
+        flight = Flight(image: picture(a.id), rect: from)
         // one frame at the tile first, then the flight
         DispatchQueue.main.async {
             withAnimation(.spring(duration: 0.4, bounce: 0.1)) {
@@ -170,7 +178,7 @@ struct ViewerView: View {
         let from = CGRect(x: screen.midX + drag.width - fit.width * s / 2, y: screen.midY + drag.height - fit.height * s / 2,
                           width: fit.width * s, height: fit.height * s)
         video.stop()
-        flight = Flight(id: a.id, rect: from); landed = false; bars = false
+        flight = Flight(image: picture(a.id), rect: from); landed = false; bars = false
         guard !reduceMotion, let to = app.tileFrame?(a, true) else {
             withAnimation(.easeOut(duration: 0.22)) {
                 flight?.rect = from.insetBy(dx: from.width * 0.06, dy: from.height * 0.06); flight?.opacity = 0; backdrop = 0
@@ -383,8 +391,10 @@ final class OriginalImages {
     private var running: [String: Task<UIImage?, Never>] = [:]
     /// Originaldaten von Fotos mit Tiefenkarte (für die räumliche Szene)
 
+    func cached(_ id: String) -> UIImage? { cache.first { $0.0 == id }?.1 }
+
     func load(_ id: String) async -> UIImage? {
-        if let hit = cache.first(where: { $0.0 == id })?.1 { return hit }
+        if let hit = cached(id) { return hit }
         if Connectivity.shared.serverOffline { return nil }
         let t = running[id] ?? Task {
             guard let url = ImmichClient.shared.originalURL(id), let data = try? await ImmichClient.shared.data(url) else { return nil }

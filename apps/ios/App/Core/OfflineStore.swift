@@ -152,8 +152,10 @@ final class Connectivity {
         let failed: Bool
         if let e = error as? URLError {
             switch e.code {
-            case .notConnectedToInternet, .cannotConnectToHost, .cannotFindHost, .timedOut, .networkConnectionLost, .dnsLookupFailed,
+            case .notConnectedToInternet, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed,
                  .secureConnectionFailed, .internationalRoamingOff, .dataNotAllowed: failed = true
+            // slow, not gone: a worker swamped by a fast scroll timed out and the app said "Offline" on 5G (2nd test)
+            case .timedOut, .networkConnectionLost: return
             default: return
             }
         } else if error == nil { failed = false } else { return }
@@ -188,7 +190,8 @@ final class Connectivity {
 }
 
 /// Füllt den Offline-Speicher im Hintergrund: erst alle kleinen Vorschauen (~1 GB), dann die großen.
-/// Nur im WLAN, nur solange die App offen ist oder der nächtliche Hintergrund-Auftrag läuft.
+/// Kleine auch mobil (die neuesten 5 000), große nur im WLAN; nur solange die App offen ist oder der nächtliche
+/// Hintergrund-Auftrag läuft.
 @MainActor @Observable
 final class OfflineSync {
     static let shared = OfflineSync()
@@ -229,7 +232,7 @@ final class OfflineSync {
 
     /// Bei Bedarf starten (WLAN da, eingeschaltet, Zeitleiste geladen); stoppt selbst ohne WLAN.
     func kick() {
-        guard enabled, Connectivity.shared.onWiFi, !Connectivity.shared.serverOffline, task == nil,
+        guard enabled, !Connectivity.shared.serverOffline, task == nil,
               let t = timeline, !t.allLoaded.isEmpty, !t.restoring, OfflineStore.shared.ready else { return }
         task = Task { await run(t); task = nil; running = false }
     }
@@ -253,9 +256,15 @@ final class OfflineSync {
         // Neueste zuerst – das schaut man am häufigsten an
         let all = t.allLoaded.reversed().map(\.id)
         for kind in OfflineStore.Kind.allCases {
+            // Grid thumbnails on any network, so scrolling and zooming come from the phone (~15 KB each); on mobile
+            // data the newest 5,000 (~75 MB). Large previews on Wi-Fi only.
+            // shortcut: a fixed 5,000 on mobile data, not a setting; make it one if users ask.
+            let wifi = Connectivity.shared.onWiFi
+            if kind == .preview, !wifi { break }
             // 80 000 Prüfungen im Hintergrund (auf dem Hauptthread ≈ 1 s Hänger)
+            let mine = wifi ? all : Array(all.prefix(5000))
             let todo = await Task.detached(priority: .utility) {
-                all.filter { ImageCache.shared.hash($0) != nil && !s.has(kind, $0) }
+                mine.filter { ImageCache.shared.hash($0) != nil && !s.has(kind, $0) }
             }.value
             // „Keine“ große Vorschauen: nur die kleinen fürs Raster behalten (GitHub #51)
             if kind == .preview, previewLimitGB < 0 { s.evict(.preview, limit: 0); refreshStats(); continue }
@@ -267,10 +276,10 @@ final class OfflineSync {
             var i = 0
             while i < todo.count {
                 while Date() < busyUntil, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(300)) }
-                if Task.isCancelled || !enabled || !Connectivity.shared.onWiFi || Connectivity.shared.serverOffline { note = ""; return }
+                if Task.isCancelled || !enabled || Connectivity.shared.serverOffline || (kind == .preview && !Connectivity.shared.onWiFi) { note = ""; return }
                 if freeSpace() < Self.minFree { note = String(localized: "iPhone-Speicher fast voll – pausiert"); return }
                 if kind == .preview, previewLimitGB > 0, s.bytes(.preview) >= previewLimitGB << 30 { break }
-                let batch = Array(todo[i..<min(todo.count, i + 8)]); i += batch.count
+                let batch = Array(todo[i..<min(todo.count, i + (Connectivity.shared.onWiFi ? 8 : 4))]); i += batch.count
                 await withTaskGroup(of: Void.self) { g in
                     for id in batch { g.addTask { await ImageCache.shared.fetchToStore(id, kind) } }
                 }
