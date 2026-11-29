@@ -37,6 +37,31 @@ Linux machine** and lands in the worker contract v2
 > "Let's do a big research, then a big plan, and build around that plan. I
 > need the most perfect possible core ever." (2026-11-30)
 
+> "We also have to do something for detecting faces and creating memories —
+> maybe a small AI model, optional, inside the app — or asking for an API
+> key, or downloading a mini model to do all that. Is this second-level
+> research? After the apps we may add these features. And also the search."
+> (2026-11-30)
+
+**Second level — after the apps, but the core reserves room for it now**, so
+adding it never means changing the core:
+1. **Derived data.** Faces and face groups, image embeddings for search,
+   memories and tags get an encrypted, versioned place in the core's index.
+   They are synced through the worker to the other devices (the operator's
+   earlier idea: computed on the phone at night, then shared with the web and
+   Android), and stay end-to-end encrypted.
+2. **A job slot in the overnight engine**, for on-device analysis while
+   locked and charging, in resumable steps.
+3. **A search index in the core:** text (dates, places, file names, text in
+   photos) and similarity search over embeddings.
+
+**To research later (its own track):**
+- on-device models: Apple's MobileCLIP (search by description), Apple Vision
+  and Google ML Kit (faces), and what Immich does on its server;
+- a downloadable mini model vs one built into the app;
+- "bring your own API key": a cloud model would send photos off the phone,
+  so it could only be an opt-in setting, clearly explained.
+
 **The way of working that follows:**
 1. The deep research (six tracks, §0 below).
 2. **One core plan** written from it: the core's charter, architecture,
