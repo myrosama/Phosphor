@@ -24,6 +24,20 @@ final class ImmichClient: NSObject, URLSessionDelegate, @unchecked Sendable {
 
     private(set) var baseURL: URL?
     private(set) var token: String?
+    /// The core's local media server (I5, ENGINE.md §5.7): every picture and video comes from it, read straight from
+    /// Telegram and decrypted on the phone. nil while the core is not serving: then the worker's routes, as before.
+    private var media: (grid: URL, viewer: URL)?
+    private let mediaLock = NSLock()
+    /// For the media server only: no Authorization (the secret is in the path), no URL cache (the core keeps the bytes;
+    /// decrypted pictures must not pile up in iOS's cache), and enough connections for a grid full of tiles.
+    private let mediaSession: URLSession = {
+        let c = URLSessionConfiguration.default
+        c.urlCache = nil
+        c.requestCachePolicy = .reloadIgnoringLocalCacheData
+        c.httpMaximumConnectionsPerHost = 24
+        c.timeoutIntervalForRequest = 60          // an original may wait for a whole 19 MB part from Telegram
+        return URLSession(configuration: c)
+    }()
     private var session: URLSession!
     private let anchor: SecCertificate? = {
         guard let url = Bundle.main.url(forResource: "HeimnetzCA", withExtension: "der"),
@@ -81,6 +95,7 @@ final class ImmichClient: NSObject, URLSessionDelegate, @unchecked Sendable {
 
     func logout() {
         token = nil
+        setMedia(grid: nil, viewer: nil)
         Keychain.set(nil, for: "accessToken")
         videoLock.withLock { videoFallback = [:] }
         // Bilder/Antworten des Kontos nicht auf dem Gerät lassen (bis 1 GB, GitHub-Issue #8)
@@ -109,6 +124,7 @@ final class ImmichClient: NSObject, URLSessionDelegate, @unchecked Sendable {
     /// Video vom Server für AVFoundation. Der Header-Schlüssel ist keine öffentliche API (unter iOS 27 vermutlich ignoriert
     /// → 401, schwarzes Video ohne Filmstreifen, Issue #1); darum zusätzlich Immichs Sitzungs-Cookie.
     func avAsset(_ url: URL) -> AVURLAsset {
+        if isMedia(url) { return AVURLAsset(url: url) }      // the secret is in the path; no token leaves for 127.0.0.1
         var opts: [String: Any] = ["AVURLAssetHTTPHeaderFieldsKey": authHeaders]
         if let token, let host = url.host(), let c = HTTPCookie(properties: [
             .domain: host, .path: "/", .name: "immich_access_token", .value: token]) {
@@ -289,13 +305,41 @@ final class ImmichClient: NSObject, URLSessionDelegate, @unchecked Sendable {
     enum Size: String { case thumbnail, preview, fullsize, original }
 
     /// Immer die bearbeitete Fassung (ohne Bearbeitung = Original); `v` umgeht den 1-Tages-Cache nach Änderungen.
-    func thumbnailURL(_ id: String, _ size: Size = .thumbnail) -> URL? {
+    /// `next`: a preload (the viewer's neighbours, the grid's look-ahead) — the core serves it after what is on screen.
+    func thumbnailURL(_ id: String, _ size: Size = .thumbnail, next: Bool = false) -> URL? {
         var q = ["size": size.rawValue, "edited": "true"]
         if let v = ImageCache.shared.version(id) { q["v"] = v }
-        return try? url("assets/\(id)/thumbnail", query: q)
+        if next { q["next"] = "1" }
+        return mediaURL(grid: size == .thumbnail, "assets/\(id)/thumbnail", q) ?? (try? url("assets/\(id)/thumbnail", query: q))
     }
+    /// Video stays on the worker for now: through the core a player's first bytes wait for a whole encrypted 19 MB part
+    /// on the phone's own link (10.9 s measured, against 1.3 s from the worker; docs/mobile/plans/I5-media-from-core.md).
     func videoURL(_ id: String) -> URL? {
         videoLock.withLock { videoFallback[id] } ?? (try? url("assets/\(id)/video/playback"))
+    }
+
+    // MARK: The core's media server (I5)
+
+    func setMedia(grid: URL?, viewer: URL?) {
+        mediaLock.withLock { media = grid.flatMap { g in viewer.map { (g, $0) } } }
+    }
+    private func mediaURL(grid: Bool, _ path: String, _ query: [String: String] = [:]) -> URL? {
+        guard let m = mediaLock.withLock({ media }) else { return nil }
+        var c = URLComponents(url: (grid ? m.grid : m.viewer).appendingPathComponent("api/" + path), resolvingAgainstBaseURL: false)
+        if !query.isEmpty { c?.queryItems = query.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) } }
+        return c?.url
+    }
+    /// Served by the core's media server (either listener)?
+    func isMedia(_ url: URL) -> Bool { mediaBase(of: url) != nil }
+    private func mediaBase(of url: URL) -> URL? {
+        guard let m = mediaLock.withLock({ media }) else { return nil }
+        return [m.grid, m.viewer].first { url.absoluteString.hasPrefix($0.absoluteString + "/") }
+    }
+    /// The same request on the listener that now holds `old`'s role (a closed listener reopens on a new port).
+    func rebased(_ url: URL, from old: URL) -> URL? {
+        guard let m = mediaLock.withLock({ media }), url.absoluteString.hasPrefix(old.absoluteString + "/") else { return nil }
+        let now = old.port == m.grid.port || old.path == m.grid.path ? m.grid : m.viewer
+        return URL(string: now.absoluteString + url.absoluteString.dropFirst(old.absoluteString.count))
     }
 
     // MARK: Videos, die iOS nicht abspielen kann
@@ -338,10 +382,11 @@ final class ImmichClient: NSObject, URLSessionDelegate, @unchecked Sendable {
     }
 
     func originalURL(_ id: String, edited: Bool = true) -> URL? {
-        try? url("assets/\(id)/original", query: ["edited": edited ? "true" : "false"])
+        mediaURL(grid: false, "assets/\(id)/original") ?? (try? url("assets/\(id)/original", query: ["edited": edited ? "true" : "false"]))
     }
 
     func data(_ url: URL) async throws -> Data {
+        if let base = mediaBase(of: url) { return try await mediaData(url, base: base) }
         let (d, resp): (Data, URLResponse)
         do { (d, resp) = try await session.data(for: try authorized(url)); Connectivity.report(nil) }
         catch { Connectivity.report(error); throw error }
@@ -349,6 +394,26 @@ final class ImmichClient: NSObject, URLSessionDelegate, @unchecked Sendable {
             throw APIError.http((resp as? HTTPURLResponse)?.statusCode ?? 0, "Medien")
         }
         return d
+    }
+
+    /// From the core's media server. Not counted for "offline" (that is about the worker). A listener the phone closed
+    /// (after the app slept) reopens on a new port: ask the core for its addresses once and try again there.
+    private func mediaData(_ url: URL, base: URL) async throws -> Data {
+        var target = url
+        for attempt in 0..<2 {
+            do {
+                let (d, resp) = try await mediaSession.data(from: target)
+                guard let h = resp as? HTTPURLResponse, (200..<300).contains(h.statusCode) else {
+                    throw APIError.http((resp as? HTTPURLResponse)?.statusCode ?? 0, "Medien")
+                }
+                return d
+            } catch let e as URLError where attempt == 0 && [.cannotConnectToHost, .networkConnectionLost].contains(e.code) {
+                await CoreBridge.refreshMedia()
+                guard let moved = rebased(url, from: base) else { throw e }
+                target = moved
+            }
+        }
+        throw URLError(.cannotConnectToHost)
     }
 
     // MARK: TLS – Heimnetz-CA als zusätzlicher Anker

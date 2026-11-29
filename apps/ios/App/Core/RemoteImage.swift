@@ -120,7 +120,8 @@ final class ImageCache: @unchecked Sendable {
     /// jede das Bild einzeln vom iPhone – Idee aus dem Fork vands2013); bricht der
     /// letzte Wartende ab (Kachel weggescrollt), wird auch der Download abgebrochen – wie Apple: Verbindungen
     /// gehören den Kacheln, die man gleich sieht, nicht denen, an denen man vorbeigewischt ist.
-    func load(_ id: String, _ size: ImmichClient.Size) async -> UIImage? {
+    /// `next`: a preload — the core's media server serves it after what is on screen.
+    func load(_ id: String, _ size: ImmichClient.Size, next: Bool = false) async -> UIImage? {
         let key = "\(id)-\(size.rawValue)"
         if let i = get(key) { return i }
         let entry: (task: Task<UIImage?, Never>, token: UUID) = lock.withLock {
@@ -136,7 +137,7 @@ final class ImageCache: @unchecked Sendable {
                 }
                 if let i = await self?.loadStored(id, size) { return i }
                 guard !Task.isCancelled, let self else { return nil }
-                if !self.isMissing(id), let url = ImmichClient.shared.thumbnailURL(id, size),
+                if !self.isMissing(id), let url = ImmichClient.shared.thumbnailURL(id, size, next: next),
                    let data = try? await ImmichClient.shared.data(url) {
                     if let k = self.kind(size), OfflineSync.enabledFlag { OfflineStore.shared.store(k, id, data) }
                     guard let ready = await Task.detached(priority: .userInitiated, operation: { Self.decode(data) }).value else { return nil }
@@ -392,7 +393,7 @@ final class ThumbPrefetcher {
         while running.count < 6, !queue.isEmpty {
             let (id, size) = queue.removeFirst()
             running[id] = Task {
-                _ = await ImageCache.shared.load(id, size)
+                _ = await ImageCache.shared.load(id, size, next: true)      // everything here is a preload
                 running[id] = nil; pump()
             }
         }

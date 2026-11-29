@@ -30,6 +30,8 @@ struct RootView: View {
         .sheet(isPresented: $app.showSettings) { SettingsView() }
         .sheet(isPresented: Binding(get: { backupConsent }, set: { if !$0 { backupConsent = false } })) { BackupConsentView() }
         .task {
+            // pictures and video from the core (I5); until its addresses are in, the worker's routes serve
+            Task { await CoreBridge.refreshMedia() }
             if timeline.buckets.isEmpty { await timeline.showCached() }
             var reloaded = false
             if let me = try? await ImmichClient.shared.me() {
@@ -55,6 +57,8 @@ struct RootView: View {
         .onChange(of: perfScreen, initial: true) { _, s in PerfLog.setScreen(s) }
         .onChange(of: phase) { _, p in
             // erst nachladen, wenn das Konto feststeht (beim Start erledigt das .task)
+            // a listener the phone closed while the app slept reopens on a new port
+            if p == .active { Task { await CoreBridge.refreshMedia() } }
             if p == .active, !app.userID.isEmpty {
                 LibraryWatcher.shared.start(); LocalPending.shared.refresh()
                 BackupEngine.shared.runIfDue(); Task { await timeline.reload(); OfflineSync.shared.kick() }

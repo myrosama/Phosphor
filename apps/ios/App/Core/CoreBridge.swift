@@ -45,6 +45,15 @@ enum CoreBridge {
         save(nil)
     }
 
+    /// The core's media server addresses into the client (I5): at start, on every return to the app, and when a
+    /// request finds its listener closed. Off the main thread — opening a listener can take ~2 s. Without a core or a
+    /// session the client keeps using the worker's routes.
+    static func refreshMedia() async {
+        guard let core else { return }
+        let a = await Task.detached(priority: .userInitiated) { try? core.mediaServer() }.value
+        ImmichClient.shared.setMedia(grid: a.flatMap { URL(string: $0.gridBase) }, viewer: a.flatMap { URL(string: $0.viewerBase) })
+    }
+
     /// In the user's language by kind; otherwise the core's own words (the generated `errorDescription` shows the
     /// type name).
     static func message(_ error: Error) -> String {
