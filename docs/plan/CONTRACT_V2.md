@@ -180,3 +180,40 @@ Also for §4/§5:
 - Is the D1 write budget fine with one pack row per pack plus a pack
   reference per asset?
 - Does the website want to run the conversion job too?
+
+## 8. What the approved core plan needs from the worker (Mac, 2026-11-30, SPEC D40)
+
+From [CORE_PLAN.md](CORE_PLAN.md) §5 and §9. It replaces §7's item 2, where
+§7 differs. Asked of Linux; nothing is built.
+
+1. **Pack-directory rows:** one row per pack (its Telegram file ids, an
+   encrypted entry list with object id, tier, offset, length and hash,
+   `rev`, live or retired). Asset rows never change when packs are
+   rearranged. D1's maximum row size decides how many entries a row holds.
+2. **Library manifest row:**
+   - feature bits (compat / ro_compat / incompat) and algorithm ids;
+   - the minimum reader version;
+   - the wrapped master key;
+   - the maintenance lease: holder, token (incremented on every grant by
+     the worker's clock), expiry.
+3. **Device registry:** device id, core version, last seen.
+4. **Object rows:** `key_source`, the wrapped object key (opaque to the
+   worker), part locations, preview, `moovOffset`/`moovLength`, ThumbHash.
+   Deleting an object removes its wrapped key and writes a tombstone.
+5. **An opaque, client-encrypted extension field** on entries, stored and
+   synced without interpretation.
+6. **Batches:** a swap is one D1 batch, a compare-and-swap on the row's `rev`
+   and on the lease token, plus a garbage insert and the journal state, all
+   or nothing.
+7. **Capabilities:** the worker advertises which of these it serves, so a
+   core can fall back while some users' workers lag behind.
+8. **Server-mode libraries** (`encryptionMode: server`): what the worker
+   holds within the key hierarchy.
+
+**Live tests for Linux:**
+- **9:** D1 `meta.changes` on a CAS that matches no row inside a batch; does
+  it abort the batch? Maximum row size; point-in-time retention.
+- **14:** WebCrypto cost per 64 KiB block in Chrome, Safari and Firefox
+  service workers.
+- **15:** worker CPU per first-sync page, and D1 rows read for 50,000 items.
+- **Also:** does the website's Telegram proxy pass `Range` through?
