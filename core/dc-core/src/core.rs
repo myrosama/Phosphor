@@ -276,6 +276,7 @@ impl Core {
                         config.bot_token,
                         config.channel_id,
                     )?
+                    .paced(self.config.limits.send_every, self.config.limits.send_burst)
                     .remembering(mark),
                 ))
             })

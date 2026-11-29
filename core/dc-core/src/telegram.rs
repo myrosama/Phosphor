@@ -28,6 +28,7 @@ pub struct Telegram {
     channel_id: String,
     paths: Mutex<HashMap<String, (String, Instant)>>,
     pacer: SendPacer,
+    pacing: (Duration, f64),
     /// When this account last sent, kept across restarts.
     sent_mark: Option<std::path::PathBuf>,
 }
@@ -54,15 +55,23 @@ impl Telegram {
             channel_id,
             paths: Mutex::new(HashMap::new()),
             pacer: SendPacer::new(false),
+            pacing: (SEND_EVERY, SEND_BURST),
             sent_mark: None,
         })
+    }
+
+    /// One send every `every`, bursts of `burst` (`Limits::send_every`, `send_burst`).
+    pub fn paced(mut self, every: Duration, burst: f64) -> Self {
+        self.pacing = (every, burst);
+        self.pacer = SendPacer::with(false, every, burst);
+        self
     }
 
     /// Remembers sends in `mark`; one within the last minute (an earlier run
     /// of the app) means starting without a burst.
     pub fn remembering(mut self, mark: std::path::PathBuf) -> Self {
         if sent_recently(&mark) {
-            self.pacer = SendPacer::new(true);
+            self.pacer = SendPacer::with(true, self.pacing.0, self.pacing.1);
         }
         self.sent_mark = Some(mark);
         self
@@ -468,6 +477,9 @@ fn judge<T: DeserializeOwned>(
 /// chat is a supergroup; 1 per 3 s drew a refusal after 40 sends, Task 1.8;
 /// 1 per 3.5 s ran 10 minutes clean, Task 1.9) — and a full stop after
 /// Telegram says `retry_after`.
+const SEND_EVERY: Duration = Duration::from_millis(3500);
+const SEND_BURST: f64 = 2.0;
+
 pub(crate) struct SendPacer {
     state: Mutex<(TokenBucket, Option<Instant>)>,
 }
@@ -476,8 +488,12 @@ impl SendPacer {
     /// `recent`: this account sent within the last minute, so the burst is
     /// already spent.
     pub(crate) fn new(recent: bool) -> Self {
+        Self::with(recent, SEND_EVERY, SEND_BURST)
+    }
+
+    pub(crate) fn with(recent: bool, every: Duration, burst: f64) -> Self {
         let now = Instant::now();
-        let mut bucket = TokenBucket::new(1.0 / 3.5, 2.0, now);
+        let mut bucket = TokenBucket::new(1.0 / every.as_secs_f64().max(1e-6), burst.max(1.0), now);
         while recent && bucket.try_take(now) {}
         Self {
             state: Mutex::new((bucket, None)),
