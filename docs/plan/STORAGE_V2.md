@@ -72,7 +72,14 @@ Linux machine** and lands in the worker contract v2
 5. Streaming encryption and video layout.
 6. Long-lived shared-core design.
 
-Their notes and the combined report go into `docs/research/` when done.
+**All six tracks finished 2026-11-30:**
+- **Public** in `docs/research/2026-11-30-self-optimizing-storage/`:
+  overnight phone maintenance, thumbnail tiers and dense grids, long-lived
+  core design.
+- **Held privately** until the operator decides, because they touch security
+  properties of storage and deletion: packed storage and compaction,
+  coordination and Telegram's rules, streaming encryption and video.
+- The combined report is being written. The core plan follows from it.
 §10's proposals P1–P6 are **not approved**: the operator asked for this
 deeper research first.
 
