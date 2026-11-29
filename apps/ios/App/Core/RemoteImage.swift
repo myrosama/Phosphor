@@ -17,8 +17,19 @@ final class ImageCache: @unchecked Sendable {
         lock.withLock { hashes = [:]; missing = []; versions = [:]; videos = []; noFrame = [] }
         UserDefaults.standard.removeObject(forKey: "thumbVersions")
         try? FileManager.default.removeItem(at: Self.frameFolder)
-        try? FileManager.default.removeItem(at: Self.miniFolder)
+        clearMinis()
     }
+
+    /// Sign-out and "delete offline photos": memory and disk. A small image being made right now is not written
+    /// afterwards (the generation changed), so nothing of the old account comes back.
+    func clearMinis() {
+        lock.withLock {
+            miniGeneration += 1
+            try? FileManager.default.removeItem(at: Self.miniFolder)
+        }
+        minis.removeAllObjects()
+    }
+    private var miniGeneration = 0
     /// Fingerabdruck der Server-Vorschau (thumbhash). Ändert er sich (Bearbeitung, auch von anderem Gerät),
     /// bekommt die Vorschau eine neue Adresse → Zwischenspeicher wird umgangen.
     /// Fehlt er, hat der Server noch keine Vorschau gerechnet → `missing`: dann gar nicht erst anfragen (404),
@@ -230,24 +241,36 @@ final class ImageCache: @unchecked Sendable {
         await Self.miniGate.enter()
         defer { Task { await Self.miniGate.leave() } }
         guard !Task.isCancelled, let k = kind(.thumbnail) else { return nil }
-        let file = Self.miniFolder.appendingPathComponent(id)
-        let img = await Task.detached(priority: .userInitiated) { () -> UIImage? in
+        guard let file = miniFile(id) else { return nil }
+        let gen = lock.withLock { miniGeneration }
+        let img = await Task.detached(priority: .userInitiated) { [self] () -> UIImage? in
             if let d = try? Data(contentsOf: file), let i = UIImage(data: d)?.preparingForDisplay() { return i }
             guard let d = OfflineStore.shared.data(k, id), let i = Self.decode(d, maxPixel: Self.miniEdge) else { return nil }
-            try? FileManager.default.createDirectory(at: Self.miniFolder, withIntermediateDirectories: true)
-            try? i.jpegData(compressionQuality: 0.75)?.write(to: file, options: .atomic)
+            let jpeg = i.jpegData(compressionQuality: 0.75)
+            lock.withLock {
+                guard miniGeneration == gen else { return }      // signed out or cleared meanwhile
+                try? FileManager.default.createDirectory(at: Self.miniFolder, withIntermediateDirectories: true)
+                try? jpeg?.write(to: file, options: .atomic)
+            }
             return i
         }.value
-        if let img { minis.setObject(img, forKey: id as NSString, cost: Int(img.size.width * img.size.height * img.scale * img.scale * 4)) }
+        guard let img, lock.withLock({ miniGeneration == gen }) else { return nil }
+        minis.setObject(img, forKey: id as NSString, cost: Int(img.size.width * img.size.height * img.scale * img.scale * 4))
         return img
+    }
+
+    /// A tile's small-image file: the id plus its picture's version (thumbhash, edits), so a photo changed elsewhere
+    /// never shows its old tile. nil for ids that are not UUIDs: they come from the server and must not steer a path.
+    private func miniFile(_ id: String) -> URL? {
+        guard UUID(uuidString: id) != nil, let v = version(id) else { return nil }
+        let safe = v.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "+", with: "-")
+        return Self.miniFolder.appendingPathComponent("\(id)_\(safe)")
     }
     private static let miniGate = FrameGate(3)
     private static let miniFolder = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("minis", isDirectory: true)
-    private func dropMini(_ id: String) {
-        minis.removeObject(forKey: id as NSString)
-        try? FileManager.default.removeItem(at: Self.miniFolder.appendingPathComponent(id))
-    }
+    /// The old file needs no deleting: its name carries the old version, so it is never read again.
+    private func dropMini(_ id: String) { minis.removeObject(forKey: id as NSString) }
 
     /// Nur Speicher und iPhone – nie das Netz (dichte Zoom-Stufen, offline).
     func loadStored(_ id: String, _ size: ImmichClient.Size) async -> UIImage? {

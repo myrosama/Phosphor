@@ -119,6 +119,7 @@ final class OfflineStore: @unchecked Sendable {
             try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
         }
         lock.lock(); keys = [:]; sizes = [:]; lock.unlock()
+        ImageCache.shared.clearMinis()       // the dense levels' small images are made from these thumbnails
     }
 }
 
