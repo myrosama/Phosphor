@@ -204,7 +204,7 @@ impl Telegram {
         bytes: &[u8],
     ) -> Result<(Vec<u8>, String), CoreError> {
         let mut random = [0u8; 16];
-        getrandom::fill(&mut random)
+        crate::env::fill_random(&mut random)
             .map_err(|_| CoreError::Internal("no random numbers".to_owned()))?;
         let boundary = format!("dc{}", crate::disk_cache::hex(&random));
         let name = clean_name(name);
@@ -323,9 +323,7 @@ impl Telegram {
 }
 
 fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+    crate::env::now_unix()
 }
 
 /// Whether `mark` says this account sent within the last minute.

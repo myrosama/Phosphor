@@ -276,7 +276,7 @@ impl Core {
             }
             let _ = std::fs::remove_dir_all(&dir);
             let mut random = [0u8; 8];
-            getrandom::fill(&mut random)
+            crate::env::fill_random(&mut random)
                 .map_err(|_| release(CoreError::Internal("no random numbers".to_owned())))?;
             journal = Journal {
                 checksum,
@@ -637,7 +637,7 @@ fn job_id(request: &UploadRequest) -> String {
 fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     let failed = |e: std::io::Error| CoreError::Internal(format!("cannot keep the upload: {e}"));
     let mut random = [0u8; 8];
-    getrandom::fill(&mut random)
+    crate::env::fill_random(&mut random)
         .map_err(|_| CoreError::Internal("no random numbers".to_owned()))?;
     let tmp = path.with_extension(format!("{}.tmp", crate::disk_cache::hex(&random)));
     let written = std::fs::File::create(&tmp)

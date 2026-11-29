@@ -6,6 +6,7 @@ mod core;
 pub mod crypto;
 pub mod format;
 mod disk_cache;
+pub mod env;
 mod error;
 pub mod http;
 pub mod logging;
