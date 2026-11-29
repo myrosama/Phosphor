@@ -208,7 +208,8 @@ struct ViewerView: View {
         // the neighbours' previews before the swipe, not after it; focus drops what earlier swipes queued (this
         // photo stays in the list: its load may have only the page waiting on it)
         if let i = assets.firstIndex(where: { $0.id == id }) {
-            ThumbPrefetcher.shared.focus(on: [i, i + 1, i - 1, i + 2].filter(assets.indices.contains).map { assets[$0].id }, size: .preview)
+            ThumbPrefetcher.shared.focus(on: [i + 1, i - 1, i + 2].filter(assets.indices.contains).map { assets[$0].id },
+                                         keeping: [id], size: .preview)
         }
         if let a = current, a.isVideo, !Connectivity.shared.serverOffline { video.attach(a); video.play() } else { video.stop() }
     }

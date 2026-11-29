@@ -717,3 +717,86 @@ users → I4c follow-up; stale strings → I11).
 rest (Collections, an album, the map, Backup, Russian, hide/unhide) and the
 build of the Gate 3 fixes wait for Xcode's reinstall.
 
+
+## V1 — The viewer and the grid on the phone (four phone tests)            2026-11-28 – 11-30
+
+Plan and every round in [`plans/V1-viewer-feel.md`](plans/V1-viewer-feel.md);
+branch `ios/viewer-feel`.
+
+**Phone tests:** the operator recorded the app beside Apple Photos (and a file
+manager's viewer).
+
+**Built across the rounds:**
+- the photo flies between its tile and the screen (the system zoom transition
+  grew a black card);
+- no false "offline" (one slow request had set it);
+- no grey page after a swipe;
+- video bars hide only while frames move;
+- the grid pinch keeps the screen full and the same photo under the fingers;
+- the densest levels decode tile-sized images and keep them on disk (like
+  Photos' thumbnail tables): stutter there went from 250–500 ms/s to 0 ms/s on
+  the phone;
+- no background downloads on mobile data, when hot, or in Low Power Mode;
+- a filling loading ring after 2 s.
+
+**Honest record:**
+- The black zoom card and the old grid shrinking over black were
+  **HomeRoll's own** animations.
+- The "very buggy" zoom of the third test was **ours**: we transformed the
+  collection view itself, which HomeRoll's code warns against (SwiftUI sets
+  its frame; under a transform the width and columns go wrong). Fixed
+  (`b7facec`): only pictures are scaled.
+- A commit swept in an Xcode build folder (`build-device-test/`). It was
+  removed from the two unpushed commits by rewriting them, and the folder is
+  ignored now.
+
+**Gate 3:** two reviews per round (viewer transition; offline/thumbnails/
+video), plus the background security reviews (small-image cache: ids as
+paths, stale tiles after edits, delete with the offline photos, writes after
+sign-out). Every finding fixed or recorded in the plan.
+
+**Gate 2:** on the operator's iPhone 15 Pro Max (iOS 27.2.1), release builds;
+the app's stutter log (`leistung.log`) is read off the phone with `devicectl`.
+- Zoom-in from 3 to 1: 0 stutter.
+- Zoom-out: synthesized pinches do not zoom out on the Simulator or the phone,
+  so it is checked by hand only.
+
+**Superseded by D34:** the grid pinch becomes an Apple-style morph
+(interactive layout transition); the viewer's transition comes from Imora
+(D33), after the core work (D35).
+
+## I5 — Pictures from the core's media server            2026-11-30
+
+Plan: [`plans/I5-media-from-core.md`](plans/I5-media-from-core.md); branch
+`ios/i5-media-from-core`.
+
+- **Decision:** every picture URL points at the core's local media server
+  (thumbnails on the grid listener; previews and originals on the viewer
+  listener), with the worker routes as the fallback when the core is not
+  serving. A closed listener is asked for again once.
+- **Video stays on the worker** (D32), measured: through the core a v1 part
+  must arrive whole before its first byte is checked (10.9 s against 1.3 s).
+- **Back from `archive/p2-flutter-2.3` (C5):** `Cache-Control: no-store` on
+  media replies; `next=1` lowers a request to the Next class (preloads); a
+  per-class log line.
+- **Security (background review on the commit):** the worker's token now goes
+  only to the worker's own origin — a stale loopback port could have been
+  another app; no cached video address survives a listener change; the
+  media secret is redacted in the video diagnosis. Tests pin the first two.
+- **Tests:**
+  - `MediaURLTests` (5): picture URLs on the right listeners, `next=1` only
+    on preloads, the worker without the core, rebasing onto a reopened
+    listener, the token only for the worker;
+  - core media-server 20/20 and logging 7/7.
+- **Gate 2 (partly):**
+  - the Simulator loads through the core (loopback connections seen);
+  - installed on the operator's iPhone;
+  - timed numbers in RESEARCH §15.
+- **Gate 3 (2026-11-30):**
+  - security: no HIGH, LOWs fixed;
+  - spec: five MEDIUMs fixed (reconnect by role, the opened photo never a
+    preload, video really on the worker, one refresh at a time and only with
+    a core session, the offline fill at Next);
+  - the plan's "Gate 3" section lists everything;
+  - `MediaURLTests` 8, unit tests 17/17, routes and identity clean, the
+    motion test passes.

@@ -120,7 +120,8 @@ final class ImageCache: @unchecked Sendable {
     /// jede das Bild einzeln vom iPhone – Idee aus dem Fork vands2013); bricht der
     /// letzte Wartende ab (Kachel weggescrollt), wird auch der Download abgebrochen – wie Apple: Verbindungen
     /// gehören den Kacheln, die man gleich sieht, nicht denen, an denen man vorbeigewischt ist.
-    func load(_ id: String, _ size: ImmichClient.Size) async -> UIImage? {
+    /// `next`: a preload — the core's media server serves it after what is on screen.
+    func load(_ id: String, _ size: ImmichClient.Size, next: Bool = false) async -> UIImage? {
         let key = "\(id)-\(size.rawValue)"
         if let i = get(key) { return i }
         let entry: (task: Task<UIImage?, Never>, token: UUID) = lock.withLock {
@@ -136,7 +137,7 @@ final class ImageCache: @unchecked Sendable {
                 }
                 if let i = await self?.loadStored(id, size) { return i }
                 guard !Task.isCancelled, let self else { return nil }
-                if !self.isMissing(id), let url = ImmichClient.shared.thumbnailURL(id, size),
+                if !self.isMissing(id), let url = ImmichClient.shared.thumbnailURL(id, size, next: next),
                    let data = try? await ImmichClient.shared.data(url) {
                     if let k = self.kind(size), OfflineSync.enabledFlag { OfflineStore.shared.store(k, id, data) }
                     guard let ready = await Task.detached(priority: .userInitiated, operation: { Self.decode(data) }).value else { return nil }
@@ -177,7 +178,7 @@ final class ImageCache: @unchecked Sendable {
         await Self.frameGate.enter()
         defer { Task { await Self.frameGate.leave() } }
         var cg: CGImage?, unreadable = true
-        for url in [ImmichClient.shared.videoURL(id), ImmichClient.shared.originalURL(id)].compactMap({ $0 }) {
+        for url in [ImmichClient.shared.videoURL(id), ImmichClient.shared.workerOriginalURL(id)].compactMap({ $0 }) {
             guard !Task.isCancelled else { return nil }
             let gen = AVAssetImageGenerator(asset: ImmichClient.shared.avAsset(url))
             gen.appliesPreferredTrackTransform = true
@@ -301,7 +302,7 @@ final class ImageCache: @unchecked Sendable {
 
     func fetchToStore(_ id: String, _ k: OfflineStore.Kind) async {
         guard !OfflineStore.shared.has(k, id),
-              let url = ImmichClient.shared.thumbnailURL(id, k == .thumbnail ? .thumbnail : .preview),
+              let url = ImmichClient.shared.thumbnailURL(id, k == .thumbnail ? .thumbnail : .preview, next: true),   // background fill
               let data = try? await ImmichClient.shared.data(url) else { return }
         OfflineStore.shared.store(k, id, data)
     }
@@ -376,8 +377,10 @@ final class ThumbPrefetcher {
         pump()
     }
     /// Schwung endet bei `ids`: diese zuerst, alles andere Wartende verwerfen, laufende Fremde abbrechen.
-    func focus(on ids: [String], size: ImmichClient.Size) {
-        let keep = Set(ids)
+    /// `keeping`: ids not to cancel but not to queue either — the opened photo, whose page loads it at Opened
+    /// (queued here it could go out first as a `next=1` preload and share that download's lower class).
+    func focus(on ids: [String], keeping: [String] = [], size: ImmichClient.Size) {
+        let keep = Set(ids + keeping)
         queue.removeAll { !keep.contains($0.0) }
         for (id, t) in running where !keep.contains(id) { t.cancel(); running[id] = nil }
         prefetch(ids, size: size)
@@ -392,7 +395,7 @@ final class ThumbPrefetcher {
         while running.count < 6, !queue.isEmpty {
             let (id, size) = queue.removeFirst()
             running[id] = Task {
-                _ = await ImageCache.shared.load(id, size)
+                _ = await ImageCache.shared.load(id, size, next: true)      // everything here is a preload
                 running[id] = nil; pump()
             }
         }

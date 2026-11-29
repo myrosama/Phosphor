@@ -152,3 +152,68 @@ Also for §4/§5:
   6–8 row writes. 100k/day caps backups at roughly 13–16k photos a day, which
   matches D24. A `rev` index adds one write to every change; keep bulk create
   to one D1 batch per request as proposed.
+
+## 7. Storage format v2 — checked blocks and thumbnail packs (Mac, 2026-11-30, SPEC D32)
+
+**Asked of Linux; nothing built.** The full design and the research list are in
+[STORAGE_V2.md](STORAGE_V2.md). What contract v2 must carry:
+
+1. **`encryptionVersion`** on every asset and Drive file row (1 = today's
+   `[IV][ciphertext][tag]` per part; 2 = checked blocks, STORAGE_V2 §3).
+   Readers keep v1 forever; only writers switch.
+2. **Thumbnail location** on `AssetRow` (§4): either `thumbId` as today, or
+   `{packFileId, offset, length}`; previews the same, if R-3 says previews
+   are packed too.
+3. **Conversion:** a route (or the existing update) that swaps an asset's
+   `telegramChunks` / thumbnail to new file ids atomically. The old messages
+   are deleted only once Telegram confirms (as R3's deletes do), and the row's
+   `rev` bumps (§2), so other devices see it.
+4. **Byte routes:** for v2 files the worker need not serve bytes at all (the
+   core and the service worker read Telegram). The v1 byte routes stay for
+   old files until they are converted.
+
+**Questions for Linux:**
+- Does the website's service worker read ranges per block with WebCrypto at
+  an acceptable speed (R-5)?
+- Should the website's uploader write v2 at the same time as the core, or
+  later?
+- Is the D1 write budget fine with one pack row per pack plus a pack
+  reference per asset?
+- Does the website want to run the conversion job too?
+
+## 8. What the approved core plan needs from the worker (Mac, 2026-11-30, SPEC D40)
+
+From [CORE_PLAN.md](CORE_PLAN.md) §5 and §9. It replaces §7's item 2, where
+§7 differs. Asked of Linux; nothing is built.
+
+1. **Pack-directory rows:** one row per pack (its Telegram file ids, an
+   encrypted entry list with object id, tier, offset, length and hash,
+   `rev`, live or retired). Asset rows never change when packs are
+   rearranged. D1's maximum row size decides how many entries a row holds.
+2. **Library manifest row:**
+   - feature bits (compat / ro_compat / incompat) and algorithm ids;
+   - the minimum reader version;
+   - the wrapped master key;
+   - the maintenance lease: holder, token (incremented on every grant by
+     the worker's clock), expiry.
+3. **Device registry:** device id, core version, last seen.
+4. **Object rows:** `key_source`, the wrapped object key (opaque to the
+   worker), part locations, preview, `moovOffset`/`moovLength`, ThumbHash.
+   Deleting an object removes its wrapped key and writes a tombstone.
+5. **An opaque, client-encrypted extension field** on entries, stored and
+   synced without interpretation.
+6. **Batches:** a swap is one D1 batch, a compare-and-swap on the row's `rev`
+   and on the lease token, plus a garbage insert and the journal state, all
+   or nothing.
+7. **Capabilities:** the worker advertises which of these it serves, so a
+   core can fall back while some users' workers lag behind.
+8. **Server-mode libraries** (`encryptionMode: server`): what the worker
+   holds within the key hierarchy.
+
+**Live tests for Linux:**
+- **9:** D1 `meta.changes` on a CAS that matches no row inside a batch; does
+  it abort the batch? Maximum row size; point-in-time retention.
+- **14:** WebCrypto cost per 64 KiB block in Chrome, Safari and Firefox
+  service workers.
+- **15:** worker CPU per first-sync page, and D1 rows read for 50,000 items.
+- **Also:** does the website's Telegram proxy pass `Range` through?

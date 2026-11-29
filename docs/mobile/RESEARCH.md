@@ -628,3 +628,183 @@ MB/s (two parts at once); a video's first bytes took 9.2 s cold on this link
 (one run) — one encrypted 19 MiB part has to arrive before
 its first byte can be checked (SPEC C6); only a smaller first part would
 change that, a format change on both sides.
+
+## 15. Reading straight from Telegram: what is slow, and the format that fixes it        2026-11-30
+
+Measured on the test account from the MacBook (2026-11-29/30) for I5 and the
+storage v2 design ([`docs/plan/STORAGE_V2.md`](../plan/STORAGE_V2.md)).
+
+**The worker's video route** (`/api/assets/:id/video/playback`, a 30 MB
+`.mov`, two parts, `encryptionMode: server`):
+- `Range: bytes=0-1` answered in 2.1 s and 1.3 s, and `0-65535` in 2.3 s.
+- For each request the worker downloads and decrypts a whole 19 MB part.
+
+**Through the core** (`dc-cli bench scroll`, cache empty, a fresh process —
+so the slow-by-design key derivation is included):
+
+| | |
+|---|---|
+| 60 thumbnails at once | 4.2 s, 14.4/s, p50 2.2 s, p95 4.2 s, 0 rate-limited; one worker manifest call per thumbnail |
+| a preview opened mid-fling | 1.8 s |
+| a video's first bytes | **10.9 s** (P1 1.9: 9.2 s) |
+| for comparison, 60 thumbnails from the worker, 8 at a time | 6.7 s, p50 0.8 s, p95 1.1 s |
+
+**Telegram's file server answers byte ranges** (bot file link, one 19 MB
+part):
+- `bytes=0-1048575` → `206`, first byte 0.53 s, total 1.09 s;
+- the whole part → 6.0 s (3.3 MB/s);
+- four 5 MB ranges in parallel → 5.4 s (the link, not Telegram, was the
+  limit).
+
+**Why the video waits:** a v1 part is one AES-GCM message. The bytes can be
+decrypted at any offset, but only checked once all of the part has arrived.
+
+**How others solve it:**
+- **STREAM** (Hoang, Reyhanitabar, Rogaway, Vizár, 2015):
+  - [age](https://github.com/C2SP/C2SP/blob/main/age.md) uses 64 KiB chunks
+    with an 11-byte counter and a 1-byte last-chunk flag in the nonce;
+  - [Tink's AES-GCM-HKDF streaming AEAD](https://developers.google.com/tink/encrypt-large-files-or-data-streams)
+    derives a per-file key from a random salt, which is what one library-wide
+    key needs.
+- **Telegram:** bots download ≤ 20 MB a file, and a `file_path` link lasts at
+  least an hour. Range support is measured above, not documented.
+
+**What follows:**
+- Checked blocks for every file (SPEC D32) start a video after its first
+  block, at no extra sends.
+- A grid thumbnail's time is Telegram's first byte (~0.5 s) plus one worker
+  manifest call. The index (I6) removes the call, and thumbnail packs (R-3)
+  remove most of the downloads.
+
+## 16. Storage v2 research — R-1, R-2, R-3, R-4, R-6, R-7        2026-11-30
+
+For [`docs/plan/STORAGE_V2.md`](../plan/STORAGE_V2.md) §8, measured from the
+MacBook on the test account.
+
+**R-2: Telegram ranges** (one 19 MB part of a video, bot file link):
+
+| | |
+|---|---|
+| first byte, by range size | 16 KB 0.62 s · 64 KB 0.65 s · 256 KB 0.65 s · 1 MB 0.61 s — **latency-bound, not size-bound** |
+| total, by range size | 16 KB 0.62 s · 64 KB 1.02 s · 256 KB 1.02 s · 1 MB 1.28 s |
+| 20 × 64 KB ranges one after another | 16.3 s (0.81 s each) — **never read block by block in sequence** |
+| 40 × 64 KB ranges at once, same file | **1.0 s for all 40, all `206`, no throttling** |
+| one 1.2 MB range (≈ a screen of 60 packed thumbnails) | first byte 0.68 s, total 1.55 s |
+
+**R-1: block size** (the core's own `aes-gcm` 0.11.1, release build, Apple M2
+— the same ARM crypto instructions as recent iPhones), decrypt and check:
+
+| block | throughput | time a block |
+|---|---|---|
+| 16 KiB | 1.8 GB/s | 9 µs |
+| **64 KiB** | **2.9 GB/s** | **23 µs** |
+| 256 KiB | 3.4 GB/s | 77 µs |
+| 1 MiB | 3.8 GB/s | 278 µs |
+| 19 MiB (v1 part) | 3.8 GB/s | 5.3 ms |
+
+- Decryption runs ~1,000× faster than the network (~3 MB/s), so the block
+  size costs nothing in CPU.
+- Smaller blocks are checked and handed on sooner after their bytes arrive
+  (64 KiB ≈ 20 ms of download at 3 MB/s, against ~330 ms for 1 MiB).
+
+**R-4: where the test account's videos keep `moov`** (top-level boxes read
+with small ranges through the worker): all 6 sampled, from 1 MB to 740 MB, are
+`ftyp [wide] mdat moov` — **the index is at the end** (6–87 KB).
+- With v1 a player needs the first and the last 19 MB part before its first
+  frame.
+- With v2, two small ranges in parallel (~0.6 s).
+- Faststart at upload (moving `moov` to the front) makes it one.
+
+**R-3 input: sizes** (the app's offline store, all 2,123 items):
+- thumbnails: median **12.5 KB**, mean 13.1 KB, p95 21.2 KB, **28.4 MB in
+  all**, so the whole library's thumbnails fit in **two** 19 MB Telegram files;
+- previews: median 1.1 MB, p95 4.8 MB (25 stored).
+
+**R-7: a pack in the same album as the parts.** Telegram: "documents and audio
+files can be only grouped in an album with messages of the same type" (§14).
+Every file we send is a document, so a batch's thumbnail pack can ride in the
+batch's album: **no extra send**. Limits unchanged: up to 10 files, ~45 MB a
+request (P1 1.9).
+
+**R-6: a budget for converting old files:**
+- Sends stay at 17 a minute per channel. An album of two 19 MB parts is one
+  send, so conversion is bound by the uplink, not by Telegram.
+- It shares the channel with new backups, so it may only run when the
+  backup queue is empty (plus Wi-Fi, charging, idle).
+- D1 cost: one row update per converted asset.
+
+**Not measured here:** R-5 (the website's WebCrypto per block, Linux).
+
+## 17. K0 live tests (CORE_PLAN §12) — first round        2026-11-30
+
+Test account, test supergroup. The bot is an administrator with
+`can_delete_messages: true`. Run 2026-11-29 22:38–22:50 UTC from the MacBook.
+
+**Test 1 — deleting a 13-day-old message** (id 14362, a 9-byte file sent
+2026-11-17 07:20 UTC and kept for this):
+- `deleteMessage` → `400 Bad Request: message can't be deleted`;
+- `deleteMessages [14362]` → the same 400 (here it did *not* return True);
+- the message is still there afterwards;
+- a forward made seconds earlier, and a test message seconds old, deleted
+  fine.
+- **Confirmed: in our supergroup a bot cannot delete messages older than 48
+  hours, admin or not.** Bots can only add; real deletion is destroying keys
+  (D36).
+
+**Test 3 — editing that old message:** `editMessageMedia` replacing the
+document with an 11-byte placeholder → **ok**, and `edit_date` is set. The
+**old file id still downloads** after the edit (the original 9 bytes).
+- An edit tidies what a person scrolling the chat sees.
+- It does not make the old file unreachable by its id.
+
+**Test 2 — a deleted message's file:**
+- a fresh 1 KB random file was sent and its message deleted (ok, seconds
+  old);
+- its file id still downloads, byte-identical, right after deletion
+  (re-confirms RESEARCH §14).
+- **Re-checks due:** 1 hour (≈ 23:38 UTC 2026-11-29), 1 day, 1 week. The
+  file id is kept privately.
+
+**Test 4 — getFile** (one call per file, before any download):
+
+| | |
+|---|---|
+| cold, one at a time (20 files never asked for before) | p50 **458 ms**, p90 485 ms, max 550 ms |
+| warm (the same 20 again) | p50 445 ms: no server-side speed-up |
+| getFile + the file's first byte, cold | p50 **973 ms**, p90 1.04 s, max 2.0 s |
+| 120 getFile calls fired at once | all `200`, no 429, 1.7 s wall, p50 567 ms |
+
+- **getFile adds ~0.45 s to every cold read.** That is why the plan fetches
+  file paths ahead of need, and why packs (few files) matter.
+- Its rate is not the limit.
+- **Re-check due:** a file path taken at 22:41 UTC, reused after more than
+  an hour.
+
+**Test 7 — an album of one 200 KB "pack" plus two 19.93 MB files** (≈40 MB,
+documents) → ok:
+- 3 messages in one media group, 18.3 s including the upload from the Mac;
+- a 64 KB range from the middle of the second file → `206` in 0.72 s,
+  bytes identical;
+- all three deleted afterwards (seconds old).
+
+**Test 10 — micro tier sizes:**
+- **Method:** every one of the 2,123 stored thumbnails, centre-cropped to a
+  square, encoded with ImageIO on the Mac.
+- **WebP** cannot be encoded by ImageIO on macOS or iOS (decode only), so it
+  is not an option on the phone without a library.
+
+| | median | at 50,000 items |
+|---|---|---|
+| 32 px HEIC q50 / JPEG q50 | 1.2 KB / 1.6 KB | 57 / 75 MB |
+| 48 px HEIC q50 / JPEG q50 | 1.6 KB / 2.0 KB | 75 / 94 MB |
+| **64 px HEIC q50 / JPEG q50** | **1.9 KB / 2.4 KB** | **88 / 117 MB** |
+| 64 px JPEG q60 / q70 | 2.8 / 3.2 KB | 133 / 153 MB |
+
+- HEIC is ~25 % smaller, but Chrome and Firefox cannot decode it, and the
+  micro tier must open on the websites too.
+- **Result:** 64 px (23 columns need 51–57 px; 48 px would be upscaled),
+  **JPEG q50**: ~2.4 KB, ~117 MB at 50,000 items, ~5 MB for the test
+  library.
+
+**Not run in this round (later phases or Linux):** 5, 6, 8, 11, 12, 13, 16
+(with the code they test); 9, 14, 15 (Linux: D1, WebCrypto, first-sync CPU).

@@ -24,7 +24,7 @@ enum CoreBridge {
         do {
             let s = try await core.signIn(address: server, email: email, password: password)
             save(s)
-            adopt(s)
+            adopt(s); sessionInCore = true
             return s.name
         } catch { throw CoreFailure(message: message(error)) }
     }
@@ -36,14 +36,41 @@ enum CoreBridge {
         // The Keychain outlives a deleted app, UserDefaults does not: a session from an earlier install is dropped.
         guard UserDefaults.standard.bool(forKey: installKey) else { save(nil); return false }
         do { try core.restore(session: s) } catch { save(nil); return false }
-        adopt(s)
+        adopt(s); sessionInCore = true
         return true
     }
 
     static func signOut() {
+        sessionInCore = false
+        ImmichClient.shared.setMedia(grid: nil, viewer: nil)
         try? core?.signOut()
         save(nil)
     }
+
+    /// The core's media server addresses into the client (I5): at start, on every return to the app, and when a
+    /// request finds its listener closed. Off the main thread — opening a listener can take ~2 s. Without a core or a
+    /// session the client keeps using the worker's routes.
+    static func refreshMedia() async {
+        // one at a time: on resume dozens of tiles find the old port closed at once, and each call can block a
+        // thread in the core for ~2 s per listener
+        let task = refreshing.withLock { t -> Task<Void, Never> in
+            if let t { return t }
+            let n = Task.detached(priority: .userInitiated) {
+                // only with a session in the core (the debug token path has none: every picture would be a 401)
+                guard let core, sessionInCore else { return }
+                let a = try? core.mediaServer()
+                guard sessionInCore else { return }        // signed out meanwhile: don't set addresses again
+                ImmichClient.shared.setMedia(grid: a.flatMap { URL(string: $0.gridBase) }, viewer: a.flatMap { URL(string: $0.viewerBase) })
+            }
+            t = n
+            return n
+        }
+        await task.value
+        refreshing.withLock { if $0 == task { $0 = nil } }
+    }
+    private static let refreshing = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
+    /// The core holds the session (signed in or restored through it), so its media server can serve.
+    nonisolated(unsafe) private static var sessionInCore = false
 
     /// In the user's language by kind; otherwise the core's own words (the generated `errorDescription` shows the
     /// type name).

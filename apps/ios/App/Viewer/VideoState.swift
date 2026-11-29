@@ -60,8 +60,8 @@ final class VideoState {
 
     private func beginServer(_ asset: Asset) {
         guard let url = ImmichClient.shared.videoURL(asset.id) else { return }
-        source = url.path()
-        note("source: \(url.path())")
+        source = ImmichClient.shared.loggable(url)
+        note("source: \(source)")
         begin(asset, av: ImmichClient.shared.avAsset(url), local: false)
     }
 
@@ -87,8 +87,8 @@ final class VideoState {
             guard !local, playable == false else { return }
             let alt = await ImmichClient.shared.playableFallback(for: want)
             guard let self, self.id == want, let p = self.player else { return }
-            self.note("fallback: \(alt?.url.path() ?? "none found")")
-            if let alt { self.source = alt.url.path() }
+            self.note("fallback: \(alt.map { ImmichClient.shared.loggable($0.url) } ?? "none found")")
+            if let alt { self.source = ImmichClient.shared.loggable(alt.url) }
             guard let alt else { self.unplayable = true; self.pause(); return }
             p.replaceCurrentItem(with: AVPlayerItem(asset: alt))
             self.observeEnd(p)
