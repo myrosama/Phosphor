@@ -274,7 +274,7 @@ password ─PBKDF2→ key-encryption key ─wraps→ random master key (in the l
 | Tier | What | Size | Packed | Kept on the device | Made |
 |---|---|---|---|---|---|
 | T0 | ThumbHash | 21–25 B | in the row | always | at upload (exists) |
-| T1 micro | 64×64 centre-crop square **[decide: 64 or 48 px; JPEG or WebP after live test 10]** | ~1–2 KB (estimate) | yes: per time range + small batch packs merged geometrically | the whole tier, always (~50–100 MB at 50,000) | at upload; overnight for old items |
+| T1 micro | 64×64 centre-crop square, **JPEG q50** (live test 10) | **2.4 KB median** (measured) | yes: per time range + small batch packs merged geometrically | the whole tier, always (~50–100 MB at 50,000) | at upload; overnight for old items |
 | T2 thumbnail | **360 px on the short side (D39)**; 250 px for v1 uploads | 12.5 KB median at 250 px | yes: one pack per upload batch, in the batch's album; merged into timeline order overnight | cache, sized by policy | at upload; old ones repacked overnight |
 | T3 preview | JPEG | 1.1 MB median | no; read as parallel ranges | cache | at upload |
 | T4 original | camera bytes, unchanged | any; ≤ 19 MiB parts | never | on demand | at upload |
@@ -758,9 +758,9 @@ The apps are not rebuilt either:
 | 1 | What "delete" means: wrapped random keys (final) or derived keys (recoverable from the password + chat) | **DECIDED: wrapped — delete is final (D36)** |
 | 2 | Video: record the `moov` location, or remux to faststart | **DECIDED: record the location, original bytes kept (D37)** |
 | 3 | Old-file conversion: everything (earlier choice c), or videos + thumbnails + the micro tier | **DECIDED: narrow and optional — v1 stays readable; the operator can re-upload (D38)** |
-| 4 | Old messages after a delete or repack: leave them, or a placeholder edit | leave, decide after live test 3 |
+| 4 | Old messages after a delete or repack: leave them, or a placeholder edit | **DECIDED by live test 3 (D40 rule): leave them.** An edit works on old messages, but the old file still downloads by its id, so it buys no security (keys are destroyed, D36). A placeholder edit stays an option for tidying the chat history. |
 | 5 | Thumbnail size for new uploads: 250 px or 360 px short side | **DECIDED: 360 px short side (D39)** |
-| 6 | Micro tier: 64 or 48 px; format | 64 px; format after live test 10 |
+| 6 | Micro tier: 64 or 48 px; format | **DECIDED by live test 10 (D40 rule): 64 px square, JPEG q50** (~2.4 KB; HEIC is smaller but browsers cannot decode it; the phone cannot encode WebP) |
 | 7 | Key hierarchy: a random master key wrapped by the password key | yes (with Linux) |
 | 8 | Who maintains: any phone on charge, or one pinned device | **working default (D40): any, with optional pinning** |
 | 9 | Night screen and "Optimize now" UI: now or later | **working default (D40): core now, UI later** |
@@ -816,3 +816,18 @@ the worker's advertised capabilities).
 | K1–K9 | not started | |
 
 ### K0 log
+
+- **2026-11-30, first round** (RESEARCH §17):
+  - **Test 1:** bots cannot delete messages older than 48 h in our
+    supergroup (confirmed).
+  - **Test 3:** old messages can be edited, but the old file still
+    downloads.
+  - **Test 2:** a deleted message's file still downloads; re-checks due at
+    1 h, 1 day and 1 week.
+  - **Test 4:** getFile ≈ 0.45 s cold, getFile + first byte ≈ 1.0 s, 120 at
+    once with no 429; the >1 h path check is due.
+  - **Test 7:** pack + 2 × 19.93 MB in one album works, and ranges read
+    back.
+  - **Test 10:** 64 px JPEG q50, 2.4 KB.
+  - **Decisions 4 and 6 settled by these tests.**
+  - Gate 3 for I5 run and fixed.

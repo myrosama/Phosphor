@@ -734,3 +734,77 @@ request (P1 1.9).
 - D1 cost: one row update per converted asset.
 
 **Not measured here:** R-5 (the website's WebCrypto per block, Linux).
+
+## 17. K0 live tests (CORE_PLAN §12) — first round        2026-11-30
+
+Test account, test supergroup. The bot is an administrator with
+`can_delete_messages: true`. Run 2026-11-29 22:38–22:50 UTC from the MacBook.
+
+**Test 1 — deleting a 13-day-old message** (id 14362, a 9-byte file sent
+2026-11-17 07:20 UTC and kept for this):
+- `deleteMessage` → `400 Bad Request: message can't be deleted`;
+- `deleteMessages [14362]` → the same 400 (here it did *not* return True);
+- the message is still there afterwards;
+- a forward made seconds earlier, and a test message seconds old, deleted
+  fine.
+- **Confirmed: in our supergroup a bot cannot delete messages older than 48
+  hours, admin or not.** Bots can only add; real deletion is destroying keys
+  (D36).
+
+**Test 3 — editing that old message:** `editMessageMedia` replacing the
+document with an 11-byte placeholder → **ok**, and `edit_date` is set. The
+**old file id still downloads** after the edit (the original 9 bytes).
+- An edit tidies what a person scrolling the chat sees.
+- It does not make the old file unreachable by its id.
+
+**Test 2 — a deleted message's file:**
+- a fresh 1 KB random file was sent and its message deleted (ok, seconds
+  old);
+- its file id still downloads, byte-identical, right after deletion
+  (re-confirms RESEARCH §14).
+- **Re-checks due:** 1 hour (≈ 23:38 UTC 2026-11-29), 1 day, 1 week. The
+  file id is kept privately.
+
+**Test 4 — getFile** (one call per file, before any download):
+
+| | |
+|---|---|
+| cold, one at a time (20 files never asked for before) | p50 **458 ms**, p90 485 ms, max 550 ms |
+| warm (the same 20 again) | p50 445 ms: no server-side speed-up |
+| getFile + the file's first byte, cold | p50 **973 ms**, p90 1.04 s, max 2.0 s |
+| 120 getFile calls fired at once | all `200`, no 429, 1.7 s wall, p50 567 ms |
+
+- **getFile adds ~0.45 s to every cold read.** That is why the plan fetches
+  file paths ahead of need, and why packs (few files) matter.
+- Its rate is not the limit.
+- **Re-check due:** a file path taken at 22:41 UTC, reused after more than
+  an hour.
+
+**Test 7 — an album of one 200 KB "pack" plus two 19.93 MB files** (≈40 MB,
+documents) → ok:
+- 3 messages in one media group, 18.3 s including the upload from the Mac;
+- a 64 KB range from the middle of the second file → `206` in 0.72 s,
+  bytes identical;
+- all three deleted afterwards (seconds old).
+
+**Test 10 — micro tier sizes:**
+- **Method:** every one of the 2,123 stored thumbnails, centre-cropped to a
+  square, encoded with ImageIO on the Mac.
+- **WebP** cannot be encoded by ImageIO on macOS or iOS (decode only), so it
+  is not an option on the phone without a library.
+
+| | median | at 50,000 items |
+|---|---|---|
+| 32 px HEIC q50 / JPEG q50 | 1.2 KB / 1.6 KB | 57 / 75 MB |
+| 48 px HEIC q50 / JPEG q50 | 1.6 KB / 2.0 KB | 75 / 94 MB |
+| **64 px HEIC q50 / JPEG q50** | **1.9 KB / 2.4 KB** | **88 / 117 MB** |
+| 64 px JPEG q60 / q70 | 2.8 / 3.2 KB | 133 / 153 MB |
+
+- HEIC is ~25 % smaller, but Chrome and Firefox cannot decode it, and the
+  micro tier must open on the websites too.
+- **Result:** 64 px (23 columns need 51–57 px; 48 px would be upscaled),
+  **JPEG q50**: ~2.4 KB, ~117 MB at 50,000 items, ~5 MB for the test
+  library.
+
+**Not run in this round (later phases or Linux):** 5, 6, 8, 11, 12, 13, 16
+(with the code they test); 9, 14, 15 (Linux: D1, WebCrypto, first-sync CPU).
