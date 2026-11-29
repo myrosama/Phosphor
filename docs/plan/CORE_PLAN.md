@@ -1,6 +1,10 @@
 # The core plan — one core the whole ecosystem is built around
 
-**Status: draft for the operator's approval (2026-11-30).** Written from the
+**Status: APPROVED and started by the operator on 2026-11-30 (SPEC D40).**
+**After the core:** the iPhone app → the Android Photos app → the Photos
+website → the Drive app → the Drive website. **Every update shipped goes
+through the gates** (GATES.md).
+Progress is tracked in §16. Written from the
 deep research of 2026-11-30 (six research tracks plus a combined report), from
 STORAGE_V2.md, and from RESEARCH §12–16. Nothing in it is built yet, except
 where §2 says what exists today. Decisions marked **[decide]** are the
@@ -758,9 +762,9 @@ The apps are not rebuilt either:
 | 5 | Thumbnail size for new uploads: 250 px or 360 px short side | **DECIDED: 360 px short side (D39)** |
 | 6 | Micro tier: 64 or 48 px; format | 64 px; format after live test 10 |
 | 7 | Key hierarchy: a random master key wrapped by the password key | yes (with Linux) |
-| 8 | Who maintains: any phone on charge, or one pinned device | any, with optional pinning |
-| 9 | Night screen and "Optimize now" UI: now or later | core now, UI later |
-| 10 | Minimum-reader window | e.g. 30 days |
+| 8 | Who maintains: any phone on charge, or one pinned device | **working default (D40): any, with optional pinning** |
+| 9 | Night screen and "Optimize now" UI: now or later | **working default (D40): core now, UI later** |
+| 10 | Minimum-reader window | **working default (D40): 30 days** |
 | 11 | One pack-directory row per pack in contract v2 | yes (with Linux) |
 
 These replace STORAGE_V2 §10's proposals P1–P6 (the report's comparison is in
@@ -803,3 +807,12 @@ the worker's advertised capabilities).
   geometrically for this reason.
 - **Cross-machine work:** contract v2, the key hierarchy and the website's v2
   reader depend on the Linux machine.
+
+## 16. Progress (updated every sitting — "record every move")
+
+| Phase | State | Notes |
+|---|---|---|
+| K0 Decide and measure | **started 2026-11-30** | decisions 1, 2, 3, 5 made (D36–D39); 8, 9, 10 working defaults (D40); live tests: see the K0 log below |
+| K1–K9 | not started | |
+
+### K0 log
