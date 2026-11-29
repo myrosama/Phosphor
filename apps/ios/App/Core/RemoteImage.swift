@@ -178,7 +178,7 @@ final class ImageCache: @unchecked Sendable {
         await Self.frameGate.enter()
         defer { Task { await Self.frameGate.leave() } }
         var cg: CGImage?, unreadable = true
-        for url in [ImmichClient.shared.videoURL(id), ImmichClient.shared.originalURL(id)].compactMap({ $0 }) {
+        for url in [ImmichClient.shared.videoURL(id), ImmichClient.shared.workerOriginalURL(id)].compactMap({ $0 }) {
             guard !Task.isCancelled else { return nil }
             let gen = AVAssetImageGenerator(asset: ImmichClient.shared.avAsset(url))
             gen.appliesPreferredTrackTransform = true
@@ -302,7 +302,7 @@ final class ImageCache: @unchecked Sendable {
 
     func fetchToStore(_ id: String, _ k: OfflineStore.Kind) async {
         guard !OfflineStore.shared.has(k, id),
-              let url = ImmichClient.shared.thumbnailURL(id, k == .thumbnail ? .thumbnail : .preview),
+              let url = ImmichClient.shared.thumbnailURL(id, k == .thumbnail ? .thumbnail : .preview, next: true),   // background fill
               let data = try? await ImmichClient.shared.data(url) else { return }
         OfflineStore.shared.store(k, id, data)
     }
@@ -377,8 +377,10 @@ final class ThumbPrefetcher {
         pump()
     }
     /// Schwung endet bei `ids`: diese zuerst, alles andere Wartende verwerfen, laufende Fremde abbrechen.
-    func focus(on ids: [String], size: ImmichClient.Size) {
-        let keep = Set(ids)
+    /// `keeping`: ids not to cancel but not to queue either — the opened photo, whose page loads it at Opened
+    /// (queued here it could go out first as a `next=1` preload and share that download's lower class).
+    func focus(on ids: [String], keeping: [String] = [], size: ImmichClient.Size) {
+        let keep = Set(ids + keeping)
         queue.removeAll { !keep.contains($0.0) }
         for (id, t) in running where !keep.contains(id) { t.cancel(); running[id] = nil }
         prefetch(ids, size: size)

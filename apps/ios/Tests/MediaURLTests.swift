@@ -37,6 +37,7 @@ final class MediaURLTests: XCTestCase {
     }
 
     func testWithoutTheCoreTheWorkerAsBefore() throws {
+        api.setMedia(grid: nil, viewer: nil)     // the host app may have set addresses on its own launch
         let thumb = try XCTUnwrap(api.thumbnailURL(id, .thumbnail))
         XCTAssertEqual(thumb.host(), "worker.example")
         XCTAssertFalse(api.isMedia(thumb))
@@ -61,7 +62,30 @@ final class MediaURLTests: XCTestCase {
         let old = try XCTUnwrap(api.originalURL(id))
         let newViewer = URL(string: "http://127.0.0.1:50009/othersecret")!
         api.setMedia(grid: grid, viewer: newViewer)
-        let moved = try XCTUnwrap(api.rebased(old, from: viewer))
+        let moved = try XCTUnwrap(api.rebased(old, from: viewer, grid: false))
         XCTAssertEqual(moved.absoluteString, old.absoluteString.replacingOccurrences(of: viewer.absoluteString, with: newViewer.absoluteString))
+    }
+
+    /// Both listeners reopen (the app slept): each old address goes to the listener with its own role — a thumbnail
+    /// must not land on the viewer's listener, where it would run at Opened ahead of the photo the user opened.
+    func testBothListenersMoveAndKeepTheirRoles() throws {
+        api.setMedia(grid: grid, viewer: viewer)
+        let oldThumb = try XCTUnwrap(api.thumbnailURL(id, .thumbnail))
+        let oldOriginal = try XCTUnwrap(api.originalURL(id))
+        let newGrid = URL(string: "http://127.0.0.1:50101/newgrid")!, newViewer = URL(string: "http://127.0.0.1:50102/newviewer")!
+        api.setMedia(grid: newGrid, viewer: newViewer)
+        XCTAssertTrue(try XCTUnwrap(api.rebased(oldThumb, from: grid, grid: true)).absoluteString.hasPrefix(newGrid.absoluteString + "/"))
+        XCTAssertTrue(try XCTUnwrap(api.rebased(oldOriginal, from: viewer, grid: false)).absoluteString.hasPrefix(newViewer.absoluteString + "/"))
+    }
+
+    /// Video, and AVFoundation's fallback original, stay on the worker until storage v2 (D32).
+    func testVideoFallbackStaysOnTheWorker() throws {
+        api.setMedia(grid: grid, viewer: viewer)
+        XCTAssertEqual(try XCTUnwrap(api.workerOriginalURL(id)).host(), "worker.example")
+    }
+
+    /// Redaction fails closed: any loopback address without the expected shape shows no path at all.
+    func testLoggableNeverShowsASecret() {
+        XCTAssertEqual(api.loggable(URL(string: "http://127.0.0.1:1234/somesecret/x")!), "core:[redacted]")
     }
 }

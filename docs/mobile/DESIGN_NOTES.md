@@ -792,4 +792,11 @@ Plan: [`plans/I5-media-from-core.md`](plans/I5-media-from-core.md); branch
   - the Simulator loads through the core (loopback connections seen);
   - installed on the operator's iPhone;
   - timed numbers in RESEARCH §15.
-- **Gate 3:** the two agent reviews are still to run.
+- **Gate 3 (2026-11-30):**
+  - security: no HIGH, LOWs fixed;
+  - spec: five MEDIUMs fixed (reconnect by role, the opened photo never a
+    preload, video really on the worker, one refresh at a time and only with
+    a core session, the offline fill at Next);
+  - the plan's "Gate 3" section lists everything;
+  - `MediaURLTests` 8, unit tests 17/17, routes and identity clean, the
+    motion test passes.

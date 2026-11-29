@@ -31,11 +31,12 @@ final class ImmichClient: NSObject, URLSessionDelegate, @unchecked Sendable {
     /// For the media server only: no Authorization (the secret is in the path), no URL cache (the core keeps the bytes;
     /// decrypted pictures must not pile up in iOS's cache), and enough connections for a grid full of tiles.
     private let mediaSession: URLSession = {
-        let c = URLSessionConfiguration.default
+        let c = URLSessionConfiguration.ephemeral          // nothing written to disk
         c.urlCache = nil
         c.requestCachePolicy = .reloadIgnoringLocalCacheData
+        c.httpCookieStorage = nil; c.httpShouldSetCookies = false   // no cookies to or from 127.0.0.1
         c.httpMaximumConnectionsPerHost = 24
-        c.timeoutIntervalForRequest = 60          // an original may wait for a whole 19 MB part from Telegram
+        c.timeoutIntervalForRequest = 120         // a v1 part arrives whole: 19 MB at ~1.3 Mbit/s still fits
         return URLSession(configuration: c)
     }()
     private var session: URLSession!
@@ -130,7 +131,8 @@ final class ImmichClient: NSObject, URLSessionDelegate, @unchecked Sendable {
 
     /// For logs and the video diagnosis: a media-server address without its secret (the part from `/api/` on).
     func loggable(_ url: URL) -> String {
-        guard url.host() == "127.0.0.1", let r = url.path().range(of: "/api/") else { return url.path() }
+        guard url.host() == "127.0.0.1" || url.host() == "localhost" || isMedia(url) else { return url.path() }
+        guard let r = url.path().range(of: "/api/") else { return "core:[redacted]" }   // fail closed
         return "core:" + url.path()[r.lowerBound...]
     }
 
@@ -346,14 +348,18 @@ final class ImmichClient: NSObject, URLSessionDelegate, @unchecked Sendable {
     }
     /// Served by the core's media server (either listener)?
     func isMedia(_ url: URL) -> Bool { mediaBase(of: url) != nil }
-    private func mediaBase(of url: URL) -> URL? {
+    /// Which listener `url` was made for, and its base address then.
+    private func mediaBase(of url: URL) -> (base: URL, grid: Bool)? {
         guard let m = mediaLock.withLock({ media }) else { return nil }
-        return [m.grid, m.viewer].first { url.absoluteString.hasPrefix($0.absoluteString + "/") }
+        if url.absoluteString.hasPrefix(m.grid.absoluteString + "/") { return (m.grid, true) }
+        if url.absoluteString.hasPrefix(m.viewer.absoluteString + "/") { return (m.viewer, false) }
+        return nil
     }
-    /// The same request on the listener that now holds `old`'s role (a closed listener reopens on a new port).
-    func rebased(_ url: URL, from old: URL) -> URL? {
+    /// The same request on the listener that now holds the same role (grid or viewer) — a closed listener reopens
+    /// on a new port with a new secret, so the role is remembered from before, not guessed from the new addresses.
+    func rebased(_ url: URL, from old: URL, grid: Bool) -> URL? {
         guard let m = mediaLock.withLock({ media }), url.absoluteString.hasPrefix(old.absoluteString + "/") else { return nil }
-        let now = old.port == m.grid.port || old.path == m.grid.path ? m.grid : m.viewer
+        let now = grid ? m.grid : m.viewer
         return URL(string: now.absoluteString + url.absoluteString.dropFirst(old.absoluteString.count))
     }
 
@@ -366,7 +372,9 @@ final class ImmichClient: NSObject, URLSessionDelegate, @unchecked Sendable {
     /// VP9, AV1, MKV: Laufzeit lesbar, Bild schwarz – Issue #1): dann das Original (falls nur die umgewandelte
     /// Datei nicht passt). nil = auch das nicht.
     func playableFallback(for id: String) async -> AVURLAsset? {
-        for u in [originalURL(id)].compactMap({ $0 }) {
+        // the worker's address: video stays on the worker until storage v2 (D32) — through the core a v1 part
+        // arrives whole before its first byte (10.9 s)
+        for u in [workerOriginalURL(id)].compactMap({ $0 }) {
             let a = avAsset(u)
             if (try? await a.load(.isPlayable)) == true {
                 videoLock.withLock { videoFallback[id] = u }
@@ -396,12 +404,15 @@ final class ImmichClient: NSObject, URLSessionDelegate, @unchecked Sendable {
         }
     }
 
+    /// The original from the worker, for AVFoundation (video stays on the worker until v2, D32).
+    func workerOriginalURL(_ id: String) -> URL? { try? url("assets/\(id)/original", query: ["edited": "true"]) }
+
     func originalURL(_ id: String, edited: Bool = true) -> URL? {
         mediaURL(grid: false, "assets/\(id)/original") ?? (try? url("assets/\(id)/original", query: ["edited": edited ? "true" : "false"]))
     }
 
     func data(_ url: URL) async throws -> Data {
-        if let base = mediaBase(of: url) { return try await mediaData(url, base: base) }
+        if let b = mediaBase(of: url) { return try await mediaData(url, base: b.base, grid: b.grid) }
         let (d, resp): (Data, URLResponse)
         do { (d, resp) = try await session.data(for: try authorized(url)); Connectivity.report(nil) }
         catch { Connectivity.report(error); throw error }
@@ -413,20 +424,24 @@ final class ImmichClient: NSObject, URLSessionDelegate, @unchecked Sendable {
 
     /// From the core's media server. Not counted for "offline" (that is about the worker). A listener the phone closed
     /// (after the app slept) reopens on a new port: ask the core for its addresses once and try again there.
-    private func mediaData(_ url: URL, base: URL) async throws -> Data {
+    private func mediaData(_ url: URL, base: URL, grid: Bool) async throws -> Data {
         var target = url
         for attempt in 0..<2 {
+            let failure: Error
             do {
                 let (d, resp) = try await mediaSession.data(from: target)
-                guard let h = resp as? HTTPURLResponse, (200..<300).contains(h.statusCode) else {
-                    throw APIError.http((resp as? HTTPURLResponse)?.statusCode ?? 0, "Medien")
-                }
-                return d
-            } catch let e as URLError where attempt == 0 && [.cannotConnectToHost, .networkConnectionLost].contains(e.code) {
-                await CoreBridge.refreshMedia()
-                guard let moved = rebased(url, from: base) else { throw e }
-                target = moved
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if (200..<300).contains(code) { return d }
+                // 403: the port now belongs to a reopened listener (another secret) — anything else is the answer
+                guard code == 403 else { throw APIError.http(code, "Medien") }
+                failure = APIError.http(code, "Medien")
+            } catch let e as URLError where [.cannotConnectToHost, .networkConnectionLost].contains(e.code) {
+                failure = e
             }
+            guard attempt == 0 else { throw failure }
+            await CoreBridge.refreshMedia()
+            guard let moved = rebased(url, from: base, grid: grid) else { throw failure }
+            target = moved
         }
         throw URLError(.cannotConnectToHost)
     }

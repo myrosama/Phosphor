@@ -65,6 +65,8 @@ struct RootView: View {
             }
             // wie Fotos: geschützte Alben sperren sich wieder, sobald die App in den Hintergrund geht
             guard p == .background else { return }
+            // the phone may close the listeners and another app take the port: until the next refresh, the worker
+            ImmichClient.shared.setMedia(grid: nil, viewer: nil)
             BackupEngine.shared.schedule()
             OfflineSync.shared.stop()
             app.privateUnlocked = false

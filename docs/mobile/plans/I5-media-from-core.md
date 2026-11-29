@@ -77,7 +77,7 @@ On the operator's iPhone, release build, test account:
   - pictures (thumbnails, previews, originals) through the core's media
     server, with the worker routes as the fallback;
   - the three media-server fixes back from the archive;
-  - `MediaURLTests` (4 tests);
+  - `MediaURLTests` (8 tests after Gate 3);
   - core media-server tests 20/20, logging tests 7/7.
 - **Measured through the core** (`dc-cli bench scroll`, from the Mac, cache
   empty), against the worker:
@@ -99,6 +99,39 @@ On the operator's iPhone, release build, test account:
       sees bytes before they are verified;
     - (b) new uploads in small encrypted segments — a format change with
       Linux (contract v2).
+
+## Gate 3 (2026-11-30) — two reviews, findings fixed
+
+**Security review:** no HIGH; the token never leaves the worker's origin; no
+secret is logged.
+
+**Spec review:** five MEDIUMs, all fixed. Commit "I5 Gate 3 fixes", with
+`MediaURLTests` covering the role, the video and the redaction cases:
+- **Reconnect by role:** a reopened listener's address is chosen by the old
+  address's role (grid or viewer), so thumbnails never retry on the viewer
+  listener at Opened. A 403 (another secret on the old port) also triggers
+  the one retry.
+- **The opened photo is never sent as a `next=1` preload:** the viewer
+  passes it as `keeping:` instead of queueing it.
+- **Video stays on the worker for real:** `playableFallback` and the poster
+  frame's fallback use `workerOriginalURL`.
+- **One refresh at a time:** concurrent callers share one task. Addresses
+  are set only while the core holds the session (none on the debug token
+  path, and none after sign-out).
+- **The offline fill** asks with `next=1`.
+
+**Also fixed:**
+- addresses dropped when the app goes to the background (another app could
+  take a closed port);
+- the media session is ephemeral with no cookies;
+- redaction fails closed;
+- the idle timeout is 120 s for slow links;
+- `testWithoutTheCore…` no longer races the host app.
+
+**Recorded, not changed:**
+- `size=fullsize` maps to the preview in the core, as in the worker.
+- The per-class log line is info level, so it shows in debug builds; Gate 2
+  reads it from a debug build.
 
 ## Not in I5
 
