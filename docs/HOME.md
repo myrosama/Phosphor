@@ -18,6 +18,7 @@ plain Markdown, so it reads the same on GitHub. Updated 2026-11-30.
   why; every operator decision, dated.
 - [The engine plan](plan/ENGINE.md): the layers, the order of work (tasks C,
   I, later A for Android), the research questions.
+- [**THE PIVOT of 2026-11-30**](plan/PIVOT_2026-11-30.md): one page with what changed in our thinking (stream every block as soon as it arrives instead of waiting for 19 MB; delete = destroy a key; thumbnail packs; D1 is the ceiling; a core charter; the core before the animations), the evidence, and where each part lives.
 - [**THE CORE PLAN**](plan/CORE_PLAN.md): one core the whole ecosystem is
   built around: the charter, formats and keys, tiers, video, the overnight
   engine, coordination and deletion, verification, the build order (K0–K9),

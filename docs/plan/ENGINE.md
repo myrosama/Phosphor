@@ -175,6 +175,8 @@ Linux machine's.
 
 # Part 2 — The rebuild (SPEC D26): native apps on one core
 
+> **Pivot, 2026-11-30:** the core's design is now [CORE_PLAN.md](CORE_PLAN.md) (why: [PIVOT_2026-11-30.md](PIVOT_2026-11-30.md)). Its build order K0–K9 supersedes the order below where they differ; the C and I task names map onto it (CORE_PLAN §13).
+
 **Decided by the operator 2026-11-19:** the Immich Flutter mobile fork is
 dropped; Photos (and later Drive) become native apps — **SwiftUI on iOS
 (iPhone first), Kotlin + Jetpack Compose on Android** — thin over the Rust
