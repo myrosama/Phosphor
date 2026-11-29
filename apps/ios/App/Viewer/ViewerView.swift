@@ -436,6 +436,8 @@ private struct ZoomableImage: View {
     /// Der Clip wird vorher geladen (sonst ist das feste Zeitfenster beim Streamen oft vorbei, bevor ein Bild kommt).
     @State private var vitality: URL?
     @State private var vitalityShown = false
+    /// The sharp picture is still coming after 2 s: a ring at the photo's corner, so it doesn't look stuck
+    @State private var slow = false
 
     var body: some View {
         // Zoom wie in Fotos über eine UIScrollView (GitHub #52): Pinch am Fingerpunkt, gezoomt frei schieben mit
@@ -451,6 +453,15 @@ private struct ZoomableImage: View {
             if Connectivity.shared.serverOffline && chrome && scale <= 1.01 {
                 OfflineBadge(text: String(localized: "Offline – Vorschau, Original nicht verfügbar")).padding(.bottom, 170)
             }
+        }
+        .task(id: asset.id) {
+            // waits on the same download as the page (shared in ImageCache), not a second one
+            let c = ImageCache.shared
+            guard c.get("\(asset.id)-preview") == nil, c.canLoad(asset.id) else { return }
+            let mark = Task { try? await Task.sleep(for: .seconds(2)); if !Task.isCancelled { withAnimation(.easeIn(duration: 0.2)) { slow = true } } }
+            _ = await c.load(asset.id, .preview)
+            mark.cancel()
+            withAnimation(.easeOut(duration: 0.2)) { slow = false }
         }
         .task(id: live) {
             guard live == .longExposure, exposure == nil, let v = asset.livePhotoVideoId else { return }
@@ -508,6 +519,9 @@ private struct ZoomableImage: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
+        .overlay(alignment: .bottomTrailing) {
+            if slow, full == nil { LoadingMark().padding(10).transition(.opacity) }
+        }
         .contentShape(.rect)
         .onLongPressGesture(minimumDuration: 0.3, perform: {}, onPressingChanged: { p in
             if asset.isLivePhoto, live == .live, scale <= 1.01 { playLive = p }
@@ -542,6 +556,33 @@ private struct VideoPage: View {
         .onChange(of: Connectivity.shared.serverOffline) { _, off in
             // only the page on screen: a neighbouring video page started off-screen, with sound
             if !off, isCurrent, video.id.isEmpty || video.id == asset.id { video.attach(asset); video.play() }
+        }
+    }
+}
+
+/// Apple's "still loading" mark (Photos shows it while an original downloads): a white ring with a turning wedge.
+/// No percentage — the download reports none — so the wedge turns instead of filling.
+struct LoadingMark: View {
+    @State private var turn = false
+    var body: some View {
+        ZStack {
+            Circle().stroke(.white, lineWidth: 2)
+            Wedge().fill(.white).padding(4)
+                .rotationEffect(.degrees(turn ? 360 : 0))
+                .animation(.linear(duration: 1.1).repeatForever(autoreverses: false), value: turn)
+        }
+        .frame(width: 24, height: 24)
+        .shadow(color: .black.opacity(0.4), radius: 2)
+        .onAppear { turn = true }
+        .accessibilityLabel(String(localized: "Wird geladen"))
+    }
+    private struct Wedge: Shape {
+        func path(in r: CGRect) -> Path {
+            var p = Path()
+            p.move(to: CGPoint(x: r.midX, y: r.midY))
+            p.addArc(center: CGPoint(x: r.midX, y: r.midY), radius: r.width / 2, startAngle: .degrees(-90), endAngle: .degrees(0), clockwise: false)
+            p.closeSubpath()
+            return p
         }
     }
 }

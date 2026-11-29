@@ -7,14 +7,17 @@ import AVFoundation
 final class ImageCache: @unchecked Sendable {
     static let shared = ImageCache()
     private let cache = NSCache<NSString, UIImage>()
-    init() { cache.totalCostLimit = 200 << 20 }
+    /// Tile-sized decodes for the dense levels, apart from `cache` so neither evicts the other
+    private let minis = NSCache<NSString, UIImage>()
+    init() { cache.totalCostLimit = 200 << 20; minis.totalCostLimit = 64 << 20 }
     func get(_ k: String) -> UIImage? { cache.object(forKey: k as NSString) }
     /// Abmelden: alle Bilder und Fassungen des Kontos vergessen
     func purge() {
-        cache.removeAllObjects()
+        cache.removeAllObjects(); minis.removeAllObjects()
         lock.withLock { hashes = [:]; missing = []; versions = [:]; videos = []; noFrame = [] }
         UserDefaults.standard.removeObject(forKey: "thumbVersions")
         try? FileManager.default.removeItem(at: Self.frameFolder)
+        try? FileManager.default.removeItem(at: Self.miniFolder)
     }
     /// Fingerabdruck der Server-Vorschau (thumbhash). Ändert er sich (Bearbeitung, auch von anderem Gerät),
     /// bekommt die Vorschau eine neue Adresse → Zwischenspeicher wird umgangen.
@@ -45,7 +48,7 @@ final class ImageCache: @unchecked Sendable {
         lock.unlock()
         if let old, old != h {
             for s in ["thumbnail", "preview", "fullsize"] { cache.removeObject(forKey: "\(id)-\(s)" as NSString) }
-            cache.removeObject(forKey: "ph-\(id)" as NSString)
+            cache.removeObject(forKey: "ph-\(id)" as NSString); dropMini(id)
         }
         if arrived || (old != nil && old != h) {
             DispatchQueue.main.async { NotificationCenter.default.post(name: .thumbChanged, object: id) }
@@ -85,6 +88,7 @@ final class ImageCache: @unchecked Sendable {
     func bump(_ id: String) {
         let d = lock.withLock { versions[id] = String(Int(Date().timeIntervalSince1970)); return versions }
         UserDefaults.standard.set(d, forKey: "thumbVersions")
+        dropMini(id)
         for s in ["thumbnail", "preview", "fullsize"] {
             cache.removeObject(forKey: "\(id)-\(s)" as NSString)
             try? FileManager.default.removeItem(at: Self.frameFolder.appendingPathComponent("\(id)-\(s).jpg"))
@@ -196,16 +200,53 @@ final class ImageCache: @unchecked Sendable {
     /// dann dekodierte der Hauptthread beim Anzeigen (Profiler: VP8 auf dem Main-Thread).
     /// (`CGImageSourceCreateImageAtIndex` + ShouldCacheImmediately entpackt WebP trotzdem erst beim Zeichnen –
     /// die Thumbnail-Funktion liefert immer ein fertiges Bitmap, hier in Originalgröße.)
-    nonisolated static func decode(_ data: Data) -> UIImage? {
+    nonisolated static func decode(_ data: Data, maxPixel: CGFloat? = nil) -> UIImage? {
         guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return UIImage(data: data) }
-        let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
-        let w = props?[kCGImagePropertyPixelWidth] as? Int ?? 0, h = props?[kCGImagePropertyPixelHeight] as? Int ?? 0
+        let edge: Int
+        if let maxPixel { edge = Int(maxPixel) } else {
+            let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
+            edge = max(props?[kCGImagePropertyPixelWidth] as? Int ?? 0, props?[kCGImagePropertyPixelHeight] as? Int ?? 0, 1)
+        }
         let opts: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
                                      kCGImageSourceShouldCacheImmediately: true,
                                      kCGImageSourceCreateThumbnailWithTransform: true,
-                                     kCGImageSourceThumbnailMaxPixelSize: max(w, h, 1)]
+                                     kCGImageSourceThumbnailMaxPixelSize: edge]
         guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return UIImage(data: data) }
         return UIImage(cgImage: cg)
+    }
+
+    /// Pixel edge of a dense tile's image: 23 columns ≈ 18 pt, 15 ≈ 28 pt, at 3× (one size serves both levels).
+    static let miniEdge: CGFloat = 72
+
+    /// The dense-level image from memory only: the grid's thumbnail if decoded, else the tile-sized one.
+    func mini(_ id: String) -> UIImage? { get("\(id)-thumbnail") ?? minis.object(forKey: id as NSString) }
+
+    /// Tile-sized image from what is on the phone, never the network. Decoding a stored thumbnail at full size for
+    /// each of ~1,000 tiles on screen was most of the CPU while flicking the densest level. Like Photos' thumbnail
+    /// tables, each tile's small image is kept on disk once made (~2 KB), so later launches read that instead of
+    /// scaling the thumbnail again. At most three at once; a tile scrolled away before its turn costs nothing.
+    func loadMini(_ id: String) async -> UIImage? {
+        if let i = mini(id) { return i }
+        await Self.miniGate.enter()
+        defer { Task { await Self.miniGate.leave() } }
+        guard !Task.isCancelled, let k = kind(.thumbnail) else { return nil }
+        let file = Self.miniFolder.appendingPathComponent(id)
+        let img = await Task.detached(priority: .userInitiated) { () -> UIImage? in
+            if let d = try? Data(contentsOf: file), let i = UIImage(data: d)?.preparingForDisplay() { return i }
+            guard let d = OfflineStore.shared.data(k, id), let i = Self.decode(d, maxPixel: Self.miniEdge) else { return nil }
+            try? FileManager.default.createDirectory(at: Self.miniFolder, withIntermediateDirectories: true)
+            try? i.jpegData(compressionQuality: 0.75)?.write(to: file, options: .atomic)
+            return i
+        }.value
+        if let img { minis.setObject(img, forKey: id as NSString, cost: Int(img.size.width * img.size.height * img.scale * img.scale * 4)) }
+        return img
+    }
+    private static let miniGate = FrameGate(3)
+    private static let miniFolder = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("minis", isDirectory: true)
+    private func dropMini(_ id: String) {
+        minis.removeObject(forKey: id as NSString)
+        try? FileManager.default.removeItem(at: Self.miniFolder.appendingPathComponent(id))
     }
 
     /// Nur Speicher und iPhone – nie das Netz (dichte Zoom-Stufen, offline).
@@ -326,9 +367,10 @@ extension Notification.Name {
     static let thumbChanged = Notification.Name("thumbChanged")
 }
 
-/// Zählt gleichzeitige Standbild-Abrufe aus Videos (höchstens zwei).
+/// Zählt gleichzeitige Arbeiten (Standbilder aus Videos: höchstens zwei; kleine Kachelbilder: drei).
 private actor FrameGate {
-    private var free = 2
+    private var free: Int
+    init(_ n: Int = 2) { free = n }
     private var waiting: [CheckedContinuation<Void, Never>] = []
     func enter() async {
         if free > 0 { free -= 1; return }

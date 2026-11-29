@@ -101,6 +101,40 @@ good but sloppy. The recording showed:
 - **Simulator note:** a synthesized zoom-out pinch never reaches the grid
   (it scrolls instead), so zooming out is checked on the phone.
 
+## Third phone test (2026-11-29 22:18) — zoom buggy, hot phone
+
+The operator: the grid zoom is "just not working and very buggy"; zooming out
+to the densest level lags, and the iPhone overheats; "optimized as much as
+possible"; and a loader like Photos' ring on photos that take 2+ seconds.
+
+- **Zoom in showed black around a shrinking grid:** a collection view only
+  has cells for its own bounds. Zooming in, the new level now stays full size
+  under the growing snapshot.
+- **A different photo under the fingers after zooming:** the level change
+  centred the anchor tile on the fingers. It now keeps the same spot of that
+  photo there.
+- **Heat:**
+  - My round-2 change downloaded thumbnails on mobile data in the
+    background. Background downloads are Wi-Fi only again, and pause when the
+    phone is hot (serious or critical) or in Low Power Mode.
+  - The densest level decoded every tile's stored thumbnail at full size.
+- **Densest level** (profiled on the Simulator, 30 s of flicking at 23
+  columns):
+  - Tiles decode at their own size (72 px), three at a time, into their own
+    memory cache. They are also kept on disk once made (Caches/minis), like
+    Photos' thumbnail tables, and dropped on edit or sign-out.
+  - No blur images and no server requests while moving; at 15 columns the
+    missing tiles are fetched once the grid rests.
+  - The scroll bar no longer re-sorts ~1,000 tile views on every frame. It
+    sits above them by z position, and the grid hands it its touches.
+  - Measured: image work 4.5 s → 1.8 s, scroll-bar work 0.4 s → 0.02 s.
+- **Loader:** after 2 s without the sharp picture, a white ring with a turning
+  wedge appears at the photo's corner, like Photos' download ring. It shows no
+  percentage because the download reports none. Videos already show a
+  spinner while waiting.
+- **Tests:** `UITests/DenseScrollTests` (load for the profiler).
+  `ViewerFeelTests` ends with a zoom-in pinch, checked frame by frame.
+
 ## Not in this pass
 
 - The sideways poster of some videos: the thumbnail on the worker is wrong.

@@ -9,7 +9,7 @@ final class ViewerFeelTests: XCTestCase {
         let app = XCUIApplication()
         app.launchEnvironment = ["FOTOS_BACKUP_OFF": "1"]
         // the grid's zoom level is remembered: start from 3 columns every run
-        app.launchArguments = ["-AppleLanguages", "(en)", "-lib.columns", "3"]
+        app.launchArguments = ["-AppleLanguages", "(en)", "-lib.columns", "<integer>3</integer>"]
         app.launch()
         // the grid's tiles are images to accessibility ("Photo, 5 August 2026"), not cells
         let photos = app.collectionViews.images

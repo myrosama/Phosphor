@@ -62,6 +62,12 @@ final class GridCollectionView: UICollectionView {
     var pending: (Int, UnitPoint)?
     /// See `GridController.hide`
     var hiddenID: String?
+    /// Above the tiles by z position only; gets touches first here
+    weak var scrubber: UIView?
+    override func hitTest(_ p: CGPoint, with e: UIEvent?) -> UIView? {
+        if let s = scrubber, s.alpha > 0, s.frame.contains(p), let hit = s.hitTest(convert(p, to: s), with: e) { return hit }
+        return super.hitTest(p, with: e)
+    }
     /// Fußzeile unter dem letzten Objekt (Mediathek: Anzahl + Backup-Stand), liegt im unteren Abstand
     var footer: UIView?
     var footerHeight: CGFloat = 0
@@ -325,7 +331,8 @@ final class AssetCell: UICollectionViewCell {
         task?.cancel()
         let c = ImageCache.shared, want = id, size = size
         if let i = c.get("\(want)-\(size.rawValue)") { image.image = i; return }
-        image.image = (size != .thumbnail ? c.get("\(want)-thumbnail") : nil) ?? c.placeholder(want)
+        // zooming in from a dense level: its tile-sized image is sharper than the blur for the first frames
+        image.image = (size != .thumbnail ? c.get("\(want)-thumbnail") : nil) ?? c.mini(want) ?? c.placeholder(want)
         guard c.canLoad(want) else { return }
         task = Task { @MainActor [weak self] in
             if size != .thumbnail, c.get("\(want)-thumbnail") == nil, let t = await c.loadStored(want, .thumbnail),
@@ -359,25 +366,35 @@ final class DenseCell: UICollectionViewCell {
     }
     required init?(coder: NSCoder) { fatalError() }
     override func layoutSubviews() { super.layoutSubviews(); image.frame = contentView.bounds }
-    override func prepareForReuse() { super.prepareForReuse(); task?.cancel(); task = nil; image.image = nil; id = "" }
+    override func prepareForReuse() { super.prepareForReuse(); task?.cancel(); task = nil; image.image = nil; id = ""; fetching = false }
+    private var fetching = false
 
-    func show(_ item: GridItemRef, load: Bool) {
+    func show(_ item: GridItemRef) {
         guard case .asset(let a, _) = item else { image.image = nil; id = ""; return }
         id = a.id
         let c = ImageCache.shared
-        if let i = c.get("\(a.id)-thumbnail") { image.image = i; return }
+        if let i = c.mini(a.id) { image.image = i; return }
         image.image = nil
-        // the photo's average colour at once (from its hash header, no pixels): a mosaic, never a dark hole
+        // the photo's average colour at once (from its hash header, no pixels): a mosaic, never a dark hole; no blur
+        // here — ~1,000 blur images handed to Core Animation cost more than they show at 18 pt
         image.backgroundColor = c.averageColor(a.id) ?? .systemGray6
         guard c.hash(a.id) != nil || a.isLocalOnly else { return }
         let want = a.id
-        // Beim Wechsel in diese Stufe entstehen ~600 Kacheln auf einmal → Unschärfe-Bild und Datei vom iPhone
-        // im Hintergrund holen, sonst blockiert der Hauptthread über eine Sekunde.
         task = Task { @MainActor [weak self] in
-            let blur = await Task.detached(priority: .userInitiated) { c.placeholder(want) }.value
-            if let self, self.id == want, self.image.image == nil { self.image.image = blur }
-            let img = load ? await c.load(want, .thumbnail) : await c.loadStored(want, .thumbnail)
-            if let self, let img, self.id == want { self.image.image = img }
+            if let img = await c.loadMini(want), let self, self.id == want { self.image.image = img }
+        }
+    }
+
+    /// At rest only (`Coordinator.settled`): what is not on the phone comes from the server. While the grid moves,
+    /// every passing tile asked the server — hundreds of requests per flick.
+    func fetch() {
+        guard image.image == nil, !id.isEmpty, !fetching else { return }
+        fetching = true
+        let want = id, previous = task
+        task = Task { @MainActor [weak self] in
+            _ = await previous?.value                    // the phone first
+            guard let self, self.id == want, self.image.image == nil, !Task.isCancelled else { return }
+            if let img = await ImageCache.shared.load(want, .thumbnail), self.id == want { self.image.image = img }
         }
     }
 }
@@ -451,6 +468,7 @@ struct PhotoGrid: UIViewRepresentable {
             }
             s.onDrag = { [weak c] on in c?.scrubbing(on) }
             v.addSubview(s)
+            v.scrubber = s
             c.scrubber = s
         }
         c.columns = columns; layout.columns = columns
@@ -467,7 +485,7 @@ struct PhotoGrid: UIViewRepresentable {
         }
         c.denseRegistration = UICollectionView.CellRegistration<DenseCell, Int> { [weak c] cell, _, i in
             guard let c, i < c.parent.items.count else { return }
-            cell.show(c.parent.items[i], load: c.columns < GridZoom.steps.last!)
+            cell.show(c.parent.items[i])
         }
         v.dataSource = c; v.delegate = c; v.prefetchDataSource = c
         v.dragDelegate = c; v.dragInteractionEnabled = true
@@ -655,9 +673,17 @@ struct PhotoGrid: UIViewRepresentable {
         func scrollViewDidEndScrollingAnimation(_ sv: UIScrollView) { motionEnded() }
         private func motionEnded() { PerfLog.motionEnded(); OfflineSync.shared.userBusy(false); updateAutoplay() }
 
+        /// The grid came to rest (scroll, pinch or level change): at 15 columns the visible tiles not on the phone
+        /// are fetched now, never while moving. 23 columns shows only what is on the phone.
+        private func settledDense(_ v: UICollectionView) {
+            guard columns == GridZoom.dense, pinchAnchor == nil, !v.isDragging, !v.isDecelerating else { return }
+            for case let cell as DenseCell in v.visibleCells { cell.fetch() }
+        }
+
         /// Apple spielt in großen Stufen das Video/Live Photo ab, das gerade am meisten im Bild ist.
         func updateAutoplay() {
             guard let v = view else { return }
+            settledDense(v)
             let cells = v.visibleCells.compactMap { $0 as? AssetCell }
             guard parent.autoplay, columns == 1, !v.isDragging, !v.isDecelerating else { cells.forEach { $0.stopPlayback() }; return }
             let mid = v.contentOffset.y + v.bounds.height / 2
@@ -840,6 +866,9 @@ struct PhotoGrid: UIViewRepresentable {
         private var pinchTarget: (from: Int, to: Int)?
         /// Where the grid was when the pinch began: a pinch let go short of a level puts it back exactly
         private var pinchStart: (columns: Int, offset: CGPoint)?
+        /// Where in its tile the pinch began (0 = top, 1 = bottom): the new level keeps that spot under the fingers,
+        /// so the same photo stays there (centring the tile put a different photo under them)
+        private var pinchFraction: CGFloat = 0.5
 
         @objc func pinch(_ g: UIPinchGestureRecognizer) {
             guard let v = view, let host = v.superview else { return }
@@ -857,6 +886,9 @@ struct PhotoGrid: UIViewRepresentable {
                 let idx = v.indexPathForItem(at: p)?.item ?? centerIndex() ?? 0
                 pinchAnchor = (idx, CGPoint(x: p.x, y: p.y - v.contentOffset.y))
                 pinchStart = (columns, v.contentOffset)
+                pinchFraction = v.layoutAttributesForItem(at: IndexPath(item: idx, section: 0)).map {
+                    max(0, min(1, (p.y - $0.frame.minY) / max(1, $0.frame.height)))
+                } ?? 0.5
                 if let snap = v.snapshotView(afterScreenUpdates: false) {
                     snap.frame = v.frame
                     host.insertSubview(snap, aboveSubview: v)
@@ -876,7 +908,7 @@ struct PhotoGrid: UIViewRepresentable {
                         pinchTarget = (start.columns, next)
                         v.transform = .identity
                         parent.onColumns(next)      // zuerst: Überschrift/Kapsel richten sich nach der neuen Stufe
-                        apply(columns: next, anchorIndex: a.index, anchorY: a.point.y)
+                        apply(columns: next, anchorIndex: a.index, anchorY: a.point.y, fraction: pinchFraction)
                         v.alpha = 1
                     }
                 }
@@ -885,7 +917,9 @@ struct PhotoGrid: UIViewRepresentable {
                 let k = ratio < 1 ? max(ratio, min(1, s)) : max(1, min(ratio, s))   // within this one step
                 pinchSnap?.transform = around(a.point, k)
                 pinchSnap?.alpha = 1 - (k - 1) / (ratio - 1)
-                v.transform = around(a.point, k / ratio)
+                // zooming in, the new grid stays at full size under the growing snapshot: shrunk, it has cells only
+                // for its own smaller bounds and the screen showed black around it
+                v.transform = ratio > 1 ? .identity : around(a.point, k / ratio)
             case .ended, .cancelled, .failed:
                 guard let a = pinchAnchor else { return }
                 pinchAnchor = nil
@@ -893,7 +927,7 @@ struct PhotoGrid: UIViewRepresentable {
                 let start = pinchStart; pinchStart = nil
                 guard let t = pinchTarget else {
                     UIView.animate(withDuration: 0.2) { snap?.transform = .identity } completion: { _ in
-                        v.alpha = 1; snap?.removeFromSuperview(); PerfLog.motionEnded()
+                        v.alpha = 1; snap?.removeFromSuperview(); PerfLog.motionEnded(); self.updateAutoplay()
                     }
                     return
                 }
@@ -904,17 +938,17 @@ struct PhotoGrid: UIViewRepresentable {
                 if g.state == .ended, progress > 0.3 || flick {
                     UIView.animate(withDuration: 0.26, delay: 0, options: [.curveEaseOut, .beginFromCurrentState]) {
                         snap?.transform = around(a.point, ratio); snap?.alpha = 0; v.transform = .identity
-                    } completion: { _ in snap?.removeFromSuperview(); PerfLog.motionEnded() }
+                    } completion: { _ in snap?.removeFromSuperview(); PerfLog.motionEnded(); self.updateAutoplay() }
                 } else {
                     // not far enough: back to the old level, which returns under the snapshot before it goes
                     UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut, .beginFromCurrentState]) {
-                        snap?.transform = .identity; snap?.alpha = 1; v.transform = around(a.point, 1 / ratio)
+                        snap?.transform = .identity; snap?.alpha = 1; v.transform = ratio > 1 ? .identity : around(a.point, 1 / ratio)
                     } completion: { _ in
                         v.transform = .identity
                         self.parent.onColumns(t.from)
                         self.apply(columns: t.from, anchorIndex: a.index, anchorY: a.point.y)
                         if let start { v.layoutIfNeeded(); v.contentOffset = start.offset }   // exactly where it was
-                        snap?.removeFromSuperview(); PerfLog.motionEnded()
+                        snap?.removeFromSuperview(); PerfLog.motionEnded(); self.updateAutoplay()
                     }
                 }
             default: break
@@ -922,7 +956,7 @@ struct PhotoGrid: UIViewRepresentable {
         }
 
         /// Neue Spaltenzahl einsetzen; das Objekt `anchorIndex` bleibt auf Höhe `anchorY` (Bildschirm).
-        func apply(columns new: Int, anchorIndex: Int?, anchorY: CGFloat) {
+        func apply(columns new: Int, anchorIndex: Int?, anchorY: CGFloat, fraction: CGFloat = 0.5) {
             guard let v = view else { return }
             v.setContentOffset(v.contentOffset, animated: false)     // laufende Scroll-Animation/Schwung stoppen
             columns = new
@@ -937,7 +971,7 @@ struct PhotoGrid: UIViewRepresentable {
             if let anchorIndex, anchorIndex < v.numberOfItems(inSection: 0),
                let f = v.layoutAttributesForItem(at: IndexPath(item: anchorIndex, section: 0))?.frame {
                 let maxY = max(-v.contentInset.top, v.contentSize.height + v.contentInset.bottom - v.bounds.height)
-                v.contentOffset.y = min(maxY, max(-v.contentInset.top, f.midY - anchorY))
+                v.contentOffset.y = min(maxY, max(-v.contentInset.top, f.minY + fraction * f.height - anchorY))
             }
             lastTop = -1
             if let t = topIndex() { lastTop = t; parent.onTop(t) }
@@ -956,8 +990,9 @@ struct PhotoGrid: UIViewRepresentable {
             func around(_ s: CGFloat) -> CGAffineTransform {
                 CGAffineTransform(translationX: p.x - c.x, y: p.y - c.y).scaledBy(x: s, y: s).translatedBy(x: c.x - p.x, y: c.y - p.y)
             }
-            // the new level is there from the first frame, grown from the old scale (it faded in from black)
-            v.transform = around(1 / ratio)
+            // the new level is there from the first frame: zooming out it grows from the old scale; zooming in it stays
+            // full size (shrunk it would have cells only for its smaller bounds → black around it)
+            v.transform = ratio < 1 ? around(1 / ratio) : .identity
             UIView.animate(withDuration: 0.3, delay: 0, options: [.curveEaseOut]) {
                 snap.transform = around(ratio); snap.alpha = 0; v.transform = .identity
             } completion: { _ in snap.removeFromSuperview() }
