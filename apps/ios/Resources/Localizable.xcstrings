@@ -11118,6 +11118,22 @@
         }
       }
     },
+    "Wird geladen" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Loading"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Загрузка"
+          }
+        }
+      }
+    },
     "Wird gesichert …" : {
       "localizations" : {
         "en" : {

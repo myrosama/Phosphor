@@ -134,6 +134,8 @@ final class ZoomScrollView: UIScrollView {
         isScrollEnabled = false
         updateMaxZoom()
         center()
+        // an inset alone does not move the content: a stale offset left a photo shifted and cut off at one side
+        contentOffset = CGPoint(x: -contentInset.left, y: -contentInset.top)
     }
 
     /// Mindestens 5×, bei großen Originalen bis zur echten Pixelgröße (höchstens 20×).

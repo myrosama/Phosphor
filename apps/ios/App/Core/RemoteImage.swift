@@ -7,15 +7,29 @@ import AVFoundation
 final class ImageCache: @unchecked Sendable {
     static let shared = ImageCache()
     private let cache = NSCache<NSString, UIImage>()
-    init() { cache.totalCostLimit = 200 << 20 }
+    /// Tile-sized decodes for the dense levels, apart from `cache` so neither evicts the other
+    private let minis = NSCache<NSString, UIImage>()
+    init() { cache.totalCostLimit = 200 << 20; minis.totalCostLimit = 64 << 20 }
     func get(_ k: String) -> UIImage? { cache.object(forKey: k as NSString) }
     /// Abmelden: alle Bilder und Fassungen des Kontos vergessen
     func purge() {
-        cache.removeAllObjects()
+        cache.removeAllObjects(); minis.removeAllObjects()
         lock.withLock { hashes = [:]; missing = []; versions = [:]; videos = []; noFrame = [] }
         UserDefaults.standard.removeObject(forKey: "thumbVersions")
         try? FileManager.default.removeItem(at: Self.frameFolder)
+        clearMinis()
     }
+
+    /// Sign-out and "delete offline photos": memory and disk. A small image being made right now is not written
+    /// afterwards (the generation changed), so nothing of the old account comes back.
+    func clearMinis() {
+        lock.withLock {
+            miniGeneration += 1
+            try? FileManager.default.removeItem(at: Self.miniFolder)
+        }
+        minis.removeAllObjects()
+    }
+    private var miniGeneration = 0
     /// Fingerabdruck der Server-Vorschau (thumbhash). Ändert er sich (Bearbeitung, auch von anderem Gerät),
     /// bekommt die Vorschau eine neue Adresse → Zwischenspeicher wird umgangen.
     /// Fehlt er, hat der Server noch keine Vorschau gerechnet → `missing`: dann gar nicht erst anfragen (404),
@@ -45,7 +59,7 @@ final class ImageCache: @unchecked Sendable {
         lock.unlock()
         if let old, old != h {
             for s in ["thumbnail", "preview", "fullsize"] { cache.removeObject(forKey: "\(id)-\(s)" as NSString) }
-            cache.removeObject(forKey: "ph-\(id)" as NSString)
+            cache.removeObject(forKey: "ph-\(id)" as NSString); dropMini(id)
         }
         if arrived || (old != nil && old != h) {
             DispatchQueue.main.async { NotificationCenter.default.post(name: .thumbChanged, object: id) }
@@ -69,6 +83,13 @@ final class ImageCache: @unchecked Sendable {
         return img
     }
 
+    /// The photo's average colour from its hash header (no pixels decoded) — for tiles before any image.
+    func averageColor(_ id: String) -> UIColor? {
+        guard var h = hash(id) else { return nil }
+        while h.count % 4 != 0 { h += "=" }
+        return ThumbHash.averageColor(base64: h)
+    }
+
     /// Nach dem Bearbeiten: neue Bildfassung erzwingen (bleibt über Neustarts gemerkt).
     func version(_ id: String) -> String? {
         lock.lock(); let h = hashes[id], v = versions[id]; lock.unlock()
@@ -78,6 +99,7 @@ final class ImageCache: @unchecked Sendable {
     func bump(_ id: String) {
         let d = lock.withLock { versions[id] = String(Int(Date().timeIntervalSince1970)); return versions }
         UserDefaults.standard.set(d, forKey: "thumbVersions")
+        dropMini(id)
         for s in ["thumbnail", "preview", "fullsize"] {
             cache.removeObject(forKey: "\(id)-\(s)" as NSString)
             try? FileManager.default.removeItem(at: Self.frameFolder.appendingPathComponent("\(id)-\(s).jpg"))
@@ -145,7 +167,8 @@ final class ImageCache: @unchecked Sendable {
     /// Wiedergabedatei, sonst Original; Bereichsanfragen, nicht das ganze Video – und auf dem iPhone merken.
     /// Höchstens zwei Server-Abrufe gleichzeitig, damit ein Raster voller 4K-Videos die Leitung nicht verstopft.
     private func videoFrame(_ id: String, _ size: ImmichClient.Size) async -> UIImage? {
-        guard lock.withLock({ videos.contains(id) }) else { return nil }
+        // ids come from the server: only a UUID may become part of a file path
+        guard UUID(uuidString: id) != nil, lock.withLock({ videos.contains(id) }) else { return nil }
         let edge: CGFloat = size == .thumbnail ? 360 : 1440
         if let img = await LocalCopy.image(id, edge: edge) { return img }
         guard lock.withLock({ !noFrame.contains(id) }) else { return nil }
@@ -189,17 +212,66 @@ final class ImageCache: @unchecked Sendable {
     /// dann dekodierte der Hauptthread beim Anzeigen (Profiler: VP8 auf dem Main-Thread).
     /// (`CGImageSourceCreateImageAtIndex` + ShouldCacheImmediately entpackt WebP trotzdem erst beim Zeichnen –
     /// die Thumbnail-Funktion liefert immer ein fertiges Bitmap, hier in Originalgröße.)
-    nonisolated static func decode(_ data: Data) -> UIImage? {
+    nonisolated static func decode(_ data: Data, maxPixel: CGFloat? = nil) -> UIImage? {
         guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return UIImage(data: data) }
-        let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
-        let w = props?[kCGImagePropertyPixelWidth] as? Int ?? 0, h = props?[kCGImagePropertyPixelHeight] as? Int ?? 0
+        let edge: Int
+        if let maxPixel { edge = Int(maxPixel) } else {
+            let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
+            edge = max(props?[kCGImagePropertyPixelWidth] as? Int ?? 0, props?[kCGImagePropertyPixelHeight] as? Int ?? 0, 1)
+        }
         let opts: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
                                      kCGImageSourceShouldCacheImmediately: true,
                                      kCGImageSourceCreateThumbnailWithTransform: true,
-                                     kCGImageSourceThumbnailMaxPixelSize: max(w, h, 1)]
+                                     kCGImageSourceThumbnailMaxPixelSize: edge]
         guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return UIImage(data: data) }
         return UIImage(cgImage: cg)
     }
+
+    /// Pixel edge of a dense tile's image: 23 columns ≈ 18 pt, 15 ≈ 28 pt, at 3× (one size serves both levels).
+    static let miniEdge: CGFloat = 72
+
+    /// The dense-level image from memory only: the grid's thumbnail if decoded, else the tile-sized one.
+    func mini(_ id: String) -> UIImage? { get("\(id)-thumbnail") ?? minis.object(forKey: id as NSString) }
+
+    /// Tile-sized image from what is on the phone, never the network. Decoding a stored thumbnail at full size for
+    /// each of ~1,000 tiles on screen was most of the CPU while flicking the densest level. Like Photos' thumbnail
+    /// tables, each tile's small image is kept on disk once made (~2 KB), so later launches read that instead of
+    /// scaling the thumbnail again. At most three at once; a tile scrolled away before its turn costs nothing.
+    func loadMini(_ id: String) async -> UIImage? {
+        if let i = mini(id) { return i }
+        await Self.miniGate.enter()
+        defer { Task { await Self.miniGate.leave() } }
+        guard !Task.isCancelled, let k = kind(.thumbnail) else { return nil }
+        guard let file = miniFile(id) else { return nil }
+        let gen = lock.withLock { miniGeneration }
+        let img = await Task.detached(priority: .userInitiated) { [self] () -> UIImage? in
+            if let d = try? Data(contentsOf: file), let i = UIImage(data: d)?.preparingForDisplay() { return i }
+            guard let d = OfflineStore.shared.data(k, id), let i = Self.decode(d, maxPixel: Self.miniEdge) else { return nil }
+            let jpeg = i.jpegData(compressionQuality: 0.75)
+            lock.withLock {
+                guard miniGeneration == gen else { return }      // signed out or cleared meanwhile
+                try? FileManager.default.createDirectory(at: Self.miniFolder, withIntermediateDirectories: true)
+                try? jpeg?.write(to: file, options: .atomic)
+            }
+            return i
+        }.value
+        guard let img, lock.withLock({ miniGeneration == gen }) else { return nil }
+        minis.setObject(img, forKey: id as NSString, cost: Int(img.size.width * img.size.height * img.scale * img.scale * 4))
+        return img
+    }
+
+    /// A tile's small-image file: the id plus its picture's version (thumbhash, edits), so a photo changed elsewhere
+    /// never shows its old tile. nil for ids that are not UUIDs: they come from the server and must not steer a path.
+    private func miniFile(_ id: String) -> URL? {
+        guard UUID(uuidString: id) != nil, let v = version(id) else { return nil }
+        let safe = v.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "+", with: "-")
+        return Self.miniFolder.appendingPathComponent("\(id)_\(safe)")
+    }
+    private static let miniGate = FrameGate(3)
+    private static let miniFolder = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("minis", isDirectory: true)
+    /// The old file needs no deleting: its name carries the old version, so it is never read again.
+    private func dropMini(_ id: String) { minis.removeObject(forKey: id as NSString) }
 
     /// Nur Speicher und iPhone – nie das Netz (dichte Zoom-Stufen, offline).
     func loadStored(_ id: String, _ size: ImmichClient.Size) async -> UIImage? {
@@ -215,6 +287,18 @@ final class ImageCache: @unchecked Sendable {
     }
 
     /// Hintergrund-Füllung des Offline-Speichers: nur laden und ablegen, nicht dekodieren.
+    /// A dense tile not on the phone: its thumbnail from the server, kept on the phone, made tile-sized. Four at a
+    /// time — a rest at 23 columns can ask for ~1,000 — and a tile scrolled away before its turn asks for nothing.
+    func fetchMini(_ id: String) async -> UIImage? {
+        await Self.fetchGate.enter()
+        defer { Task { await Self.fetchGate.leave() } }
+        guard !Task.isCancelled else { return nil }
+        guard OfflineSync.enabledFlag else { return await load(id, .thumbnail) }   // keeping thumbnails is switched off
+        await fetchToStore(id, .thumbnail)
+        return await loadMini(id)
+    }
+    private static let fetchGate = FrameGate(4)
+
     func fetchToStore(_ id: String, _ k: OfflineStore.Kind) async {
         guard !OfflineStore.shared.has(k, id),
               let url = ImmichClient.shared.thumbnailURL(id, k == .thumbnail ? .thumbnail : .preview),
@@ -230,6 +314,15 @@ struct AssetThumb: View {
     @State private var image: UIImage?
     @State private var blur: UIImage?
     @State private var reload = 0
+
+    init(id: String, size: ImmichClient.Size = .thumbnail) {
+        self.id = id; self.size = size
+        // from memory in the very first frame: a swiped-to page showed grey until the task had run
+        let c = ImageCache.shared
+        let hit = c.get("\(id)-\(size.rawValue)") ?? (size != .thumbnail ? c.get("\(id)-thumbnail") : nil)
+        _image = State(initialValue: hit)
+        _blur = State(initialValue: hit == nil ? c.placeholder(id) : nil)
+    }
 
     var body: some View {
         Rectangle()
@@ -310,9 +403,10 @@ extension Notification.Name {
     static let thumbChanged = Notification.Name("thumbChanged")
 }
 
-/// Zählt gleichzeitige Standbild-Abrufe aus Videos (höchstens zwei).
+/// Zählt gleichzeitige Arbeiten (Standbilder aus Videos: höchstens zwei; kleine Kachelbilder: drei).
 private actor FrameGate {
-    private var free = 2
+    private var free: Int
+    init(_ n: Int = 2) { free = n }
     private var waiting: [CheckedContinuation<Void, Never>] = []
     func enter() async {
         if free > 0 { free -= 1; return }

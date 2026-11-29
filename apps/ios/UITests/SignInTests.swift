@@ -69,8 +69,8 @@ final class SignInTests: XCTestCase {
         focus(password, in: app)
         password.press(forDuration: 1.2)
         let paste = app.menuItems["Paste"].exists ? app.menuItems["Paste"] : app.buttons["Paste"]
-        XCTAssert(paste.waitForExistence(timeout: 5), app.debugDescription)
-        paste.tap()
+        // iOS 27 shows no edit menu on a long press here: paste with the hardware keyboard instead
+        if paste.waitForExistence(timeout: 3) { paste.tap() } else { password.typeKey("v", modifierFlags: .command) }
         app.buttons["Sign In"].tap()
         XCTAssert(app.staticTexts["Library"].waitForExistence(timeout: 60), app.debugDescription)
     }

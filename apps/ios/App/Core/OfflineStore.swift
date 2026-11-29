@@ -44,7 +44,8 @@ final class OfflineStore: @unchecked Sendable {
     }
 
     private func name(_ id: String) -> String? {
-        guard let h = ImageCache.shared.hash(id) else { return nil }
+        // ids come from the server: only a UUID may become part of a file path
+        guard UUID(uuidString: id) != nil, let h = ImageCache.shared.hash(id) else { return nil }
         let safe = String(h.prefix(12)).replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "+", with: "-")
         return "\(id)_\(safe)"
     }
@@ -119,6 +120,7 @@ final class OfflineStore: @unchecked Sendable {
             try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
         }
         lock.lock(); keys = [:]; sizes = [:]; lock.unlock()
+        ImageCache.shared.clearMinis()       // the dense levels' small images are made from these thumbnails
     }
 }
 
@@ -129,13 +131,19 @@ final class Connectivity {
     private(set) var serverOffline = false
     private(set) var onWiFi = false
     private let monitor = NWPathMonitor()
+    /// Failed requests in a row; any answer resets it
+    @ObservationIgnored private var failures = 0
+    @ObservationIgnored private var pathUp = true
+    @ObservationIgnored private var probing: Task<Void, Never>?
 
     init() {
         monitor.pathUpdateHandler = { p in
             let wifi = p.status == .satisfied && !p.isExpensive && !p.isConstrained
             Task { @MainActor in
-                Connectivity.shared.onWiFi = wifi
-                if p.status != .satisfied { Connectivity.shared.serverOffline = true }
+                let c = Connectivity.shared
+                c.onWiFi = wifi
+                c.pathUp = p.status == .satisfied
+                if !c.pathUp { c.set(offline: true) } else if c.serverOffline { c.probe() }
                 OfflineSync.shared.kick()
             }
         }
@@ -143,22 +151,49 @@ final class Connectivity {
     }
 
     nonisolated static func report(_ error: Error?) {
-        let offline: Bool
+        let failed: Bool
         if let e = error as? URLError {
             switch e.code {
-            case .notConnectedToInternet, .cannotConnectToHost, .cannotFindHost, .timedOut, .networkConnectionLost, .dnsLookupFailed,
-                 .secureConnectionFailed, .internationalRoamingOff, .dataNotAllowed: offline = true
+            case .notConnectedToInternet, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed,
+                 .secureConnectionFailed, .internationalRoamingOff, .dataNotAllowed: failed = true
+            // slow, not gone: a worker swamped by a fast scroll timed out and the app said "Offline" on 5G (2nd test)
+            case .timedOut, .networkConnectionLost: return
             default: return
             }
-        } else if error == nil { offline = false } else { return }
+        } else if error == nil { failed = false } else { return }
         Task { @MainActor in
-            if Connectivity.shared.serverOffline != offline { Connectivity.shared.serverOffline = offline }
+            let c = Connectivity.shared
+            // one slow or dropped request (a busy worker, a 5G handoff) is not "offline" for the whole app – it
+            // stopped originals and videos; three in a row are
+            c.failures = failed ? c.failures + 1 : 0
+            if !failed { c.set(offline: false) } else if c.failures >= 3 { c.set(offline: true) }
+        }
+    }
+
+    private func set(offline: Bool) {
+        guard serverOffline != offline else { return }
+        serverOffline = offline
+        if offline { probe() } else { OfflineSync.shared.kick() }
+    }
+
+    /// While offline on a working network: ask the server now, then after 3, 9, 27, 30 … s, until it answers.
+    private func probe() {
+        guard probing == nil else { return }
+        probing = Task {
+            var wait = 0.0
+            while serverOffline, pathUp, !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(wait))
+                _ = try? await ImmichClient.shared.me()      // its answer or error comes back through `report`
+                wait = min(30, max(3, wait * 3))
+            }
+            probing = nil
         }
     }
 }
 
 /// Füllt den Offline-Speicher im Hintergrund: erst alle kleinen Vorschauen (~1 GB), dann die großen.
-/// Nur im WLAN, nur solange die App offen ist oder der nächtliche Hintergrund-Auftrag läuft.
+/// Nur im WLAN, nur solange die App offen ist oder der nächtliche Hintergrund-Auftrag läuft; nie, wenn das iPhone
+/// heiß ist oder Stromsparen an ist.
 @MainActor @Observable
 final class OfflineSync {
     static let shared = OfflineSync()
@@ -199,11 +234,17 @@ final class OfflineSync {
 
     /// Bei Bedarf starten (WLAN da, eingeschaltet, Zeitleiste geladen); stoppt selbst ohne WLAN.
     func kick() {
-        guard enabled, Connectivity.shared.onWiFi, !Connectivity.shared.serverOffline, task == nil,
+        guard enabled, Connectivity.shared.onWiFi, !Self.deviceStrained, !Connectivity.shared.serverOffline, task == nil,
               let t = timeline, !t.allLoaded.isEmpty, !t.restoring, OfflineStore.shared.ready else { return }
         task = Task { await run(t); task = nil; running = false }
     }
     func stop() { task?.cancel(); task = nil; running = false }
+
+    /// Hot (serious or worse) or Low Power Mode: no background downloads — they kept the radio and the disk busy.
+    static var deviceStrained: Bool {
+        let p = ProcessInfo.processInfo
+        return p.isLowPowerModeEnabled || p.thermalState == .serious || p.thermalState == .critical
+    }
 
     private func freeSpace() -> Int64 {
         let u = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -237,7 +278,9 @@ final class OfflineSync {
             var i = 0
             while i < todo.count {
                 while Date() < busyUntil, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(300)) }
-                if Task.isCancelled || !enabled || !Connectivity.shared.onWiFi || Connectivity.shared.serverOffline { note = ""; return }
+                if Task.isCancelled || !enabled || !Connectivity.shared.onWiFi || Connectivity.shared.serverOffline || Self.deviceStrained {
+                    note = ""; return
+                }
                 if freeSpace() < Self.minFree { note = String(localized: "iPhone-Speicher fast voll – pausiert"); return }
                 if kind == .preview, previewLimitGB > 0, s.bytes(.preview) >= previewLimitGB << 30 { break }
                 let batch = Array(todo[i..<min(todo.count, i + 8)]); i += batch.count

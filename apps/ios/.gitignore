@@ -9,3 +9,4 @@ Resources/HeimnetzCA.der
 *.p12
 *.mobileprovision
 build-device/
+build-device-test/

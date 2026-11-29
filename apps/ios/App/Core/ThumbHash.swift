@@ -11,6 +11,16 @@ import Foundation
 enum ThumbHash {
     #if canImport(UIKit)
     static func image(base64: String) -> UIImage? { cgImage(base64: base64).map { UIImage(cgImage: $0) } }
+
+    /// Average colour from the 3-byte header (Evan Wallace's `thumbHashToAverageRGBA`).
+    static func averageColor(base64: String) -> UIColor? {
+        guard let d = Data(base64Encoded: base64), d.count >= 3 else { return nil }
+        let h24 = Int(d[0]) | Int(d[1]) << 8 | Int(d[2]) << 16
+        let l = Float(h24 & 63) / 63, p = Float((h24 >> 6) & 63) / 31.5 - 1, q = Float((h24 >> 12) & 63) / 31.5 - 1
+        let b = l - 2 / 3 * p, r = (3 * l - b + q) / 2, g = r - q
+        func c(_ x: Float) -> CGFloat { CGFloat(max(0, min(1, x))) }
+        return UIColor(red: c(r), green: c(g), blue: c(b), alpha: 1)
+    }
     #endif
 
     static func cgImage(base64: String) -> CGImage? {

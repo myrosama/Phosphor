@@ -26,6 +26,9 @@ final class GridScrubber: UIView {
     override init(frame: CGRect) {
         super.init(frame: frame)
         alpha = 0
+        // drawn above the tiles by z, not by re-sorting ~1,000 tile views on every scroll step (that cost real CPU
+        // at the dense levels); touches reach it first through `GridCollectionView.hitTest`
+        layer.zPosition = 1000
         thumb.backgroundColor = UIColor.label.withAlphaComponent(0.5)
         thumb.layer.cornerRadius = 3
         thumb.layer.cornerCurve = .continuous
@@ -72,7 +75,6 @@ final class GridScrubber: UIView {
         let p = range > 0 ? min(1, max(0, (sv.contentOffset.y + sv.adjustedContentInset.top) / range)) : 0
         let w = dragging ? thumbSize.width + 2 : thumbSize.width
         thumb.frame = CGRect(x: hitWidth - w - 3, y: p * (t.height - thumbSize.height), width: w, height: thumbSize.height)
-        sv.bringSubviewToFront(self)
         if dragging { layoutBubble() }
         guard useful else { if alpha > 0 { alpha = 0 }; return }
         if scrolling || dragging { show() }
