@@ -244,7 +244,7 @@ password ─PBKDF2→ key-encryption key ─wraps→ random master key (in the l
 |---|---|---|---|---|---|
 | T0 | ThumbHash | 21–25 B | in the row | always | at upload (exists) |
 | T1 micro | 64×64 centre-crop square **[decide: 64 or 48 px; JPEG or WebP after live test 10]** | ~1–2 KB (estimate) | yes: per time range + small batch packs merged geometrically | the whole tier, always (~50–100 MB at 50,000) | at upload; overnight for old items |
-| T2 thumbnail | 250 px today, or **360 px short side [decide]** | 12.5 KB median at 250 px | yes: one pack per upload batch, in the batch's album; merged into timeline order overnight | cache, sized by policy | at upload; old ones repacked overnight |
+| T2 thumbnail | **360 px on the short side (D39)**; 250 px for v1 uploads | 12.5 KB median at 250 px | yes: one pack per upload batch, in the batch's album; merged into timeline order overnight | cache, sized by policy | at upload; old ones repacked overnight |
 | T3 preview | JPEG | 1.1 MB median | no; read as parallel ranges | cache | at upload |
 | T4 original | camera bytes, unchanged | any; ≤ 19 MiB parts | never | on demand | at upload |
 
@@ -645,7 +645,7 @@ same sitting.
 | 2 | Video: record the `moov` location, or remux to faststart | **DECIDED: record the location, original bytes kept (D37)** |
 | 3 | Old-file conversion: everything (earlier choice c), or videos + thumbnails + the micro tier | **DECIDED: narrow and optional — v1 stays readable; the operator can re-upload (D38)** |
 | 4 | Old messages after a delete or repack: leave them, or a placeholder edit | leave, decide after live test 3 |
-| 5 | Thumbnail size for new uploads: 250 px or 360 px short side | 360 if "big thumbnails" means a sharp 3-column view (~2× bytes) |
+| 5 | Thumbnail size for new uploads: 250 px or 360 px short side | **DECIDED: 360 px short side (D39)** |
 | 6 | Micro tier: 64 or 48 px; format | 64 px; format after live test 10 |
 | 7 | Key hierarchy: a random master key wrapped by the password key | yes (with Linux) |
 | 8 | Who maintains: any phone on charge, or one pinned device | any, with optional pinning |
@@ -657,6 +657,27 @@ These replace STORAGE_V2 §10's proposals P1–P6 (the report's comparison is in
 the held material): P1 gains object keys, 32-byte salts, commitment and context
 binding; P3 becomes recording `moov`; P4 becomes pack-directory rows plus a
 micro tier; P5 narrows; P2 and P6 stay, plus the minimum-reader gate.
+
+## 14b. How sure is this? (asked by the operator, 2026-11-30)
+
+These are the Mac's judgement, not measurements. Each says what it rests on,
+and which live test raises or lowers it.
+
+| Part | Confidence | Rests on | Moves with |
+|---|---|---|---|
+| The mechanism works at all: packs in albums, range reads, checked blocks | **~95 %** | every key fact measured: ranges `206`, 40 at once in 1.0 s, an album = 1 send, documents share albums, 2.9 GB/s decrypt | live tests 7 (packs in albums), 4 (getFile) |
+| No data lost (correctness) | **~95 % by design, ~99 % after K1** | invariants (never remove the last verified copy; write → verify → swap), the journal, simulation with crash injection | the K1 simulation; Telegram itself losing files (outside our control; scrubs detect it) |
+| A screen of thumbnails in ~1 s cold | **~80 %** | measured parallel ranges; **getFile latency not yet measured** (on every cold path) | live tests 4, 11 |
+| Any part of a video in ~1 s | **~75–80 %** | blocks and `moov` placement measured; how AVPlayer/ExoPlayer request through the local server, and getFile, not yet | live tests 4, 12 |
+| 50,000+ items within limits | **~85 %** | D1's write arithmetic, one row per pack | live tests 9 (D1 CAS, row size), 15 (first-sync CPU) |
+| Opening instantly from the phone's index | **~95 %** | local SQLite; Immich's and Google's designs | K2 timing with 50,000 synthetic rows |
+| Delete is final (D36) | **~90 %** | sound cryptography; full effect once every key copy is gone, **including D1's point-in-time history** (retention to check) and device backups | live test 9 |
+| The nightly job actually runs every night on an iPhone | **~50–60 %** | Apple promises minutes "when idle", not every night | live test 13. **Correctness never depends on it (§6c).** |
+| The whole plan meets every target on its first build | **~75 %**; **~85–90 % after K0's live tests** adjust it | the above | K0 |
+
+**Outside our control:** Telegram changing its limits or Bot API rules
+(watched by the live suite), and Cloudflare's free-plan limits (the core reads
+the worker's advertised capabilities).
 
 ## 15. Risks
 
