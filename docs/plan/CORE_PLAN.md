@@ -498,6 +498,30 @@ the frozen core.** Every Telegram read goes through it, in four classes:
    2–4 ranges ahead of the playhead), and the next part's file path fetched
    ahead.
 
+**Big photos (10 MB+; asked by the operator, 2026-11-30): what the blocks
+change, and what they don't.**
+- **The full-resolution picture still needs the whole file.** iOS's image
+  decoder (ImageIO) decodes HEIC and JPEG only when every byte is there, so
+  1 MB of a 10 MB photo shows nothing by itself.
+- **What gets faster:**
+  1. **You never wait for the original to see the photo.** The thumbnail
+     shows at once, then the preview (~1 MB, streamed and checked block by
+     block, ~1 s); the original only replaces it when complete.
+  2. **The original downloads in parallel ranges.** Each 64 KiB block is
+     checked as it lands and written straight to the disk cache, so the core
+     never holds a whole part in memory, and a dropped connection resumes
+     from the last good block instead of from zero.
+  3. **Originals over 19 MiB** (ProRAW, panoramas) stream part after part
+     instead of waiting for each 19 MiB part whole.
+  4. **Opened originals are cached,** so the second open is instant.
+- **Whether parallel ranges beat one connection on a phone** (5G, Wi-Fi) is
+  measured in live test 12. On the Mac's link, four ranges were barely faster
+  than one (5.4 s vs 6.0 s for 19 MB).
+- **A later idea, to research, not promised:** iPhone HEIC photos are grids
+  of 512×512 tiles, and the file's `iloc` box gives each tile's byte offset.
+  With random access, a deep zoom could fetch only the tiles on screen, like
+  map tiles. It needs decoding single tiles, which ImageIO does not expose.
+
 **How a pack is read** (one Telegram file, many thumbnails):
 - The core asks Telegram **once per file** for its download link (`getFile`,
   cached ~55 min).
