@@ -20,6 +20,12 @@ because of it (Cloudflare body and CPU limits).
 
 ### Success looks like
 
+- **(Operator, 2026-11-30)** Opening is blazing fast. Any part of any video
+  plays at once. Thumbnails at every zoom level appear instantly. A library of
+  **50,000+ items** never hits a limit or slows down. One stable core does it,
+  optimizing its own storage overnight. Targets as numbers:
+  `docs/plan/STORAGE_V2.md` §0.
+
 - Photos: sign in, the existing library appears, thumbnails and full photos
   load fast, any video plays and seeks, and a phone backup — including videos
   over 100 MB — finishes. Everything the app uploads appears on

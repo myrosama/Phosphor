@@ -14,6 +14,56 @@ Linux machine** and lands in the worker contract v2
 ([CONTRACT_V2.md](CONTRACT_V2.md) §7) before anyone builds it. Order of work:
 §9.
 
+## 0. The goal — the operator, 2026-11-30 (verbatim intent, the bar every decision is judged by)
+
+> "The expected final result is a product with **blazing fast opening rate**,
+> being able to **play the videos, any part, blazing fast**, opening and
+> handling **big thumbnails**, and opening and managing **over 50k+ photos
+> without hitting any limit or any struggles** — making the core **as fast as
+> possible and as intelligent as possible**."
+
+> "We need **one big and the most perfect core** that we will build our whole
+> ecosystem around. We **cannot afford to change it with every feature
+> update**; we build our apps around that core."
+
+> "At night when the phone is connected to charge, it does work like merging
+> the thumbnails and optimization work — it sees the whole library and handles
+> automation … the best and most perfect core algorithm possible, capable of
+> **rebuilding and optimizing itself for the whole ecosystem**."
+
+> "Each context should be recorded in the docs — each understanding, each
+> finding. We can't lose any context."
+
+**Targets, as numbers** (the Mac's restatement, to be tested against):
+
+| Target | Pass when |
+|---|---|
+| Opening | the grid shows from the phone's own index at once (well under 1 s), never waiting for the network |
+| Thumbnails | a full screen in ~1 s cold and instant warm, at every zoom level including the densest |
+| Video, any part | first frame ~1 s; a seek anywhere plays in ~1 s; any file size |
+| 50,000+ items | browsing, zooming and syncing never hit Telegram's or Cloudflare's limits and do not slow down as the library grows |
+| Intelligent core | it lays out and tidies its own storage overnight (packs, conversions, checks) and decides what to load first, without the user |
+| One stable core | apps and features build on a fixed core (format, index, crypto, scheduler, maintenance) with versioned extension rules, not by changing it |
+
+**Arithmetic at 50,000 photos** (from RESEARCH §16's measurements):
+- One thumbnail per Telegram file at ~60 reads a second is ~14 minutes for
+  the whole library.
+- Packs at ~13 KB each make ~650 MB, about 35 files.
+- A ~1 KB micro tier for the densest zoom is ~50 MB, about 3 files, a few
+  seconds.
+
+**Research in progress (2026-11-30):** six sourced research tracks.
+1. Packed storage and compaction (Haystack/f4, restic, Kopia, git, LSM).
+2. Thumbnail tiers and dense grids (Apple, Google, Immich).
+3. Overnight phone maintenance (iOS BackgroundTasks, Android WorkManager).
+4. Multi-device coordination, crash safety and Telegram's exact rules.
+5. Streaming encryption and video layout.
+6. Long-lived shared-core design.
+
+Their notes and the combined report go into `docs/research/` when done.
+§10's proposals P1–P6 are **not approved**: the operator asked for this
+deeper research first.
+
 ---
 
 ## 1. Why — what is slow or fragile today (measured)
