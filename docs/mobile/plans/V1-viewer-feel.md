@@ -94,6 +94,10 @@ good but sloppy. The recording showed:
   grid scrolls and zooms from local files. Large previews stay Wi-Fi only.
 - **Dense levels:** a tile shows its photo's average colour (from the hash
   header) in the first frame, never a dark hole.
+- **The photo is never on screen twice:** while the viewer is up, the open
+  photo's tile is left empty (`GridController.hide`). Dragging down shows the
+  gap it goes back into, and the tile returns in the same frame the photo
+  lands.
 - **Simulator note:** a synthesized zoom-out pinch never reaches the grid
   (it scrolls instead), so zooming out is checked on the phone.
 
@@ -102,7 +106,6 @@ good but sloppy. The recording showed:
 - The sideways poster of some videos: the thumbnail on the worker is wrong.
   That one is for Linux (NOW.md).
 - Fast-scroll blur in the grid: that is I5, the core's media server.
-- Hiding the tile while its photo flies.
 - **Still open from the recording:**
   - Collections (152–154 s): the Media Types rows show empty boxes, and the
     section jumps when switching tabs. Not looked into yet.

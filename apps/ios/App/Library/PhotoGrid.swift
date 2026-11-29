@@ -49,11 +49,19 @@ final class GridController {
         guard let c = view?.delegate as? PhotoGrid.Coordinator, let i = c.parent.items.firstIndex(where: { $0.id == id }) else { return nil }
         return frame(of: i, reveal: reveal)
     }
+    /// The tile whose photo is up in the viewer stays empty, as in Photos (nil = show all again).
+    func hide(_ id: String?) {
+        guard let v = view else { return }
+        v.hiddenID = id
+        for case let cell as AssetCell in v.visibleCells { cell.contentView.alpha = cell.id == id ? 0 : 1 }
+    }
 }
 
 /// Führt einen gemerkten Sprung erst aus, wenn Breite und Inhalt da sind.
 final class GridCollectionView: UICollectionView {
     var pending: (Int, UnitPoint)?
+    /// See `GridController.hide`
+    var hiddenID: String?
     /// Fußzeile unter dem letzten Objekt (Mediathek: Anzahl + Backup-Stand), liegt im unteren Abstand
     var footer: UIView?
     var footerHeight: CGFloat = 0
@@ -562,6 +570,7 @@ struct PhotoGrid: UIViewRepresentable {
             cell.show(a, size: columns == 1 ? .preview : .thumbnail, fit: p.fit && columns > 1,
                       selected: p.selection.map { $0.contains(a.id) }, highlighted: p.highlight == a.id,
                       sharedFromOther: !p.me.isEmpty && a.ownerId != nil && a.ownerId != p.me)
+            cell.contentView.alpha = a.id == view?.hiddenID ? 0 : 1
         }
 
         /// Sichtbare Kacheln an den Zustand angleichen (ohne reloadData – das würde die Bilder neu setzen).

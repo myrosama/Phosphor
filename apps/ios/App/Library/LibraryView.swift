@@ -275,7 +275,7 @@ struct AllGrid: View {
                           guard let r = grid.frame(of: a.id, reveal: reveal) else { return nil }
                           // aspect grid: the photo sits fitted inside its square tile
                           return fit ? r.fitting(ratio: a.ratio) : r
-                      })
+                      }, hide: grid.hide)
                   },
                   onToggle: { app.toggle($0) },
                   onSelect: { app.selected = $0.filter { !$0.hasPrefix(LocalPending.prefix) } },

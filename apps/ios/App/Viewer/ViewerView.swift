@@ -101,6 +101,7 @@ struct ViewerView: View {
         .allowsHitTesting(landed && flight == nil)
         .statusBarHidden(!chrome)
         .onChange(of: selection, initial: true) { _, id in
+            app.hideTile?(id)    // dragging down shows the gap where this photo goes, not the photo twice
             if stripScrubbing { video.stop(); return }
             settled(id)
         }
@@ -114,7 +115,8 @@ struct ViewerView: View {
         }
         .onChange(of: video.playing) { _, p in if !p { withAnimation(.easeInOut(duration: 0.2)) { chrome = true } } }
         .onDisappear {
-            video.stop(); Orientation.set(.portrait); app.tileFrame = nil
+            video.stop(); Orientation.set(.portrait)
+            app.hideTile?(nil); app.tileFrame = nil; app.hideTile = nil
             ThumbPrefetcher.shared.focus(on: [], size: .preview)   // nothing keeps loading for a closed viewer
         }
         // Quer drehen nur in der Einzelansicht selbst – Bearbeiten, Info und Teilen bleiben im Hochformat
@@ -194,6 +196,7 @@ struct ViewerView: View {
 
     /// The cover goes without an animation of its own: the photo already sits on its tile.
     private func finish() {
+        app.hideTile?(nil)        // same frame as the cover goes: the tile takes over from the landed photo
         var t = Transaction(); t.disablesAnimations = true
         withTransaction(t) { app.viewer = nil }
     }

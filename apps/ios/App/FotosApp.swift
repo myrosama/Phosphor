@@ -160,10 +160,14 @@ final class AppModel {
     /// when `reveal` (nil = the viewer fades). Given by the grid that opened it; dropped when the viewer goes.
     @ObservationIgnored var tileFrame: ((Asset, _ reveal: Bool) -> CGRect?)?
 
-    func open(_ assets: [Asset], at index: Int, tile: ((Asset, _ reveal: Bool) -> CGRect?)? = nil) {
+    /// Empties the tile of the photo that is up (nil = none), so the photo is never on screen twice.
+    @ObservationIgnored var hideTile: ((String?) -> Void)?
+
+    func open(_ assets: [Asset], at index: Int, tile: ((Asset, _ reveal: Bool) -> CGRect?)? = nil,
+              hide: ((String?) -> Void)? = nil) {
         guard !assets.isEmpty else { return }
         var i = min(max(index, 0), assets.count - 1)
-        tileFrame = tile
+        tileFrame = tile; hideTile = hide
         // Einzelansicht baut je Objekt Seite + Vorschauleiste → bei 80 000 Objekten Sekunden zum Auf-/Abbauen.
         // Ein Fenster von 1 000 um das angetippte Foto reicht zum Wischen.
         var list = assets
