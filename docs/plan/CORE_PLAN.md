@@ -87,6 +87,25 @@ through UniFFI (`dc-ffi`):
 | Self-optimizing | journaled overnight engine in small resumable units, one device at a time under a fenced lease | minutes a night on iOS, more on Android while charging |
 | One stable core | §4's charter | — |
 
+## 3b. Legacy vs new — expected speed-ups (asked by the operator, 2026-11-30)
+
+Estimates computed from measured numbers (RESEARCH §15–16; the app's logs on
+the operator's iPhone). "Legacy" is today's app: bytes through the worker,
+v1 parts. To be confirmed by live tests 4, 11, 12.
+
+| Situation | Legacy (today) | New core | Roughly |
+|---|---|---|---|
+| A 3-column screen of thumbnails, first time | ~20 requests through the worker, 8 at a time, ~0.8 s each → **~2–2.5 s** | one range request → **~0.8 s**; tiles appear as they arrive | **~3× faster** |
+| The same screen again | URL cache / offline store: fast | local cache | the same (instant) |
+| Zoomed out (23 columns, ~1,100 tiles), first time | ~1,100 requests: **~2 min** through the worker (8 at a time), ~25 s through the core | the micro tier is **already on the phone: instant** | **from minutes to instant** |
+| A video's first frame | several worker requests at 1.3–2.1 s each → **~4–10 s** (seen stuck at 0:00 in the operator's recordings); through the core with v1 parts **10.9 s** | head + `moov` in parallel → **~1 s** | **~5–10× faster** |
+| A seek in a video | another worker request that downloads and decrypts a whole 19 MB part → **~2–5 s** | one range for the blocks at that spot → **~0.7–1 s** | **~3–5× faster** |
+| Opening a photo (preview) | through the worker **~1–2 s** | **~1 s**, checked block by block | **up to ~2×** |
+| A 10 MB original at full resolution | worker download + decrypt + transfer → **~4–5 s** | parallel checked ranges, bound by the phone's link → **~3–4 s** | **small gain** (plus resume and less memory); the photo is visible from the preview long before |
+| Opening the app | cached months, then the worker's timeline (1.2 s for 2,123 items; grows with the library) | the phone's own index → **instant, no network**, sync behind | instant, and it stays instant at 50,000 |
+| Every thumbnail of 50,000 photos (a new device) | 50,000 worker requests → **~1.5 h** | ~70 packs (360 px) + the micro tier → **~4–5 min** | **~20× faster** |
+| Hitting limits at 50,000 | the worker's 100,000 requests a day; Cloudflare CPU errors under load (seen June 2026) | no worker request per tile; the worker never decrypts | **limits no longer in the way** |
+
 ## 4. The core charter — what is frozen, what extends, what is free
 
 ### 4.1 Frozen (changes only through version bits, §4.4)
