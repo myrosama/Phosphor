@@ -707,6 +707,20 @@ The core reserves these so adding them never changes the core:
 Each step goes through the four gates (GATES.md), with records written the
 same sitting.
 
+**Evolve, don't rewrite (operator's question, 2026-11-30).** The core is built
+up around what already works, not rewritten from zero:
+- **Kept and extended:** the scheduler, the Telegram client, the media server,
+  sign-in, logging, the disk cache.
+- **Reworked to the new nouns and format:** crypto, the reader, uploads.
+- **Added:** the index, keys, packs, the overnight engine, the simulation
+  harness.
+
+The apps are not rebuilt either:
+- The **iPhone app** (HomeRoll's code) switches to each new core piece as it
+  lands: I6–I11 follow K2–K6.
+- **Android** (ReFra) is built on the finished core afterwards.
+- **The websites** get the same engine as WebAssembly (Linux, K7).
+
 | Phase | What | Needs |
 |---|---|---|
 | **K0 Decide and measure** | the operator's decisions (§14); live tests 1–4, 9, 10 first (cheap, decisive); CONTRACT_V2 agreed with Linux: pack rows, manifest, device registry, lease, extension field, key hierarchy | operator, Linux |
