@@ -27,7 +27,10 @@
 - **The charter:** frozen nouns, formats, invariants and keys, with version bits and a minimum-reader gate.
 - **Deterministic simulation** with Telegram and D1 fakes.
 - **Build order:** K0 (decisions and live tests) → K1 foundations → K2 index (I6) → K3 keys and v2 → K4 reads (video to the core) → K5 uploads → K6 overnight engine → K7 websites (Linux) → K8 the apps' feel → K9 faces, memories, search.
-- **Waiting on the operator:** 11 decisions, and whether the plan may be pushed to the public repo (it touches deletion behaviour).
+- **Decided:** D36 (delete is final, through wrapped keys), D37 (videos keep their bytes; the `moov` location is recorded), D38 (no mass conversion).
+- **Added:** the upload algorithm (§6b) and the answers to the operator's questions (§6c).
+- **Pushed to PR #15** with the operator's approval.
+- **Waiting on the operator:** the remaining 8 decisions (§14).
 - **The report and three research tracks** are in the private memory repo.
 
 **2026-11-30 (latest):**
