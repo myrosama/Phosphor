@@ -813,7 +813,8 @@ the worker's advertised capabilities).
 | Phase | State | Notes |
 |---|---|---|
 | K0 Decide and measure | **started 2026-11-30** | decisions 1, 2, 3, 5 made (D36–D39); 8, 9, 10 working defaults (D40); live tests: see the K0 log below |
-| K1–K9 | not started | |
+| K1 Foundations | **built 2026-11-30, in its gates** | K1.1–K1.4 committed on `core/k1-foundations`; Gate 2 green on the real test account; Gate 3 running (DESIGN_NOTES K1) |
+| K2–K9 | not started | |
 
 ### K0 log
 
