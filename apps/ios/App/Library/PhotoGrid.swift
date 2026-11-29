@@ -394,7 +394,7 @@ final class DenseCell: UICollectionViewCell {
         task = Task { @MainActor [weak self] in
             _ = await previous?.value                    // the phone first
             guard let self, self.id == want, self.image.image == nil, !Task.isCancelled else { return }
-            if let img = await ImageCache.shared.load(want, .thumbnail), self.id == want { self.image.image = img }
+            if let img = await ImageCache.shared.fetchMini(want), self.id == want { self.image.image = img }
         }
     }
 }
@@ -673,10 +673,10 @@ struct PhotoGrid: UIViewRepresentable {
         func scrollViewDidEndScrollingAnimation(_ sv: UIScrollView) { motionEnded() }
         private func motionEnded() { PerfLog.motionEnded(); OfflineSync.shared.userBusy(false); updateAutoplay() }
 
-        /// The grid came to rest (scroll, pinch or level change): at 15 columns the visible tiles not on the phone
-        /// are fetched now, never while moving. 23 columns shows only what is on the phone.
+        /// The grid came to rest (scroll, pinch or level change): the visible tiles not on the phone are fetched now,
+        /// never while moving (at 23 columns too: a band of plain colour tiles stayed there for good).
         private func settledDense(_ v: UICollectionView) {
-            guard columns == GridZoom.dense, pinchAnchor == nil, !v.isDragging, !v.isDecelerating else { return }
+            guard columns >= GridZoom.dense, pinchAnchor == nil, !v.isDragging, !v.isDecelerating else { return }
             for case let cell as DenseCell in v.visibleCells { cell.fetch() }
         }
 
@@ -898,15 +898,15 @@ struct PhotoGrid: UIViewRepresentable {
             case .changed:
                 guard let a = pinchAnchor else { return }
                 let s = max(0.25, min(4, g.scale))
-                // The first clear direction picks the next level and lays it out under the snapshot at once; the pinch
-                // then scales both, so the screen stays full of tiles (it showed the old grid shrinking over black).
-                // Fingers can start a little the wrong way: the level follows the pinch's current direction.
+                // The first clear direction lays the next level out, full screen, under the old one's picture; the pinch
+                // scales and fades only that picture. Never the grid itself: SwiftUI sets the grid's frame, and under a
+                // transform that gave it the wrong width and columns (and a second picture cost a full extra render).
+                // The level follows the pinch's current direction, so fingers that start the wrong way don't stick.
                 if let start = pinchStart, s < 0.95 || s > 1.05 {
                     let steps = GridZoom.steps, i = steps.firstIndex(of: start.columns) ?? 1
                     let next = steps[s < 1 ? min(steps.count - 1, i + 1) : max(0, i - 1)]
                     if next != start.columns, pinchTarget?.to != next {
                         pinchTarget = (start.columns, next)
-                        v.transform = .identity
                         parent.onColumns(next)      // zuerst: Überschrift/Kapsel richten sich nach der neuen Stufe
                         apply(columns: next, anchorIndex: a.index, anchorY: a.point.y, fraction: pinchFraction)
                         v.alpha = 1
@@ -917,18 +917,14 @@ struct PhotoGrid: UIViewRepresentable {
                 let k = ratio < 1 ? max(ratio, min(1, s)) : max(1, min(ratio, s))   // within this one step
                 pinchSnap?.transform = around(a.point, k)
                 pinchSnap?.alpha = 1 - (k - 1) / (ratio - 1)
-                // zooming in, the new grid stays at full size under the growing snapshot: shrunk, it has cells only
-                // for its own smaller bounds and the screen showed black around it
-                v.transform = ratio > 1 ? .identity : around(a.point, k / ratio)
             case .ended, .cancelled, .failed:
                 guard let a = pinchAnchor else { return }
                 pinchAnchor = nil
                 let snap = pinchSnap; pinchSnap = nil
                 let start = pinchStart; pinchStart = nil
+                func done() { v.alpha = 1; snap?.removeFromSuperview(); PerfLog.motionEnded(); updateAutoplay() }
                 guard let t = pinchTarget else {
-                    UIView.animate(withDuration: 0.2) { snap?.transform = .identity } completion: { _ in
-                        v.alpha = 1; snap?.removeFromSuperview(); PerfLog.motionEnded(); self.updateAutoplay()
-                    }
+                    UIView.animate(withDuration: 0.2) { snap?.transform = .identity } completion: { _ in done() }
                     return
                 }
                 pinchTarget = nil
@@ -937,18 +933,17 @@ struct PhotoGrid: UIViewRepresentable {
                 let flick = ratio < 1 ? g.velocity < -0.4 : g.velocity > 0.4
                 if g.state == .ended, progress > 0.3 || flick {
                     UIView.animate(withDuration: 0.26, delay: 0, options: [.curveEaseOut, .beginFromCurrentState]) {
-                        snap?.transform = around(a.point, ratio); snap?.alpha = 0; v.transform = .identity
-                    } completion: { _ in snap?.removeFromSuperview(); PerfLog.motionEnded(); self.updateAutoplay() }
+                        snap?.transform = around(a.point, ratio); snap?.alpha = 0
+                    } completion: { _ in done() }
                 } else {
-                    // not far enough: back to the old level, which returns under the snapshot before it goes
+                    // not far enough: the old level's picture comes back; the grid returns to it underneath
                     UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut, .beginFromCurrentState]) {
-                        snap?.transform = .identity; snap?.alpha = 1; v.transform = ratio > 1 ? .identity : around(a.point, 1 / ratio)
+                        snap?.transform = .identity; snap?.alpha = 1
                     } completion: { _ in
-                        v.transform = .identity
                         self.parent.onColumns(t.from)
                         self.apply(columns: t.from, anchorIndex: a.index, anchorY: a.point.y)
                         if let start { v.layoutIfNeeded(); v.contentOffset = start.offset }   // exactly where it was
-                        snap?.removeFromSuperview(); PerfLog.motionEnded(); self.updateAutoplay()
+                        done()
                     }
                 }
             default: break
@@ -990,11 +985,10 @@ struct PhotoGrid: UIViewRepresentable {
             func around(_ s: CGFloat) -> CGAffineTransform {
                 CGAffineTransform(translationX: p.x - c.x, y: p.y - c.y).scaledBy(x: s, y: s).translatedBy(x: c.x - p.x, y: c.y - p.y)
             }
-            // the new level is there from the first frame: zooming out it grows from the old scale; zooming in it stays
-            // full size (shrunk it would have cells only for its smaller bounds → black around it)
-            v.transform = ratio < 1 ? around(1 / ratio) : .identity
+            // the new level is there from the first frame, full size, under the old one's growing, fading picture
+            // (never transform the grid itself: SwiftUI sets its frame, and under a transform the width goes wrong)
             UIView.animate(withDuration: 0.3, delay: 0, options: [.curveEaseOut]) {
-                snap.transform = around(ratio); snap.alpha = 0; v.transform = .identity
+                snap.transform = around(ratio); snap.alpha = 0
             } completion: { _ in snap.removeFromSuperview() }
         }
     }

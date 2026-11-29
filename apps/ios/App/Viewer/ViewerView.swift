@@ -438,6 +438,8 @@ private struct ZoomableImage: View {
     @State private var vitalityShown = false
     /// The sharp picture is still coming after 2 s: a ring at the photo's corner, so it doesn't look stuck
     @State private var slow = false
+    /// The sharp picture arrived while the ring showed: it fills up before it goes
+    @State private var arrived = false
 
     var body: some View {
         // Zoom wie in Fotos über eine UIScrollView (GitHub #52): Pinch am Fingerpunkt, gezoomt frei schieben mit
@@ -461,6 +463,9 @@ private struct ZoomableImage: View {
             let mark = Task { try? await Task.sleep(for: .seconds(2)); if !Task.isCancelled { withAnimation(.easeIn(duration: 0.2)) { slow = true } } }
             _ = await c.load(asset.id, .preview)
             mark.cancel()
+            guard slow else { return }
+            withAnimation(.easeOut(duration: 0.25)) { arrived = true }
+            try? await Task.sleep(for: .milliseconds(300))
             withAnimation(.easeOut(duration: 0.2)) { slow = false }
         }
         .task(id: live) {
@@ -520,7 +525,7 @@ private struct ZoomableImage: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
         .overlay(alignment: .bottomTrailing) {
-            if slow, full == nil { LoadingMark().padding(10).transition(.opacity) }
+            if slow, full == nil { LoadingMark(done: arrived).padding(10).transition(.opacity) }
         }
         .contentShape(.rect)
         .onLongPressGesture(minimumDuration: 0.3, perform: {}, onPressingChanged: { p in
@@ -560,27 +565,32 @@ private struct VideoPage: View {
     }
 }
 
-/// Apple's "still loading" mark (Photos shows it while an original downloads): a white ring with a turning wedge.
-/// No percentage — the download reports none — so the wedge turns instead of filling.
+/// Apple's "still loading" mark (Photos shows it while an original downloads): a white ring that fills up.
+/// shortcut: the download reports no size, so the fill follows time — fast at first, slowing towards 90 % — and jumps
+/// to full when the picture arrives; switch to the real byte count once the core's media server (I5) reports it.
 struct LoadingMark: View {
-    @State private var turn = false
+    var done = false
+    @State private var shown = Date()
     var body: some View {
-        ZStack {
-            Circle().stroke(.white, lineWidth: 2)
-            Wedge().fill(.white).padding(4)
-                .rotationEffect(.degrees(turn ? 360 : 0))
-                .animation(.linear(duration: 1.1).repeatForever(autoreverses: false), value: turn)
+        TimelineView(.periodic(from: .now, by: 1.0 / 30)) { t in
+            let p = done ? 1 : 0.9 * (1 - exp(-t.date.timeIntervalSince(shown) / 2.5))
+            ZStack {
+                Circle().stroke(.white, lineWidth: 2)
+                Wedge(fraction: p).fill(.white).padding(4)
+            }
         }
         .frame(width: 24, height: 24)
         .shadow(color: .black.opacity(0.4), radius: 2)
-        .onAppear { turn = true }
+        .onAppear { shown = Date() }
         .accessibilityLabel(String(localized: "Wird geladen"))
     }
     private struct Wedge: Shape {
+        var fraction: Double
         func path(in r: CGRect) -> Path {
             var p = Path()
-            p.move(to: CGPoint(x: r.midX, y: r.midY))
-            p.addArc(center: CGPoint(x: r.midX, y: r.midY), radius: r.width / 2, startAngle: .degrees(-90), endAngle: .degrees(0), clockwise: false)
+            let c = CGPoint(x: r.midX, y: r.midY)
+            p.move(to: c)
+            p.addArc(center: c, radius: r.width / 2, startAngle: .degrees(-90), endAngle: .degrees(-90 + 360 * fraction), clockwise: false)
             p.closeSubpath()
             return p
         }

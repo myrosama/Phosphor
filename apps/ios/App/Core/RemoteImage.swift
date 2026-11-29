@@ -287,6 +287,18 @@ final class ImageCache: @unchecked Sendable {
     }
 
     /// Hintergrund-Füllung des Offline-Speichers: nur laden und ablegen, nicht dekodieren.
+    /// A dense tile not on the phone: its thumbnail from the server, kept on the phone, made tile-sized. Four at a
+    /// time — a rest at 23 columns can ask for ~1,000 — and a tile scrolled away before its turn asks for nothing.
+    func fetchMini(_ id: String) async -> UIImage? {
+        await Self.fetchGate.enter()
+        defer { Task { await Self.fetchGate.leave() } }
+        guard !Task.isCancelled else { return nil }
+        guard OfflineSync.enabledFlag else { return await load(id, .thumbnail) }   // keeping thumbnails is switched off
+        await fetchToStore(id, .thumbnail)
+        return await loadMini(id)
+    }
+    private static let fetchGate = FrameGate(4)
+
     func fetchToStore(_ id: String, _ k: OfflineStore.Kind) async {
         guard !OfflineStore.shared.has(k, id),
               let url = ImmichClient.shared.thumbnailURL(id, k == .thumbnail ? .thumbnail : .preview),
