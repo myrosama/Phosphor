@@ -460,13 +460,7 @@ private struct ZoomableImage: View {
             // waits on the same download as the page (shared in ImageCache), not a second one
             let c = ImageCache.shared
             guard c.get("\(asset.id)-preview") == nil, c.canLoad(asset.id) else { return }
-            let mark = Task { try? await Task.sleep(for: .seconds(2)); if !Task.isCancelled { withAnimation(.easeIn(duration: 0.2)) { slow = true } } }
-            _ = await c.load(asset.id, .preview)
-            mark.cancel()
-            guard slow else { return }
-            withAnimation(.easeOut(duration: 0.25)) { arrived = true }
-            try? await Task.sleep(for: .milliseconds(300))
-            withAnimation(.easeOut(duration: 0.2)) { slow = false }
+            _ = await withRing { await c.load(asset.id, .preview) }
         }
         .task(id: live) {
             guard live == .longExposure, exposure == nil, let v = asset.livePhotoVideoId else { return }
@@ -488,9 +482,26 @@ private struct ZoomableImage: View {
             // „Original immer anzeigen“ aus → erst beim Hineinzoomen (Immichs Vorschau ist ohne HDR)
             guard analysis != nil, full == nil, app.alwaysOriginal || scale > 1.01 else { return }
             try? await Task.sleep(for: .milliseconds(app.alwaysOriginal ? 200 : 0))
-            guard !Task.isCancelled, let img = await OriginalImages.shared.load(asset.id) else { return }
+            // the original is the long wait (several MB): the ring shows for it too, not only for the preview
+            guard !Task.isCancelled, let img = await withRing({ await OriginalImages.shared.load(asset.id) }) else { return }
             withAnimation(.easeOut(duration: 0.2)) { full = img }
         }
+    }
+
+    /// Runs a load; past 2 s the ring shows, fills up when the load ends, then goes.
+    private func withRing<T>(_ load: () async -> T) async -> T {
+        let mark = Task {
+            try? await Task.sleep(for: .seconds(2))
+            if !Task.isCancelled { arrived = false; withAnimation(.easeIn(duration: 0.2)) { slow = true } }
+        }
+        let result = await load()
+        mark.cancel()
+        if slow {
+            withAnimation(.easeOut(duration: 0.25)) { arrived = true }
+            try? await Task.sleep(for: .milliseconds(300))
+            withAnimation(.easeOut(duration: 0.2)) { slow = false }
+        }
+        return result
     }
 
     /// Alle Ebenen eines Fotos in der Größe des eingepassten Bildes (Vorschau, Original, Live-Text, Live Photo)
@@ -525,7 +536,7 @@ private struct ZoomableImage: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
         .overlay(alignment: .bottomTrailing) {
-            if slow, full == nil { LoadingMark(done: arrived).padding(10).transition(.opacity) }
+            if slow { LoadingMark(done: arrived).padding(10).transition(.opacity) }
         }
         .contentShape(.rect)
         .onLongPressGesture(minimumDuration: 0.3, perform: {}, onPressingChanged: { p in
