@@ -11,9 +11,32 @@ branch `archive/p2-flutter-2.3`.
    order, how the core is proven, the research (§12). Find the first task not
    done; that is the work.
 2. `EXECUTION_STATUS.md` (repo root), the MacBook section — what is in flight.
-3. [`SPEC.md`](SPEC.md) — what we build and why; the decisions log (D1–D27).
+3. [`SPEC.md`](SPEC.md) — what we build and why; the decisions log (D1–D35).
 4. [`docs/plan/CONTRACT_V2.md`](../plan/CONTRACT_V2.md) — the worker contract
    the core is moving to (with the Linux machine).
+5. [`docs/plan/STORAGE_V2.md`](../plan/STORAGE_V2.md) — **the next big piece
+   (2026-11-30):** checked blocks for every file, thumbnail packs, old videos
+   re-encrypted in the background; research tasks R-1…R-7 and the order of
+   work (D32, D35).
+
+## Where things stand (2026-11-30)
+
+- **iPhone app ("Phosphor Photos")**, from HomeRoll (D27):
+  - I1, I4, I2/I3 done;
+  - the viewer and grid reworked over four phone tests
+    (`plans/V1-viewer-feel.md`);
+  - **I5: pictures through the core, video still on the worker** (D32).
+- **Branches not yet pushed or merged:** `ios/i2-i3-v1-scope` →
+  `ios/viewer-feel` → `ios/i5-media-from-core` (each builds on the one
+  before).
+- **Next (D35):**
+  - STORAGE_V2 research and the design with Linux;
+  - I6, the timeline from the core's index;
+  - format v2 in the core, then thumbnail packs;
+  - then Imora's viewer transition (D33) and the Apple-style pinch (D34).
+- **Later products:** the Android app from ReFra (D29); the Photos and Drive
+  websites on the engine (D25); the Drive apps. All of them read and write
+  format v2 through the same core.
 
 ## Files here
 

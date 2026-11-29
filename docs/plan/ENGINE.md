@@ -334,6 +334,14 @@ grid, the scrubber, the viewer's gestures) — never Apple's branding.
      URL cache, ≥ 24 connections on the grid, the original first, the secret
      kept out of logs [C5: `no-store` and the `next` class from
      `archive/p2-flutter-2.3` come back].
+     **2026-11-30: pictures done, video kept on the worker** (branch
+     `ios/i5-media-from-core`; plan `docs/mobile/plans/I5-media-from-core.md`):
+     through the core a v1 video part must arrive whole before its first byte
+     is checked (10.9 s vs 1.3 s), so video waits for **storage format v2**
+     (SPEC D32, [STORAGE_V2.md](STORAGE_V2.md)). **Order from here (D35):**
+     the STORAGE_V2 research (R-1…R-7) and the design with Linux → I6 → format
+     v2 in the core → thumbnail packs → the app's feel (D33 Imora's viewer
+     transition, D34 the Apple-style pinch).
    - **I6** the timeline from the core's index [C3]; the offline store off.
    - **I7** details, favorite, archive, delete, map markers through the core [C6].
    - **I8** albums through the core [C6].

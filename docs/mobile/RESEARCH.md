@@ -628,3 +628,50 @@ MB/s (two parts at once); a video's first bytes took 9.2 s cold on this link
 (one run) — one encrypted 19 MiB part has to arrive before
 its first byte can be checked (SPEC C6); only a smaller first part would
 change that, a format change on both sides.
+
+## 15. Reading straight from Telegram: what is slow, and the format that fixes it        2026-11-30
+
+Measured on the test account from the MacBook (2026-11-29/30) for I5 and the
+storage v2 design ([`docs/plan/STORAGE_V2.md`](../plan/STORAGE_V2.md)).
+
+**The worker's video route** (`/api/assets/:id/video/playback`, a 30 MB
+`.mov`, two parts, `encryptionMode: server`):
+- `Range: bytes=0-1` answered in 2.1 s and 1.3 s, and `0-65535` in 2.3 s.
+- For each request the worker downloads and decrypts a whole 19 MB part.
+
+**Through the core** (`dc-cli bench scroll`, cache empty, a fresh process —
+so the slow-by-design key derivation is included):
+
+| | |
+|---|---|
+| 60 thumbnails at once | 4.2 s, 14.4/s, p50 2.2 s, p95 4.2 s, 0 rate-limited; one worker manifest call per thumbnail |
+| a preview opened mid-fling | 1.8 s |
+| a video's first bytes | **10.9 s** (P1 1.9: 9.2 s) |
+| for comparison, 60 thumbnails from the worker, 8 at a time | 6.7 s, p50 0.8 s, p95 1.1 s |
+
+**Telegram's file server answers byte ranges** (bot file link, one 19 MB
+part):
+- `bytes=0-1048575` → `206`, first byte 0.53 s, total 1.09 s;
+- the whole part → 6.0 s (3.3 MB/s);
+- four 5 MB ranges in parallel → 5.4 s (the link, not Telegram, was the
+  limit).
+
+**Why the video waits:** a v1 part is one AES-GCM message. The bytes can be
+decrypted at any offset, but only checked once all of the part has arrived.
+
+**How others solve it:**
+- **STREAM** (Hoang, Reyhanitabar, Rogaway, Vizár, 2015):
+  - [age](https://github.com/C2SP/C2SP/blob/main/age.md) uses 64 KiB chunks
+    with an 11-byte counter and a 1-byte last-chunk flag in the nonce;
+  - [Tink's AES-GCM-HKDF streaming AEAD](https://developers.google.com/tink/encrypt-large-files-or-data-streams)
+    derives a per-file key from a random salt, which is what one library-wide
+    key needs.
+- **Telegram:** bots download ≤ 20 MB a file, and a `file_path` link lasts at
+  least an hour. Range support is measured above, not documented.
+
+**What follows:**
+- Checked blocks for every file (SPEC D32) start a video after its first
+  block, at no extra sends.
+- A grid thumbnail's time is Telegram's first byte (~0.5 s) plus one worker
+  manifest call. The index (I6) removes the call, and thumbnail packs (R-3)
+  remove most of the downloads.
