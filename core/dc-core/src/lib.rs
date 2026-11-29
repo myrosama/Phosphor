@@ -4,6 +4,7 @@
 pub mod chunk_plan;
 mod core;
 pub mod crypto;
+pub mod format;
 mod disk_cache;
 mod error;
 pub mod http;
