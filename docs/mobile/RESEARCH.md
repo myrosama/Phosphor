@@ -675,3 +675,62 @@ decrypted at any offset, but only checked once all of the part has arrived.
 - A grid thumbnail's time is Telegram's first byte (~0.5 s) plus one worker
   manifest call. The index (I6) removes the call, and thumbnail packs (R-3)
   remove most of the downloads.
+
+## 16. Storage v2 research — R-1, R-2, R-3, R-4, R-6, R-7        2026-11-30
+
+For [`docs/plan/STORAGE_V2.md`](../plan/STORAGE_V2.md) §8, measured from the
+MacBook on the test account.
+
+**R-2: Telegram ranges** (one 19 MB part of a video, bot file link):
+
+| | |
+|---|---|
+| first byte, by range size | 16 KB 0.62 s · 64 KB 0.65 s · 256 KB 0.65 s · 1 MB 0.61 s — **latency-bound, not size-bound** |
+| total, by range size | 16 KB 0.62 s · 64 KB 1.02 s · 256 KB 1.02 s · 1 MB 1.28 s |
+| 20 × 64 KB ranges one after another | 16.3 s (0.81 s each) — **never read block by block in sequence** |
+| 40 × 64 KB ranges at once, same file | **1.0 s for all 40, all `206`, no throttling** |
+| one 1.2 MB range (≈ a screen of 60 packed thumbnails) | first byte 0.68 s, total 1.55 s |
+
+**R-1: block size** (the core's own `aes-gcm` 0.11.1, release build, Apple M2
+— the same ARM crypto instructions as recent iPhones), decrypt and check:
+
+| block | throughput | time a block |
+|---|---|---|
+| 16 KiB | 1.8 GB/s | 9 µs |
+| **64 KiB** | **2.9 GB/s** | **23 µs** |
+| 256 KiB | 3.4 GB/s | 77 µs |
+| 1 MiB | 3.8 GB/s | 278 µs |
+| 19 MiB (v1 part) | 3.8 GB/s | 5.3 ms |
+
+- Decryption runs ~1,000× faster than the network (~3 MB/s), so the block
+  size costs nothing in CPU.
+- Smaller blocks are checked and handed on sooner after their bytes arrive
+  (64 KiB ≈ 20 ms of download at 3 MB/s, against ~330 ms for 1 MiB).
+
+**R-4: where the test account's videos keep `moov`** (top-level boxes read
+with small ranges through the worker): all 6 sampled, from 1 MB to 740 MB, are
+`ftyp [wide] mdat moov` — **the index is at the end** (6–87 KB).
+- With v1 a player needs the first and the last 19 MB part before its first
+  frame.
+- With v2, two small ranges in parallel (~0.6 s).
+- Faststart at upload (moving `moov` to the front) makes it one.
+
+**R-3 input: sizes** (the app's offline store, all 2,123 items):
+- thumbnails: median **12.5 KB**, mean 13.1 KB, p95 21.2 KB, **28.4 MB in
+  all**, so the whole library's thumbnails fit in **two** 19 MB Telegram files;
+- previews: median 1.1 MB, p95 4.8 MB (25 stored).
+
+**R-7: a pack in the same album as the parts.** Telegram: "documents and audio
+files can be only grouped in an album with messages of the same type" (§14).
+Every file we send is a document, so a batch's thumbnail pack can ride in the
+batch's album: **no extra send**. Limits unchanged: up to 10 files, ~45 MB a
+request (P1 1.9).
+
+**R-6: a budget for converting old files:**
+- Sends stay at 17 a minute per channel. An album of two 19 MB parts is one
+  send, so conversion is bound by the uplink, not by Telegram.
+- It shares the channel with new backups, so it may only run when the
+  backup queue is empty (plus Wi-Fi, charging, idle).
+- D1 cost: one row update per converted asset.
+
+**Not measured here:** R-5 (the website's WebCrypto per block, Linux).

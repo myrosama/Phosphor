@@ -1,6 +1,8 @@
 # Storage format v2 — streaming, checked blocks and thumbnail packs
 
-**Status: research and design draft — nothing here is built.** Started
+**Status: research done on the Mac (R-1, R-2, R-3 input, R-4, R-6, R-7 —
+RESEARCH §16); proposed decisions in §10 await the operator and Linux (R-5).
+Nothing is built.** Started
 2026-11-30 from the operator's direction (SPEC D32): *"implement this fully to
 the whole uploads, photos and everything"*, *"research combining with the album
 findings … pack it all together and upload as albums … but what if the user only
@@ -231,3 +233,21 @@ next to v1 and teaches the read and upload paths to use it.
 4. **Packs** once R-3 is decided.
 5. **Then the app's feel:** the Apple-style pinch (D34) and Imora's viewer
    transition (D33), on a core that serves everything fast.
+
+## 10. Proposed decisions (2026-11-30, from RESEARCH §16) — for the operator, then Linux
+
+Each becomes a SPEC decision (D36…) once approved. Nothing is built before.
+
+| # | Proposal | Evidence |
+|---|---|---|
+| P1 | **Block format:** STREAM over AES-256-GCM. Header `"DC2" \| version \| 16-byte salt \| 7-byte nonce prefix \| block-size code`. Per-file key `HKDF-SHA256(library key, salt, "dc2 block")`. **64 KiB** blocks with nonce `prefix(7) \| index(4, big-endian) \| last(1)`. | R-1: 64 KiB decrypts at 2.9 GB/s (23 µs a block), ~1,000× the network. Same construction as age and Tink. |
+| P2 | **Reading:** one continuous request per part, checked and handed on block by block. A seek is one new range request. Several ranges may run at once within the scheduler's limits. **Never** block-by-block requests in sequence. | R-2: first byte ~0.6 s whatever the size; 40 ranges at once in 1.0 s; 20 one after another took 16 s. |
+| P3 | **Video:** new uploads move `moov` to the front (passthrough, no re-encode). Old videos: the reader fetches the head and the tail in parallel. The conversion job (P5) also moves `moov`. | R-4: every sampled video has `moov` at the end. |
+| P4 | **Thumbnail packs:** a pack is a sequence of separately sealed *records* (one thumbnail each). Each record's nonce carries its index, so a wrong offset fails the check. The row holds `{packFileId, index, offset, length}`. **One pack per upload batch, sent in the batch's album** (no extra send). A single upload is a pack of one. An idle job may merge small packs. Deletes leave holes; repack when more than half is holes. An edited thumbnail goes into a new pack of one. **Previews are not packed** for now. | R-3 sizes: 12.5 KB median, the whole library 28 MB = 2 files; a screen ≈ one 400 KB range ≈ 1 s. R-7: documents share albums. Previews are 1.1 MB median and opened one at a time. |
+| P5 | **Conversion of old files:** the core, newest first, videos first. It runs only on Wi-Fi, charging, idle, and with the backup queue empty. Re-encrypt as v2, move `moov`, pack old thumbnails, swap the row's file ids, then delete the old messages once Telegram confirms. Resumable through the journal. | R-6: uplink-bound; one row update per asset. |
+| P6 | **Compatibility:** v1 is read forever by the core, the website and the worker. The worker's byte routes serve only v1. Writers switch to v2 together (core and website), at a date agreed with Linux. | Old files and old app versions keep working. |
+
+**Still open:**
+- **R-5:** the website's WebCrypto per block (Linux).
+- **The exact contract fields:** CONTRACT_V2 §7.
+- **Whether the website's uploader switches at the same time.**
