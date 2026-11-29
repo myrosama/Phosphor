@@ -125,3 +125,6 @@ Thumbs.db
 # (database backups, root-owned postgres files) left behind by the 2026-11-20
 # move to apps/photos-web/. Never commit it.
 /immich/
+
+# Obsidian (open docs/ as a vault; settings stay personal)
+.obsidian/
