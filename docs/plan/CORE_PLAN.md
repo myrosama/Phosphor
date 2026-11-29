@@ -219,6 +219,14 @@ password ─PBKDF2→ key-encryption key ─wraps→ random master key (in the l
 - **Fresh salts on every repack.** A retry re-sends the same bytes.
 - **What gets packed:** only objects up to about 1–2 % of a pack (≤ 200–400
   KB): micros and thumbnails. Previews (1.1 MB median) and originals never.
+- **Reading a pack: only what is needed.** A screen reads the slice of the
+  pack holding its tiles (they are adjacent, in date order); opening one
+  photo reads just its record (~25 KB).
+- **Exception: a small pack (≤ ~512 KB, e.g. a batch of 10) is read
+  whole.** A request costs the ~0.6 s first byte whatever its size, so the
+  neighbours come free and are cached for scrolling.
+- **Month packs** (up to 19 MiB) are only ever read in slices. (Asked by the
+  operator 2026-11-30: "does seeing one photo load the whole batch?" No.)
 
 ### 5.4 Index (the phone's SQLite, mirrored in D1 through the worker)
 
