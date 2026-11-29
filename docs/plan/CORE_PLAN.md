@@ -468,6 +468,51 @@ risk?**
 - **Drive:** the same format. A big PDF opens page by page (pdf.js range
   reads, `disableAutoFetch`).
 
+## 6d. Priorities and preloading — the Nuke-style scheduler stays (asked by the operator, 2026-11-30)
+
+**The scheduler (`core/dc-core/src/sched/`, a port of Nuke, D19) is part of
+the frozen core.** Every Telegram read goes through it, in four classes:
+
+| Class | What | Behaviour |
+|---|---|---|
+| **Opened** | the photo you tapped; the video block at the playhead | goes first; while it loads, nothing else starts (D17) |
+| **Next** | the photos either side of the opened one; the next video blocks | right after Opened (the app asks with `next=1`, already done in I5) |
+| **Visible** | thumbnails on screen, newest request first | cancelled when the tile scrolls away |
+| **Background** | the micro tier's first download, warming caches, upload parts | only when nothing above waits |
+
+- **Limits:** 24 reads at once, 60 a second (token bucket), and a shared
+  pause on a Telegram 429.
+- **Coalescing:** two requests for the same bytes share one download.
+
+**What happens when you open a photo:**
+1. The tile's thumbnail is already on screen. The viewer shows it at once,
+   enlarged.
+2. **Preview** (~1.1 MB, its own Telegram file): Opened, read as 1–4 parallel
+   ranges (~1 s). Every 64 KiB block is checked as it lands.
+3. **The neighbours' previews** (left and right, then one more): Next, so a
+   swipe usually finds the next photo ready.
+4. **The original:** only when you zoom in (or with "always show original"),
+   Opened, in parallel ranges. An image decoder needs the whole file, so it
+   shows when complete; the preview stays until then.
+5. **Video:** the head and the `moov` (Opened), the following blocks (Next,
+   2–4 ranges ahead of the playhead), and the next part's file path fetched
+   ahead.
+
+**How a pack is read** (one Telegram file, many thumbnails):
+- The core asks Telegram **once per file** for its download link (`getFile`,
+  cached ~55 min).
+- After that it asks for **byte ranges, not the whole file**. The thumbnails
+  on one screen sit next to each other (date order), so **one range request
+  covers the whole screen**: a 3-column screen of 20 thumbnails at 360 px ≈
+  0.5 MB, one request, ≈ 0.6 s first byte + ≈ 0.2 s of transfer.
+- Each thumbnail is a separately sealed record, so the core **checks and
+  shows each one the moment its own bytes have arrived**. The first tiles
+  appear before the request finishes.
+- A month pack (up to 19 MiB) is never downloaded whole for one screen. Only
+  a small pack (≤ ~512 KB) is read whole (§5.3).
+- The **micro tier** is the one part downloaded whole, once, in the
+  background, and then kept on the device.
+
 ## 7. Video
 
 - **Layout:** the original bytes stay unchanged. **[decide]** Recommended:
