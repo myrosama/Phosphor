@@ -44,7 +44,8 @@ final class OfflineStore: @unchecked Sendable {
     }
 
     private func name(_ id: String) -> String? {
-        guard let h = ImageCache.shared.hash(id) else { return nil }
+        // ids come from the server: only a UUID may become part of a file path
+        guard UUID(uuidString: id) != nil, let h = ImageCache.shared.hash(id) else { return nil }
         let safe = String(h.prefix(12)).replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "+", with: "-")
         return "\(id)_\(safe)"
     }

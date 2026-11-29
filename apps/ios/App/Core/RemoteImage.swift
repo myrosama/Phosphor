@@ -167,7 +167,8 @@ final class ImageCache: @unchecked Sendable {
     /// Wiedergabedatei, sonst Original; Bereichsanfragen, nicht das ganze Video – und auf dem iPhone merken.
     /// Höchstens zwei Server-Abrufe gleichzeitig, damit ein Raster voller 4K-Videos die Leitung nicht verstopft.
     private func videoFrame(_ id: String, _ size: ImmichClient.Size) async -> UIImage? {
-        guard lock.withLock({ videos.contains(id) }) else { return nil }
+        // ids come from the server: only a UUID may become part of a file path
+        guard UUID(uuidString: id) != nil, lock.withLock({ videos.contains(id) }) else { return nil }
         let edge: CGFloat = size == .thumbnail ? 360 : 1440
         if let img = await LocalCopy.image(id, edge: edge) { return img }
         guard lock.withLock({ !noFrame.contains(id) }) else { return nil }
