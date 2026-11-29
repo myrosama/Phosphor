@@ -34,6 +34,18 @@ Linux machine** and lands in the worker contract v2
 > "Each context should be recorded in the docs — each understanding, each
 > finding. We can't lose any context."
 
+> "Let's do a big research, then a big plan, and build around that plan. I
+> need the most perfect possible core ever." (2026-11-30)
+
+**The way of working that follows:**
+1. The deep research (six tracks, §0 below).
+2. **One core plan** written from it: the core's charter, architecture,
+   formats, algorithms, the tests that prove it, and the build order.
+   Approved by the operator and agreed with Linux where the worker or the
+   websites are touched.
+3. The build, task by task through the four gates, around that plan. The
+   apps' feel (D33, D34) comes after the core.
+
 **Targets, as numbers** (the Mac's restatement, to be tested against):
 
 | Target | Pass when |
