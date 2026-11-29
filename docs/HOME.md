@@ -18,6 +18,10 @@ plain Markdown, so it reads the same on GitHub. Updated 2026-11-30.
   why; every operator decision, dated.
 - [The engine plan](plan/ENGINE.md): the layers, the order of work (tasks C,
   I, later A for Android), the research questions.
+- [**THE CORE PLAN**](plan/CORE_PLAN.md): one core the whole ecosystem is
+  built around: the charter, formats and keys, tiers, video, the overnight
+  engine, coordination and deletion, verification, the build order (K0–K9),
+  and the decisions for the operator. Draft, 2026-11-30.
 - [**Storage format v2**](plan/STORAGE_V2.md): checked blocks for every file,
   thumbnail packs, converting old files. Research done; proposed decisions
   P1–P6 await approval.

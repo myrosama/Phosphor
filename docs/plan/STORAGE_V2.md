@@ -104,7 +104,9 @@ adding it never means changing the core:
 - **Held privately** until the operator decides, because they touch security
   properties of storage and deletion: packed storage and compaction,
   coordination and Telegram's rules, streaming encryption and video.
-- The combined report is being written. The core plan follows from it.
+- The combined report is done (held with the private material).
+- **The plan built from it is [CORE_PLAN.md](CORE_PLAN.md),** which
+  supersedes §10's P1–P6.
 §10's proposals P1–P6 are **not approved**: the operator asked for this
 deeper research first.
 
