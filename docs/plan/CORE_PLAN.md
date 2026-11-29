@@ -389,6 +389,77 @@ day; month), so the undeletable growth is bounded and small.
 - **The index (one row per pack) is what keeps 50,000+ items inside D1's
   daily write budget.**
 
+## 6c. Questions the operator asked about §6b (2026-11-30), answered in the design
+
+**How are thumbnails read? One by one? Isn't that slow, or a rate-limit
+risk?**
+- They are never read one by one. A screen's thumbnails sit next to each
+  other in a pack (capture order), so the core reads them as **one round of
+  parallel range requests**: a 3-column screen ≈ 20 tiles ≈ 260 KB ≈ 1–5
+  ranges; a 5-column screen ≈ 55 tiles ≈ 0.7 MB ≈ 2–11 ranges.
+- Each thumbnail is its own sealed record (one v2 block), checked and handed
+  to the grid as soon as its bytes arrive.
+- Measured: Telegram did not throttle reads up to 126 a second, and 40
+  ranges at once took 1.0 s. The scheduler still caps at 24 at once and
+  60 a second.
+- Zoomed out (15 and 23 columns), the micro tier is used, and it is already
+  on the device: no network at all.
+
+**Old thumbnails (uploaded before v2, one Telegram file per photo):**
+- Until they are packed, they are read the old way: one request each,
+  through the scheduler. That is ~1 s for a 3-column screen, but slow for
+  dense zoom.
+- The overnight engine therefore builds the micro tier and month packs for
+  old photos first (D38 keeps that part of conversion).
+- Re-uploading the library (the operator's option) packs everything from the
+  start.
+
+**What if the nightly job never runs? Does the library get messy?**
+- No. The nightly job only **optimizes**; correctness never depends on it.
+- Without it, every batch keeps its own pack: reads still work, and a screen
+  may touch a few packs instead of one (still one parallel round).
+- New photos' micros arrive inside their batch packs, so dense zoom stays
+  local.
+- The one deadline that matters, deleting orphans within 48 h, runs in the
+  upload path and at every launch, not at night.
+- Worst case: someone uploading one photo a day by hand, with no nightly job
+  for a year, has 365 tiny packs. The micro tier is ~365 small downloads once
+  (~6 s at 60 a second); a screen of 20 photos from 20 days is 20 ranges in
+  parallel (~1 s).
+- When the job finally runs, it merges then. Packs already over 48 h old just
+  stay as small leftovers.
+- Tidying can also run while the app is open and charging, and Android gives
+  more time.
+
+**What about bugs?** The plan's answer is §11:
+- invariants that make data loss impossible by construction: the last
+  verified copy is never removed; write → verify → swap;
+- a journal that resumes after a crash at any step;
+- deterministic simulation (a Telegram fake, a D1 fake, three devices on
+  mixed versions, crashes at every step);
+- property tests, fuzzing, golden fixtures, the live suite on the test
+  account;
+- two independent reviews per task (Gate 3), and telemetry from every
+  maintenance run.
+- A broken pack hurts only regenerable pictures: thumbnails and micros are
+  remade from the preview or the original, every record is checked on its
+  own, and originals are never packed.
+
+**The browser (Photos and Drive websites):**
+- **Reading (K7):** the same engine, compiled to WebAssembly, runs in the
+  service worker. It reads packs and parts with range requests and decrypts
+  each 64 KiB block with WebCrypto (R-5 measures it). It keeps the micro tier
+  in browser storage (asking for persistent storage) and caches thumbnails.
+- **Uploading (K7):** the same algorithm (batch, pack, albums, journal).
+- **What a browser cannot do** is overnight work. It reads whatever layout
+  exists, and phones do the tidying. A library used only from a browser stays
+  in per-batch packs, which works (above).
+- **Until K7:** the websites keep v1, and phones adopt their thumbnails.
+- **For Linux:** whether the website's Telegram path (the user's proxy)
+  passes range requests through.
+- **Drive:** the same format. A big PDF opens page by page (pdf.js range
+  reads, `disableAutoFetch`).
+
 ## 7. Video
 
 - **Layout:** the original bytes stay unchanged. **[decide]** Recommended:
