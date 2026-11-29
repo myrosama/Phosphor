@@ -115,16 +115,30 @@ final class ImmichClient: NSObject, URLSessionDelegate, @unchecked Sendable {
     func authorized(_ url: URL) throws -> URLRequest {
         guard let token else { throw APIError.notLoggedIn }
         var r = URLRequest(url: url)
-        r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        if isWorker(url) { r.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         return r
+    }
+
+    /// The worker's token goes only to the worker's own origin — fail closed. Since I5 there are loopback addresses
+    /// too: an old one (its listener reopened on a new port) is not "the worker", and another app may listen there.
+    func isWorker(_ url: URL) -> Bool {
+        guard let b = baseURL else { return false }
+        return url.scheme == b.scheme && url.host() == b.host() && (url.port ?? -1) == (b.port ?? -1)
     }
 
     var authHeaders: [String: String] { token.map { ["Authorization": "Bearer \($0)"] } ?? [:] }
 
+    /// For logs and the video diagnosis: a media-server address without its secret (the part from `/api/` on).
+    func loggable(_ url: URL) -> String {
+        guard url.host() == "127.0.0.1", let r = url.path().range(of: "/api/") else { return url.path() }
+        return "core:" + url.path()[r.lowerBound...]
+    }
+
     /// Video vom Server für AVFoundation. Der Header-Schlüssel ist keine öffentliche API (unter iOS 27 vermutlich ignoriert
     /// → 401, schwarzes Video ohne Filmstreifen, Issue #1); darum zusätzlich Immichs Sitzungs-Cookie.
     func avAsset(_ url: URL) -> AVURLAsset {
-        if isMedia(url) { return AVURLAsset(url: url) }      // the secret is in the path; no token leaves for 127.0.0.1
+        // the token only for the worker's own origin; the media server's secret is in its path
+        guard isWorker(url) else { return AVURLAsset(url: url) }
         var opts: [String: Any] = ["AVURLAssetHTTPHeaderFieldsKey": authHeaders]
         if let token, let host = url.host(), let c = HTTPCookie(properties: [
             .domain: host, .path: "/", .name: "immich_access_token", .value: token]) {
@@ -322,6 +336,7 @@ final class ImmichClient: NSObject, URLSessionDelegate, @unchecked Sendable {
 
     func setMedia(grid: URL?, viewer: URL?) {
         mediaLock.withLock { media = grid.flatMap { g in viewer.map { (g, $0) } } }
+        videoLock.withLock { videoFallback = [:] }       // it holds absolute addresses, maybe of a listener now closed
     }
     private func mediaURL(grid: Bool, _ path: String, _ query: [String: String] = [:]) -> URL? {
         guard let m = mediaLock.withLock({ media }) else { return nil }
@@ -365,11 +380,11 @@ final class ImmichClient: NSObject, URLSessionDelegate, @unchecked Sendable {
     func probe(_ url: URL) async -> String {
         var req = URLRequest(url: url, timeoutInterval: 30)
         req.setValue("bytes=0-1", forHTTPHeaderField: "Range")
-        for (k, v) in authHeaders { req.setValue(v, forHTTPHeaderField: k) }
+        if isWorker(url) { for (k, v) in authHeaders { req.setValue(v, forHTTPHeaderField: k) } }
         let t = Date()
         let ms = { "\(Int(Date().timeIntervalSince(t) * 1000)) ms" }
         do {
-            let (_, resp) = try await session.data(for: req)
+            let (_, resp) = try await (isMedia(url) ? mediaSession : session).data(for: req)
             guard let h = resp as? HTTPURLResponse else { return "no http response, \(ms())" }
             let total = h.value(forHTTPHeaderField: "Content-Range")?.split(separator: "/").last.map(String.init)
                 ?? h.value(forHTTPHeaderField: "Content-Length") ?? "?"

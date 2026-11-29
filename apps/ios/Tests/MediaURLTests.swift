@@ -42,6 +42,19 @@ final class MediaURLTests: XCTestCase {
         XCTAssertFalse(api.isMedia(thumb))
     }
 
+    /// The worker's token never goes to a loopback address, a stale one included (another app may listen there).
+    func testTheTokenOnlyGoesToTheWorker() throws {
+        api.setMedia(grid: grid, viewer: viewer)
+        let stale = URL(string: "http://127.0.0.1:49999/oldsecret/api/assets/\(id)/original")!
+        for u in [stale, try XCTUnwrap(api.originalURL(id))] {
+            XCTAssertNil(try api.authorized(u).value(forHTTPHeaderField: "Authorization"), u.absoluteString)
+            XCTAssertFalse(api.isWorker(u))
+        }
+        let worker = try XCTUnwrap(api.videoURL(id))
+        XCTAssertEqual(try api.authorized(worker).value(forHTTPHeaderField: "Authorization"), "Bearer t")
+        XCTAssertFalse(api.loggable(try XCTUnwrap(api.originalURL(id))).contains("viewersecret"))
+    }
+
     /// A listener the phone closed comes back on a new port: an old address maps onto the new one.
     func testAnOldAddressMovesToTheNewListener() throws {
         api.setMedia(grid: grid, viewer: viewer)
