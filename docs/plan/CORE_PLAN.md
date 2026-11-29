@@ -256,6 +256,139 @@ password ─PBKDF2→ key-encryption key ─wraps→ random master key (in the l
 4. Resolve file paths for the visible and neighbouring packs as soon as the
    grid opens, and cache them for 55 minutes.
 
+## 6b. The upload algorithm — what happens to every photo and video (the heart of the design)
+
+The same code, the core's upload engine, runs everywhere: on iPhone and
+Android today, and on the websites through the engine compiled to
+WebAssembly (D25, K7). Until then the websites keep uploading in v1, and a
+phone's overnight engine adopts their thumbnails into packs (step 6).
+
+### Step 1 — Look at each item (on the device, before any network)
+
+| Checked or computed | Why |
+|---|---|
+| SHA-1 checksum of the original bytes; then one bulk dedupe call to the worker for the batch | never send what is already stored (any device, the website) |
+| type and format (HEIC, JPEG, PNG, RAW, MOV/MP4, codec), size in bytes | picks which files the item needs (below) |
+| capture date and time zone, GPS, dimensions, orientation, duration, EXIF, Live Photo pairing | the index row; the grid and memories need them without downloading anything |
+| **ThumbHash** (T0, 25 B) | the instant blurred placeholder |
+| **micro** (T1, 64×64 centre crop) and **thumbnail** (T2, 250 or 360 px, decision 5) | made once, here, from the original (videos: from a poster frame) |
+| **preview** (T3, ~1440 px JPEG), only when the original is HEIC/RAW or large | the viewer's fast picture, and the websites can show it |
+| **video:** a scan of the top-level boxes → `moovOffset`, `moovLength`; poster frame | any part plays at once (D37), original bytes untouched |
+| a client-made **object id** and a random **object key** for each object; the key wrapped by the master key | delete is final (D36); a crash before commit leaves unreadable bytes |
+| the original split into **parts of ≤ 19 MiB**, each a v2 container | the 20 MB download cap |
+
+### Step 2 — Form a batch
+
+- **What a batch is:** items are taken from the upload queue **newest first**
+  (D24) and grouped into a batch, sorted by capture time inside it.
+- **When it closes** (policy values): at **200 items**, when the queue is
+  empty, or **2 minutes** after its first item was ready, so a slow trickle
+  still goes up.
+- **What it decides:** a batch is the unit that gets **one pack**. A single
+  photo uploaded by hand is simply a batch of one; nothing else changes.
+
+### Step 3 — Pack the small pictures; never pack the big ones
+
+| Object | Packed? | How it is stored |
+|---|---|---|
+| micros (T1) and thumbnails (T2) of the whole batch | **yes** | **one batch pack**: a section of micros, then a section of thumbnails, each in capture-time order, plus an encrypted trailer listing them (§5.3) |
+| previews (T3), ~1.1 MB | no | one Telegram document each |
+| photo originals (T4), 1–19 MiB | **never** | one document each, never rewritten (a pack of originals ties several photos to one message, and a delete would leave a big hole or force a rewrite) |
+| videos and anything over 19 MiB | never | parts of ≤ 19 MiB, one document each |
+| Live Photo motion clip | no | its own small video object |
+
+**Sizes:** 200 photos × (≈1.5 KB micro + 12.5 KB thumbnail) ≈ 2.8 MB. A
+batch of 10 is ≈ 140 KB. A pack is capped at 19 MiB (~1,300–1,600 items).
+
+### Step 4 — Fill the albums
+
+- **Telegram's limits:** an album is **2–10 documents, ≤ ~45 MB** (47.1 MB
+  passed, 52.4 MB was refused), and it **counts as one send** (17 sends a
+  minute).
+- **The fill rule:** first-fit in capture order. Open an album and add
+  documents until the next one would pass 10 documents or 45 MB, then start a
+  new album.
+- **The batch pack goes in the batch's first album**, so other devices can
+  show thumbnails as soon as the first rows commit.
+- **Big videos go two parts per album** (2 × 19.93 MB = 39.9 MB). A 740 MB
+  video is 39 parts in 20 albums.
+- **An album needs at least two documents.** A lone leftover document joins
+  the next album, or is sent alone if it is the last.
+
+**Example: someone picks 12 HEIC photos (≈3 MB + ≈1 MB preview each) and one
+740 MB video.**
+- One batch pack: 13 micros + 13 thumbnails ≈ 190 KB.
+- Album 1: the pack + 9 originals (≈27 MB).
+- Album 2: 3 originals + 7 previews (≈16 MB).
+- Album 3: 5 previews (≈5 MB).
+- Albums 4–23: the video's 39 parts, two at a time.
+- **23 sends** ≈ 80 s of send pacing. The ≈790 MB itself takes ≈6.5 min on a
+  2 MB/s uplink, so the uplink is the limit, as it is for every big upload.
+
+### Step 5 — Send, record, commit (the journal makes every step safe)
+
+1. **Journal "planned"** for the album.
+2. **`sendMediaGroup`.** The returned message ids, `file_id`s and
+   `file_unique_id`s are recorded at once ("uploaded"). A retry after a
+   timeout re-sends the same encrypted bytes.
+3. **Verified:** the small batch pack is downloaded back and checked; parts
+   get a `getFile` check.
+4. **Commit, one bulk-create call** to the worker (D24, contract v2) as soon
+   as all of an item's documents are up:
+   - its rows (entry, objects with wrapped keys, part locations, preview,
+     `moov` location, ThumbHash);
+   - for the first album, the **pack-directory row**.
+   - D1 cost ≈ 6 rows per item + 1 per pack, counted against a daily budget
+     that pauses backup before D1's 100,000 writes a day.
+5. **Crash anywhere:** the journal resumes at the step it reached.
+   Documents sent but never committed are unreadable (their keys never
+   reached the index). They are deleted by the orphan sweep while still under
+   48 hours old.
+
+### Step 6 — Where the pictures live afterwards
+
+- **The device that uploaded** puts its own micros, thumbnails and previews
+  straight into its local caches. Its grid is instant without downloading
+  anything.
+- **Every other device and the websites:**
+  - they learn of the new rows and the pack row through sync;
+  - they read thumbnails out of the pack with range requests, one round per
+    screen, and cache them;
+  - they **download the micro tier whole and keep it forever** (~50–100 MB
+    at 50,000 items), so the densest zoom is always local.
+- **Originals and previews** are fetched only when opened.
+
+### Step 7 — Tidying the packs (the overnight engine, §8), in three stages that bound the waste
+
+| Stage | When | What | Old copies |
+|---|---|---|---|
+| batch → **day pack** | the first night (or the next launch), while the batch packs are **under 48 h old** | the day's batch packs are merged into one day pack, in capture order | **deleted**: still within Telegram's 48-hour window |
+| day → **month pack** (thumbnails) and **year pack** (micros) | once a month is over (~35 days) | thumbnails of one month contiguous (several packs for a busy month); micros of one year together | stay in the chat but are never read again (Telegram cannot delete them) |
+| website and v1 thumbnails | any night | old per-photo thumbnails and website uploads are copied into the month and year packs | the old single files stay |
+
+Each thumbnail is stored about **three times in its life** (batch, deleted;
+day; month), so the undeletable growth is bounded and small.
+- **Holes:** a deleted photo leaves a hole in its pack. That only matters
+  if a whole screen's worth sits inside one range, and a month pack is
+  rebuilt only when more than half of it is holes.
+- **A photo added later to an old month** (an import, a backfill): its
+  thumbnail sits in today's day pack first, and the next month merge places
+  it in its month.
+
+### Why it is built this way (what the research showed)
+
+- **Sends are cheap when grouped** (an album = one send), so thumbnails ride
+  free with the photos.
+- **A per-photo thumbnail file costs** a Telegram message, a getFile call and
+  a ~0.6 s first byte. 50,000 of them would be ~14 min of downloads; ~35 packs
+  are ~2 min, and one screen is one round of parallel ranges (~1 s).
+- **Big objects are never packed:** they gain nothing (the uplink is the
+  limit), and packing them would make deletes costly and failures wider.
+- **Telegram cannot delete after 48 h**, so the first merge happens inside
+  that window, and later merges are rare and bounded.
+- **The index (one row per pack) is what keeps 50,000+ items inside D1's
+  daily write budget.**
+
 ## 7. Video
 
 - **Layout:** the original bytes stay unchanged. **[decide]** Recommended:
@@ -437,9 +570,9 @@ same sitting.
 
 | # | Decision | Recommended |
 |---|---|---|
-| 1 | What "delete" means: wrapped random keys (final) or derived keys (recoverable from the password + chat) | wrapped |
-| 2 | Video: record the `moov` location, or remux to faststart | record the location |
-| 3 | Old-file conversion: everything (earlier choice c), or videos + thumbnails + the micro tier | narrow |
+| 1 | What "delete" means: wrapped random keys (final) or derived keys (recoverable from the password + chat) | **DECIDED: wrapped — delete is final (D36)** |
+| 2 | Video: record the `moov` location, or remux to faststart | **DECIDED: record the location, original bytes kept (D37)** |
+| 3 | Old-file conversion: everything (earlier choice c), or videos + thumbnails + the micro tier | **DECIDED: narrow and optional — v1 stays readable; the operator can re-upload (D38)** |
 | 4 | Old messages after a delete or repack: leave them, or a placeholder edit | leave, decide after live test 3 |
 | 5 | Thumbnail size for new uploads: 250 px or 360 px short side | 360 if "big thumbnails" means a sharp 3-column view (~2× bytes) |
 | 6 | Micro tier: 64 or 48 px; format | 64 px; format after live test 10 |
