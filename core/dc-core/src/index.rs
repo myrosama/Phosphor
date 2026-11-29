@@ -1,0 +1,355 @@
+//! The library index (K2, `docs/mobile/plans/K2-index.md`): one SQLite file per account, so the grid opens
+//! from the phone and never waits for the network, and a picture's storage fields are fetched from the worker
+//! at most once per device.
+//!
+//! Until contract v2's change feed exists it is filled from today's routes: the worker's month list, then each
+//! month's columns; a month's answer replaces that month. Columns the sync does not set (`extension`, the stored
+//! manifests) are never touched by it, so fields a newer core wrote survive an older core's sync.
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::CoreError;
+
+/// The schema this core writes; `PRAGMA user_version`. Forward-only migrations.
+const SCHEMA: i64 = 1;
+
+/// One asset as the grid needs it: the worker's `timeline/bucket` columns, one row.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Row {
+    pub id: String,
+    pub is_image: bool,
+    pub is_favorite: bool,
+    /// UTC as the worker sends it.
+    pub file_created_at: String,
+    pub local_offset_hours: Option<f64>,
+    pub ratio: Option<f64>,
+    pub duration_ms: Option<i64>,
+    pub live_photo_video_id: Option<String>,
+    pub city: Option<String>,
+    pub country: Option<String>,
+    pub thumbhash: Option<String>,
+    pub created_at: Option<String>,
+    pub owner_id: Option<String>,
+    /// "timeline", "archive" (hidden), …
+    pub visibility: Option<String>,
+}
+
+/// A month as the worker lists it: its bucket id and how many items it holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Month {
+    pub bucket: String,
+    pub count: u32,
+}
+
+pub struct Index {
+    conn: Mutex<Connection>,
+}
+
+fn failed(e: rusqlite::Error) -> CoreError {
+    CoreError::Internal(format!("library index: {e}"))
+}
+
+impl Index {
+    pub fn open(path: &Path) -> Result<Self, CoreError> {
+        let conn = Connection::open(path).map_err(failed)?;
+        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
+            .map_err(failed)?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(failed)?;
+        match version {
+            0 => conn
+                .execute_batch(&format!(
+                    "BEGIN;
+                     CREATE TABLE months (bucket TEXT PRIMARY KEY, count INTEGER NOT NULL);
+                     CREATE TABLE assets (
+                         id TEXT PRIMARY KEY,
+                         month TEXT NOT NULL,
+                         pos INTEGER NOT NULL,
+                         is_image INTEGER NOT NULL,
+                         is_favorite INTEGER NOT NULL,
+                         file_created_at TEXT NOT NULL,
+                         local_offset_hours REAL,
+                         ratio REAL,
+                         duration_ms INTEGER,
+                         live_photo_video_id TEXT,
+                         city TEXT,
+                         country TEXT,
+                         thumbhash TEXT,
+                         created_at TEXT,
+                         owner_id TEXT,
+                         visibility TEXT,
+                         extension TEXT
+                     );
+                     CREATE INDEX assets_by_month ON assets (month, pos);
+                     CREATE TABLE manifests (id TEXT PRIMARY KEY, json TEXT NOT NULL);
+                     PRAGMA user_version = {SCHEMA};
+                     COMMIT;"
+                ))
+                .map_err(failed)?,
+            SCHEMA => {}
+            // Derived data: a newer app's index is refused, never rewritten; the caller rebuilds it from the worker.
+            newer => {
+                return Err(CoreError::Internal(format!(
+                    "the library index was written by a newer app (schema {newer}); it will be rebuilt"
+                )));
+            }
+        }
+        Ok(Self { conn: Mutex::new(conn) })
+    }
+
+    fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn set_months(&self, months: &[Month]) -> Result<(), CoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction().map_err(failed)?;
+        let keep: std::collections::HashSet<&str> = months.iter().map(|m| m.bucket.as_str()).collect();
+        let stored: Vec<String> = {
+            let mut q = tx.prepare("SELECT bucket FROM months").map_err(failed)?;
+            q.query_map([], |r| r.get(0)).map_err(failed)?.collect::<Result<_, _>>().map_err(failed)?
+        };
+        for gone in stored.iter().filter(|b| !keep.contains(b.as_str())) {
+            tx.execute("DELETE FROM assets WHERE month = ?1", [gone]).map_err(failed)?;
+            tx.execute("DELETE FROM months WHERE bucket = ?1", [gone]).map_err(failed)?;
+        }
+        for m in months {
+            tx.execute(
+                "INSERT INTO months (bucket, count) VALUES (?1, ?2) ON CONFLICT(bucket) DO UPDATE SET count = excluded.count",
+                params![m.bucket, m.count],
+            )
+            .map_err(failed)?;
+        }
+        tx.commit().map_err(failed)
+    }
+
+    pub fn months(&self) -> Result<Vec<Month>, CoreError> {
+        let conn = self.conn();
+        let mut q = conn.prepare("SELECT bucket, count FROM months ORDER BY bucket DESC").map_err(failed)?;
+        q.query_map([], |r| Ok(Month { bucket: r.get(0)?, count: r.get(1)? }))
+            .map_err(failed)?
+            .collect::<Result<_, _>>()
+            .map_err(failed)
+    }
+
+    pub fn replace_month(&self, bucket: &str, rows: &[Row]) -> Result<(), CoreError> {
+        let mut conn = self.conn();
+        let tx = conn.transaction().map_err(failed)?;
+        let listed: std::collections::HashSet<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        let stored: Vec<String> = {
+            let mut q = tx.prepare("SELECT id FROM assets WHERE month = ?1").map_err(failed)?;
+            q.query_map([bucket], |r| r.get(0)).map_err(failed)?.collect::<Result<_, _>>().map_err(failed)?
+        };
+        for gone in stored.iter().filter(|id| !listed.contains(id.as_str())) {
+            tx.execute("DELETE FROM assets WHERE id = ?1", [gone]).map_err(failed)?;
+        }
+        for (pos, r) in rows.iter().enumerate() {
+            let pos = i64::try_from(pos).map_err(|_| CoreError::Internal("a month too large".to_owned()))?;
+            // only the grid's columns: `extension` and the stored manifests are never touched by a sync
+            tx.execute(
+                "INSERT INTO assets (id, month, pos, is_image, is_favorite, file_created_at, local_offset_hours, ratio,
+                     duration_ms, live_photo_video_id, city, country, thumbhash, created_at, owner_id, visibility)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                 ON CONFLICT(id) DO UPDATE SET month = excluded.month, pos = excluded.pos, is_image = excluded.is_image,
+                     is_favorite = excluded.is_favorite, file_created_at = excluded.file_created_at,
+                     local_offset_hours = excluded.local_offset_hours, ratio = excluded.ratio,
+                     duration_ms = excluded.duration_ms, live_photo_video_id = excluded.live_photo_video_id,
+                     city = excluded.city, country = excluded.country, thumbhash = excluded.thumbhash,
+                     created_at = excluded.created_at, owner_id = excluded.owner_id, visibility = excluded.visibility",
+                params![
+                    r.id, bucket, pos, r.is_image, r.is_favorite, r.file_created_at, r.local_offset_hours, r.ratio,
+                    r.duration_ms, r.live_photo_video_id, r.city, r.country, r.thumbhash, r.created_at, r.owner_id,
+                    r.visibility
+                ],
+            )
+            .map_err(failed)?;
+        }
+        tx.commit().map_err(failed)
+    }
+
+    pub fn month(&self, bucket: &str) -> Result<Vec<Row>, CoreError> {
+        let conn = self.conn();
+        let mut q = conn
+            .prepare(
+                "SELECT id, is_image, is_favorite, file_created_at, local_offset_hours, ratio, duration_ms,
+                        live_photo_video_id, city, country, thumbhash, created_at, owner_id, visibility
+                 FROM assets WHERE month = ?1 ORDER BY pos",
+            )
+            .map_err(failed)?;
+        q.query_map([bucket], |r| {
+            Ok(Row {
+                id: r.get(0)?,
+                is_image: r.get(1)?,
+                is_favorite: r.get(2)?,
+                file_created_at: r.get(3)?,
+                local_offset_hours: r.get(4)?,
+                ratio: r.get(5)?,
+                duration_ms: r.get(6)?,
+                live_photo_video_id: r.get(7)?,
+                city: r.get(8)?,
+                country: r.get(9)?,
+                thumbhash: r.get(10)?,
+                created_at: r.get(11)?,
+                owner_id: r.get(12)?,
+                visibility: r.get(13)?,
+            })
+        })
+        .map_err(failed)?
+        .collect::<Result<_, _>>()
+        .map_err(failed)
+    }
+
+    pub fn manifest(&self, id: &str) -> Result<Option<String>, CoreError> {
+        self.conn()
+            .query_row("SELECT json FROM manifests WHERE id = ?1", [id], |r| r.get(0))
+            .optional()
+            .map_err(failed)
+    }
+
+    pub fn set_manifest(&self, id: &str, json: &str) -> Result<(), CoreError> {
+        self.conn()
+            .execute(
+                "INSERT INTO manifests (id, json) VALUES (?1, ?2) ON CONFLICT(id) DO UPDATE SET json = excluded.json",
+                params![id, json],
+            )
+            .map(|_| ())
+            .map_err(failed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(id: &str, created: &str) -> Row {
+        Row { id: id.to_owned(), is_image: true, file_created_at: created.to_owned(), ..Row::default() }
+    }
+
+    fn open(dir: &tempfile::TempDir) -> Index {
+        Index::open(&dir.path().join("index.sqlite")).unwrap()
+    }
+
+    const AUG: &str = "2026-08-01T00:00:00.000Z";
+    const JUL: &str = "2026-07-01T00:00:00.000Z";
+
+    #[test]
+    fn a_new_index_is_empty_and_at_the_current_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = open(&dir);
+        assert!(index.months().unwrap().is_empty());
+        let version: i64 = index.conn.lock().unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, SCHEMA);
+    }
+
+    #[test]
+    fn months_come_back_newest_first_with_their_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = open(&dir);
+        index.set_months(&[Month { bucket: JUL.into(), count: 3 }, Month { bucket: AUG.into(), count: 5 }]).unwrap();
+        assert_eq!(index.months().unwrap(), vec![Month { bucket: AUG.into(), count: 5 }, Month { bucket: JUL.into(), count: 3 }]);
+    }
+
+    #[test]
+    fn a_month_stores_every_column_as_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = open(&dir);
+        let full = Row {
+            id: "a".into(),
+            is_image: false,
+            is_favorite: true,
+            file_created_at: "2026-08-02T10:00:00.000".into(),
+            local_offset_hours: Some(5.0),
+            ratio: Some(0.75),
+            duration_ms: Some(12_345),
+            live_photo_video_id: Some("v".into()),
+            city: Some("Tashkent".into()),
+            country: Some("Uzbekistan".into()),
+            thumbhash: Some("1QcSHQ".into()),
+            created_at: Some("2026-08-03T00:00:00.000Z".into()),
+            owner_id: Some("u1".into()),
+            visibility: Some("archive".into()),
+        };
+        let bare = row("b", "2026-08-01T09:00:00.000");
+        index.set_months(&[Month { bucket: AUG.into(), count: 2 }]).unwrap();
+        index.replace_month(AUG, &[bare.clone(), full.clone()]).unwrap();
+        assert_eq!(index.month(AUG).unwrap(), vec![bare, full]);
+    }
+
+    #[test]
+    fn replacing_a_month_removes_what_the_worker_no_longer_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = open(&dir);
+        index.set_months(&[Month { bucket: AUG.into(), count: 2 }]).unwrap();
+        index.replace_month(AUG, &[row("a", "1"), row("b", "2")]).unwrap();
+        index.replace_month(AUG, &[row("b", "2")]).unwrap();
+        assert_eq!(index.month(AUG).unwrap(), vec![row("b", "2")]);
+    }
+
+    #[test]
+    fn a_month_the_worker_no_longer_lists_goes_with_its_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = open(&dir);
+        index.set_months(&[Month { bucket: AUG.into(), count: 1 }, Month { bucket: JUL.into(), count: 1 }]).unwrap();
+        index.replace_month(JUL, &[row("j", "1")]).unwrap();
+        index.set_months(&[Month { bucket: AUG.into(), count: 1 }]).unwrap();
+        assert!(index.month(JUL).unwrap().is_empty());
+        assert_eq!(index.months().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_redated_asset_moves_to_its_new_month() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = open(&dir);
+        index.set_months(&[Month { bucket: AUG.into(), count: 1 }, Month { bucket: JUL.into(), count: 1 }]).unwrap();
+        index.replace_month(AUG, &[row("a", "aug")]).unwrap();
+        index.replace_month(JUL, &[row("a", "jul")]).unwrap();
+        assert_eq!(index.month(JUL).unwrap(), vec![row("a", "jul")]);
+        assert!(index.month(AUG).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_sync_never_touches_columns_it_does_not_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = open(&dir);
+        index.set_months(&[Month { bucket: AUG.into(), count: 1 }]).unwrap();
+        index.replace_month(AUG, &[row("a", "1")]).unwrap();
+        index.conn.lock().unwrap().execute("UPDATE assets SET extension = '{\"future\":1}' WHERE id = 'a'", []).unwrap();
+        index.set_manifest("a", r#"{"thumbId":"t"}"#).unwrap();
+        index.replace_month(AUG, &[Row { is_favorite: true, ..row("a", "1") }]).unwrap();
+        let ext: String =
+            index.conn.lock().unwrap().query_row("SELECT extension FROM assets WHERE id = 'a'", [], |r| r.get(0)).unwrap();
+        assert_eq!(ext, r#"{"future":1}"#);
+        assert_eq!(index.manifest("a").unwrap().as_deref(), Some(r#"{"thumbId":"t"}"#));
+        assert!(index.month(AUG).unwrap()[0].is_favorite);
+    }
+
+    #[test]
+    fn manifests_are_kept_and_survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(open(&dir).manifest("x").unwrap(), None);
+        open(&dir).set_manifest("x", "{}").unwrap();
+        open(&dir).set_manifest("x", r#"{"v":2}"#).unwrap();
+        assert_eq!(open(&dir).manifest("x").unwrap().as_deref(), Some(r#"{"v":2}"#));
+    }
+
+    #[test]
+    fn data_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = open(&dir);
+        index.set_months(&[Month { bucket: AUG.into(), count: 1 }]).unwrap();
+        index.replace_month(AUG, &[row("a", "1")]).unwrap();
+        drop(index);
+        assert_eq!(open(&dir).month(AUG).unwrap(), vec![row("a", "1")]);
+    }
+
+    #[test]
+    fn a_newer_schema_is_refused_not_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("index.sqlite");
+        drop(Index::open(&path).unwrap());
+        Connection::open(&path).unwrap().execute_batch(&format!("PRAGMA user_version = {}", SCHEMA + 1)).unwrap();
+        assert!(Index::open(&path).is_err());
+    }
+}

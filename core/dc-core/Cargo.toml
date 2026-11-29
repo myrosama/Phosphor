@@ -31,6 +31,8 @@ hyper-util = { version = "=0.1.21", features = ["tokio"] }
 http-body-util = "=0.1.5"
 webpki-roots = "=1.0.11"
 zeroize = "=1.9.1"
+# The library index (K2): SQLite compiled in (the same on every platform), as Mozilla's shared components do.
+rusqlite = { version = "=0.43.0", features = ["bundled"] }
 
 [dev-dependencies]
 hex = "=0.4.3"
