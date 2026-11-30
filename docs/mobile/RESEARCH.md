@@ -806,5 +806,14 @@ documents) → ok:
   **JPEG q50**: ~2.4 KB, ~117 MB at 50,000 items, ~5 MB for the test
   library.
 
+**Re-checks, 2026-11-30 07:36 UTC (~9 h later):**
+- **Test 2:** the deleted message's file still downloads, byte-identical,
+  9 hours after deletion. The 1-day and 1-week re-checks are still due.
+- **Test 4:** a file path from `getFile` taken at 22:41 UTC still served
+  the file (`200`) after 535 minutes.
+  - Telegram only promises "at least one hour", so the core keeps its
+    55-minute path cache. A path that has expired is simply asked for
+    again.
+
 **Not run in this round (later phases or Linux):** 5, 6, 8, 11, 12, 13, 16
 (with the code they test); 9, 14, 15 (Linux: D1, WebCrypto, first-sync CPU).
