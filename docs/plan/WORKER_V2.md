@@ -163,6 +163,11 @@ are deleted; older ones are kept and recorded as `kept`, never retried.
 
 ## 7. Server mode
 
+> **PARKED (operator, 2026-11-30): do not build this section yet.** Where the
+> key lives is decided when K3 reaches the server-mode part, and before any v2
+> library goes live. Options: keep the key in the user's own D1 as today (Linux
+> recommends this), the worker secret below, or a password only the user has.
+
 Today a server-mode library's key sits in D1 in the clear (`zke_password`). In
 v2 the master key is random, and in server mode **the worker holds it wrapped by
 a key derived from a worker secret binding**, not from anything in D1, so a D1
