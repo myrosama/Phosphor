@@ -62,7 +62,9 @@ impl Index {
             0 => conn
                 .execute_batch(&format!(
                     "BEGIN;
-                     CREATE TABLE months (bucket TEXT PRIMARY KEY, count INTEGER NOT NULL);
+                     CREATE TABLE months (bucket TEXT PRIMARY KEY, count INTEGER NOT NULL,
+                         loaded INTEGER NOT NULL DEFAULT 0);
+                     CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                      CREATE TABLE assets (
                          id TEXT PRIMARY KEY,
                          month TEXT NOT NULL,
@@ -145,6 +147,7 @@ impl Index {
         for gone in stored.iter().filter(|id| !listed.contains(id.as_str())) {
             tx.execute("DELETE FROM assets WHERE id = ?1", [gone]).map_err(failed)?;
         }
+        tx.execute("UPDATE months SET loaded = 1 WHERE bucket = ?1", [bucket]).map_err(failed)?;
         for (pos, r) in rows.iter().enumerate() {
             let pos = i64::try_from(pos).map_err(|_| CoreError::Internal("a month too large".to_owned()))?;
             // only the grid's columns: `extension` and the stored manifests are never touched by a sync
@@ -201,11 +204,49 @@ impl Index {
         .map_err(failed)
     }
 
+    /// Whether the month's rows were ever stored, and how many of them the timeline shows (the app's check that a
+    /// month matches its count: hidden items are in the worker's month answer but not in its count).
+    pub fn month_state(&self, bucket: &str) -> Result<(bool, u32), CoreError> {
+        let conn = self.conn();
+        let loaded: bool = conn
+            .query_row("SELECT loaded FROM months WHERE bucket = ?1", [bucket], |r| r.get(0))
+            .optional()
+            .map_err(failed)?
+            .unwrap_or(false);
+        let shown: u32 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM assets WHERE month = ?1 AND (visibility IS NULL OR visibility = 'timeline')",
+                [bucket],
+                |r| r.get(0),
+            )
+            .map_err(failed)?;
+        Ok((loaded, shown))
+    }
+
+    pub fn meta(&self, key: &str) -> Result<Option<String>, CoreError> {
+        self.conn().query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)).optional().map_err(failed)
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<(), CoreError> {
+        self.conn()
+            .execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )
+            .map(|_| ())
+            .map_err(failed)
+    }
+
     pub fn manifest(&self, id: &str) -> Result<Option<String>, CoreError> {
         self.conn()
             .query_row("SELECT json FROM manifests WHERE id = ?1", [id], |r| r.get(0))
             .optional()
             .map_err(failed)
+    }
+
+    /// Forgets a stored manifest the storage no longer agrees with (the asset's files changed).
+    pub fn forget_manifest(&self, id: &str) -> Result<(), CoreError> {
+        self.conn().execute("DELETE FROM manifests WHERE id = ?1", [id]).map(|_| ()).map_err(failed)
     }
 
     pub fn set_manifest(&self, id: &str, json: &str) -> Result<(), CoreError> {
@@ -323,6 +364,41 @@ mod tests {
         assert_eq!(ext, r#"{"future":1}"#);
         assert_eq!(index.manifest("a").unwrap().as_deref(), Some(r#"{"thumbId":"t"}"#));
         assert!(index.month(AUG).unwrap()[0].is_favorite);
+    }
+
+    #[test]
+    fn a_month_is_loaded_once_its_rows_are_stored_and_counts_what_the_timeline_shows() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = open(&dir);
+        index.set_months(&[Month { bucket: AUG.into(), count: 1 }]).unwrap();
+        assert_eq!(index.month_state(AUG).unwrap(), (false, 0));
+        let hidden = Row { visibility: Some("archive".into()), ..row("h", "2") };
+        let shown = Row { visibility: Some("timeline".into()), ..row("s", "3") };
+        index.replace_month(AUG, &[row("a", "1"), hidden, shown]).unwrap();
+        assert_eq!(index.month_state(AUG).unwrap(), (true, 2));
+        index.set_months(&[Month { bucket: AUG.into(), count: 5 }]).unwrap();
+        assert!(index.month_state(AUG).unwrap().0, "a new count keeps it loaded");
+        index.replace_month(AUG, &[]).unwrap();
+        assert_eq!(index.month_state(AUG).unwrap(), (true, 0), "an empty month is still loaded");
+    }
+
+    #[test]
+    fn meta_values_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = open(&dir);
+        assert_eq!(index.meta("k").unwrap(), None);
+        index.set_meta("k", "1").unwrap();
+        index.set_meta("k", "2").unwrap();
+        assert_eq!(open(&dir).meta("k").unwrap().as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn a_forgotten_manifest_is_fetched_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = open(&dir);
+        index.set_manifest("x", "{}").unwrap();
+        index.forget_manifest("x").unwrap();
+        assert_eq!(index.manifest("x").unwrap(), None);
     }
 
     #[test]

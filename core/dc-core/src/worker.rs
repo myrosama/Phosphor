@@ -2,7 +2,7 @@
 //! Every call carries the session token; no file bytes go through here.
 
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::session::Session;
 use crate::{CoreError, Secret, crypto};
@@ -86,6 +86,22 @@ impl Worker {
         Ok(read_json::<Created>(reply, JSON_CAP).await?.id)
     }
 
+    /// The timeline as the app shows it: the month list (`bucket` none) or one month's columns.
+    pub async fn timeline(&self, bucket: Option<&str>) -> Result<serde_json::Value, CoreError> {
+        let mut query = vec![("visibility", "timeline"), ("withStacked", "true"), ("withPartners", "true")];
+        let path = match bucket {
+            Some(b) => {
+                query.push(("timeBucket", b));
+                "bucket"
+            }
+            None => "buckets",
+        };
+        let url = reqwest::Url::parse_with_params(&format!("{}/api/timeline/{path}", self.session.worker_url), query)
+            .map_err(|_| CoreError::BadAddress)?;
+        let reply = self.http.get(url).bearer_auth(self.session.token.expose()).send().await?;
+        read_json(reply, TIMELINE_CAP).await
+    }
+
     pub async fn manifest(&self, asset_id: &str) -> Result<AssetManifest, CoreError> {
         let valid = (1..=64).contains(&asset_id.len())
             && asset_id
@@ -160,6 +176,8 @@ use crate::http::JSON_CAP;
 /// Manifests are kept in memory (up to 4,096): 1 MiB each at most. A part
 /// entry is about 100 bytes, so that is ~9,500 parts — some 180 GB.
 const MANIFEST_CAP: usize = 1024 * 1024;
+/// A month of 50,000 items is ~10 MB of columns.
+const TIMELINE_CAP: usize = 32 * 1024 * 1024;
 
 /// A worker reply as `T`: `401` → `SignedOut`, `404` → `NotFound`, any other
 /// failure → `Server` with the reply's own `message`, scrubbed and short.
@@ -220,7 +238,8 @@ pub struct ZkeConfig {
     pub mode: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+/// Kept in the library index too (K2), so it is written back the way it is read.
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssetManifest {
     #[serde(default)]
@@ -245,7 +264,7 @@ pub struct AssetManifest {
     pub is_heic: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ManifestChunk {
     pub index: u64,
     pub file_id: String,
