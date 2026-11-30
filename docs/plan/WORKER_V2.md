@@ -1,10 +1,14 @@
 # The worker's side of contract v2 (Linux, 2026-11-30)
 
-**Status: proposal for the MacBook to agree in K0, before any code.** It answers
-CONTRACT_V2 §7 and §8 and CORE_PLAN §5.4 and §9 for the D1 database each
-user's worker owns. Today's v1 tables and routes stay and are read forever.
-Decisions marked **[agree]** need the MacBook's yes; **[test]** waits on a
-live test (§9).
+**Status: agreed with the MacBook 2026-11-30, with two changes (below); no code
+yet.** It answers CONTRACT_V2 §7 and §8 and CORE_PLAN §5.4 and §9 for the D1
+database each user's worker owns. Today's v1 tables and routes stay and are
+read forever. **[agreed]** marks what the MacBook confirmed; **[test]** waits on
+a live test (§9); **[operator]** needs the operator's decision.
+
+**The MacBook's changes (2026-11-30):** no per-asset `thumbLoc` (§2), and the
+server-mode secret must live as long as the library, with a recovery story
+before any server-mode library goes v2 (§7).
 
 ## 1. Rules the design follows
 
@@ -22,7 +26,7 @@ live test (§9).
 
 ## 2. Tables
 
-**v2 entries live in the existing `photos` table** **[agree]**: one library, one
+**v2 entries live in the existing `photos` table** **[agreed]**: one library, one
 timeline, one change feed; v1 rows are untouched. New nullable columns, added on
 first use like the others:
 
@@ -31,7 +35,6 @@ first use like the others:
 | `encryptionVersion` | `1` today's format (null reads as 1), `2` checked blocks |
 | `keySource` | `wrapped` or `derived` (CORE_PLAN §5.1) |
 | `objectKey` | the wrapped object key (opaque); `NULL` once shredded |
-| `thumbLoc` | `{pack, entry}` when the thumbnail sits in a pack; otherwise `telegramThumbId` as today |
 | `moovOffset`, `moovLength` | for video (D37) |
 | `ext` | the client-encrypted extension field (opaque) |
 | `rev` | change number, indexed; old rows stay at 0 |
@@ -39,6 +42,13 @@ first use like the others:
 
 `telegramChunks` and `telegramPreviewId` keep holding part and preview
 locations for both versions; `encryptionVersion` says how to read them.
+
+**No thumbnail location on the asset row** **[agreed]**. Asset rows never change
+when packs are rearranged (CORE_PLAN §5.4, CONTRACT_V2 §8.1): a location column
+would rewrite every moved asset's row on each compaction. The pack rows'
+encrypted entry lists are the only map; clients decrypt the live ones at sync
+(~70 for 50,000 items) and build the lookup locally. `telegramThumbId` stays for
+v1 rows only.
 
 **New tables:**
 
@@ -85,7 +95,7 @@ statement limit does not apply.
 ## 3. One change sequence
 
 My 2026-11-20 answer used `MAX(rev)+1` on `photos`. Packs, the library and
-devices feed `/changes` too, so **the counter is `library.rev`** **[agree]**:
+devices feed `/changes` too, so **the counter is `library.rev`** **[agreed]**:
 
 - each write batch starts with `UPDATE library SET rev = rev + 1`, and every
   row it writes takes `rev = (SELECT rev FROM library)`;
@@ -102,7 +112,7 @@ devices feed `/changes` too, so **the counter is `library.rev`** **[agree]**:
 - every v1 write path (uploads, favourites, edits, deletes) bumps it the same
   way, so `/changes` sees the website's changes too.
 
-## 4. Fenced swaps (compare-and-swap plus the lease) **[test 9]**
+## 4. Fenced swaps (compare-and-swap plus the lease) (test 9 passed)
 
 D1's Worker API runs a `batch()` as one transaction: when a statement throws,
 the whole batch rolls back. An `UPDATE` that matches no row does **not** throw
@@ -127,7 +137,7 @@ clock; the same call renews, and `DELETE` releases.
 | `GET /api/v2/capabilities` | which of these this worker serves (CONTRACT_V2 §8.7) |
 | `GET /api/v2/changes?since=&after=&limit=` | assets, trashed, deleted, packs, albums, the library row, devices, by `(rev, id)`; `reset` below `purgedThroughRev` |
 | `POST /api/v2/assets` | bulk create, ≤ 10 items plus their pack row, one batch, idempotent on `(deviceId, deviceAssetId)` and checksum |
-| `POST /api/v2/swap` | a fenced swap with a **fixed vocabulary** (move an asset's parts, thumbnail or preview; add or retire packs; add garbage), never free SQL |
+| `POST /api/v2/swap` | a fenced swap with a **fixed vocabulary** (move an asset's parts or preview; add or retire packs; add garbage), never free SQL |
 | `POST /api/v2/assets/delete` | the purge: `objectKey = NULL`, tombstone, garbage rows for messages under 48 h |
 | `POST /api/v2/assets/trash`, `/restore` | the Trash states (5b) |
 | `POST/DELETE /api/v2/lease` | §4 |
@@ -138,8 +148,10 @@ clock; the same call renews, and `DELETE` releases.
 
 A purge sets `objectKey` to `NULL` and keeps a tombstone; devices drop their
 copy on sync. **D1's point-in-time history keeps the old row for 7 days on the
-free plan (30 on paid)**, so a shredded key is gone for good only after that
-**[test 9 confirms]**. Telegram messages under 48 hours old go to `garbage` and
+free plan (30 on paid)**, so a shredded key is gone for good only after that.
+Test 9 confirmed it: a wiped value came back whole after a restore to a bookmark
+taken before the wipe. Whoever controls the Cloudflare account can do that
+inside the window, so the app must not promise that a purge is instant. Telegram messages under 48 hours old go to `garbage` and
 are deleted; older ones are kept and recorded as `kept`, never retried.
 
 ## 7. Server mode
@@ -147,10 +159,38 @@ are deleted; older ones are kept and recorded as `kept`, never retried.
 Today a server-mode library's key sits in D1 in the clear (`zke_password`). In
 v2 the master key is random, and in server mode **the worker holds it wrapped by
 a key derived from a worker secret binding**, not from anything in D1, so a D1
-export alone decrypts nothing **[agree]**. The worker unwraps it only to hand it
+export alone decrypts nothing **[agreed, on the condition below]**. The worker unwraps it only to hand it
 to the owner's signed-in clients, as `zke-config` does now. Object keys are
 wrapped by the master key, so shredding works in both modes. In password mode
 the worker never sees the master key unwrapped.
+
+**The secret must live as long as the library** (the MacBook's condition). Losing
+it makes a server-mode library unreadable, so before any such library goes v2:
+
+- **Every upload replaces the worker's binding list.** The hosted service
+  (`workers/deployment/src/cloudflare-api.ts`) and the self-host tool
+  (`selfhost/src/api/cloudflare.mjs`) both `PUT` the script with an explicit
+  list and no `keep_bindings` ("binding types to keep from previous_upload" in
+  Cloudflare's API). A secret missing from the list is expected to be dropped at
+  the next update, about 10 minutes after a release **[test]**. So the secret
+  goes on the list of every path that uploads (set-up, reconnect, fleet update,
+  force-update, self-host set-up and update), or `keep_bindings` is added to all
+  of them.
+- **Saved before it is used, and never minted twice.** Follow
+  `pendingSessionSecret`: store the new secret, then upload, then mark it live.
+  Set-up mints a session secret when it has none (`existingSecret ||
+  newSessionSecret()`), which only signs people out; the same line here would
+  destroy a library. An upload for a library that already has a `masterKeyWrap`
+  **refuses** when the stored secret is missing.
+- **A wrong secret is an error, never a new key.** A failed unwrap of
+  `masterKeyWrap` returns an error; no code path may write a fresh wrap over it.
+- **Rotation is a rewrap:** unwrap with the old, wrap with the new, swap on
+  `library.rev`, and only then drop the old.
+- **Recovery [operator]:** where the spare copy lives (a recovery key the owner
+  saves when switching to server mode, an encrypted copy the hosted service
+  keeps, or both). Deleting the worker or losing the Cloudflare account loses a
+  secret that exists nowhere else. If the hosted service keeps it, the service
+  holds one half and the D1 the other: that trade is the operator's to accept.
 
 ## 8. Answers to CONTRACT_V2 §7's questions
 
@@ -158,16 +198,18 @@ the worker never sees the master key unwrapped.
 - **The website's uploader writes v2:** later, with K7, when the websites move
   onto the core.
 - **D1 budget for one pack row per pack plus a pack reference per asset:** fine.
-  The reference is the asset row's `thumbLoc` column, not an extra row.
+  There is no reference on the asset row (§2): the packs are the map.
 - **The website runs the conversion job:** no; the core only.
 
 ## 9. Live tests (Linux)
 
 | # | How | Needs |
 |---|---|---|
-| 9 | a scratch D1 database: a guard insert failing mid-batch rolls back what came before; `meta.changes` on a zero-match update; a 1.9 MB row; Time Travel shows a deleted row | **local simulator done** (below); the real D1 waits for D1 Edit on wrangler's token (operator, 2026-11-30) |
+| 9 | a scratch D1 database: a guard insert failing mid-batch rolls back what came before; `meta.changes` on a zero-match update; a 1.9 MB row; Time Travel shows a deleted row | **Done on the real D1 2026-11-30** (below) |
 | 14 | a benchmark page decrypting 64 KiB blocks with WebCrypto inside a service worker | **Done on Linux 2026-11-30** (below); Safari on the Mac |
-| 15 | 50,000 synthetic rows; time and rows read for the first-sync pages | **local simulator done** (below); the real D1 at 5,000 rows to stay well inside the account's daily write limit |
+| 15 | 50,000 synthetic rows; time and rows read for the first-sync pages | **Done 2026-11-30:** 50,000 rows locally, 5,000 on the real D1 (below) |
+| 16 | does a `PUT` without `keep_bindings` drop a secret that is not on the list (§7) | a throwaway worker; before server mode is built |
+| 17 | rows written by `CREATE INDEX … (rev, id)` on a library that already has 50,000 rows, and whether a partial index (`WHERE rev > 0`) avoids it while the cursor still seeks | a scratch D1; before the `rev` migration ships |
 
 ### Live test 14 results (Linux, 2026-11-30)
 
@@ -215,3 +257,66 @@ only. **Indicative:** the real D1 repeats them before anything is built on them.
 - CPU per page needs the real worker (`wrangler tail` reports it); the
   simulator's timings are not comparable.
 
+### Live tests 9 and 15 on the real D1 (Linux, 2026-11-30)
+
+A throwaway database and worker (`dc-test-k0`) in the operator's account, made-up
+rows only; both deleted afterwards (the account is back to the databases and
+workers it had).
+
+**Test 9:**
+- A failing `guard` insert mid-batch throws and **rolls the whole batch back**
+  (0 rows left), the same as locally; a zero-match `UPDATE` gives
+  `meta.changes = 0` and the batch continues; a passing guard goes through.
+- **Row size:** values of 1.9 to 4.0 MB were all stored and read back whole,
+  although the documented limit is 2 MB. Design for the documented limit: 4 MB
+  working today is not a promise.
+- **Time Travel:** a bookmark, then `UPDATE … SET v = NULL`, then a restore to
+  the bookmark: the wiped value was back (§6).
+
+**Test 15**, 5,000 rows:
+
+| Cursor | Rows read, whole sync | Per 1,000-row page | SQL time per page |
+|---|---|---|---|
+| `rev > ? OR (rev = ? AND id > ?)` | 15,000 | 3,000 on average, growing | 3.9 ms |
+| `(rev, id) > (?, ?)` | **5,004** | **1,000** | 2.8 ms |
+
+Worker CPU for one page of `(rev, id)`, `JSON.stringify` included (the free plan
+allows 10 ms a request; six runs each):
+
+| Rows in the page | CPU |
+|---|---|
+| 100 | 1–3 ms |
+| 250 | 1–2 ms |
+| 500 | 2–4 ms |
+| 1,000 | 3–6 ms (up to 8 ms in an earlier run) |
+
+The test worker did no sign-in check, so **`/changes` serves at most 500 rows a
+page**: 100 requests and about 26 MB of JSON before compression for a first sync
+of 50,000 items.
+
+### What a write costs on `photos` today (real D1, 2026-11-30)
+
+Seven indexes exist: `uploadedAt`, `fileCreatedAt`, `isTrashed`, `dedup` and
+`checksum` on every row; `livePhoto` and `favorite` only on rows that match. The
+text primary key is one more.
+
+| Statement | Rows written |
+|---|---|
+| Insert a photo (today) | **7** (8 for a Live Photo still or a favourite) |
+| Insert a photo with the new `(rev, id)` index | **8** |
+| Edit a column with no index | 1 → **2** once it also sets `rev` |
+| Trash or favourite | 2 → **3** once it also sets `rev` |
+| Delete a row | 1 |
+| Bump `library.rev` (once a batch) | 1 |
+| Insert a pack row | 2 (3 with a `rev` index) |
+| A `guard` insert and its cleanup | 2 |
+
+- An update is charged for the table plus **only the indexes whose columns
+  change**, so setting `rev` adds one.
+- **The upload budget:** a batch of 10 new items plus their pack is about 86
+  rows, 8.6 an item, so roughly **11,600 new items a day** on the free plan if
+  nothing else writes. Later edits to the same rows (thumbnails, EXIF, checksum
+  repairs) come out of the same budget. This is the number for CORE_PLAN §6b.
+- Today's `isTrashed` index costs one row on every insert. Whether it and the
+  other four always-on indexes earn their cost is worth checking before the v2
+  migration.
