@@ -1382,9 +1382,9 @@ pub(crate) mod tests {
             !stray.exists() && second.exists(),
             "restore keeps only its own index"
         );
+        core.sign_out().unwrap();
         std::fs::write(&stray, b"x").unwrap();
-        core.sign_out().unwrap();
-        core.sign_out().unwrap();
+        core.sign_out().unwrap(); // no account loaded now
         assert!(
             !stray.exists(),
             "sign-out with no account loaded still removes every index"
