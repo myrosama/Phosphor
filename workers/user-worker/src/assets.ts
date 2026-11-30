@@ -424,11 +424,6 @@ export async function handleAssets(request: Request, env: Env, path: string, url
       (path.endsWith('/video/playback') || path.endsWith('/original') || path.includes('/file/') || path.endsWith('/thumbnail'))) {
     return handleMediaHead(env, uid, resourceId, idToken, path);
   }
-  // Tiny metadata endpoint for the Photos web service worker. Returns the
-  // Telegram file ids + encryption mode so the browser can read bytes straight
-  // from Telegram (via the user's streaming /proxy) and decrypt them itself —
-  // keeping this worker off the byte path entirely. No bytes, no Telegram
-  // round-trip here, so it can't hit the CPU/memory/subrequest limits.
   // Many manifests in one call (up to 500), so a client showing a month needs
   // one request, not one per tile. Same shape as the single route; ids that are
   // unknown, deleted or not the caller's come back in `missing`.
@@ -440,13 +435,18 @@ export async function handleAssets(request: Request, env: Env, path: string, url
     }
     const ids = [...new Set(raw as string[])];
     if (!env.DB) return json({ message: 'Needs the worker database' }, 501);
-    const rows = (await loadOwnedPhotos(env, uid, ids)).filter((p) => !p.isTrashed);
+    const rows = (await loadOwnedPhotos(env, uid, ids)).filter((p) => !p.isTrashed && !p.purgedAt);
     const found = new Set(rows.map((p) => p.id));
     return json({
       manifests: rows.map((p) => ({ id: p.id, ...toAssetManifest(D1Adapter.normalizeRow(p)) })),
       missing: ids.filter((id) => !found.has(id)),
     });
   }
+  // Tiny metadata endpoint for the Photos web service worker. Returns the
+  // Telegram file ids + encryption mode so the browser can read bytes straight
+  // from Telegram (via the user's streaming /proxy) and decrypt them itself —
+  // keeping this worker off the byte path entirely. No bytes, no Telegram
+  // round-trip here, so it can't hit the CPU/memory/subrequest limits.
   if (resourceId && path.endsWith('/dc-manifest') && request.method === 'GET') {
     const photo = await loadPhotoById(env, uid, resourceId, idToken);
     if (!photo || photo.isTrashed) return json({ message: 'Not found' }, 404);

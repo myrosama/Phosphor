@@ -19,14 +19,15 @@ async function library() {
   await DB.prepare('ALTER TABLE photos ADD COLUMN purgedAt TEXT').run();
   const rows = [
     { id: 'a', ownerId: 'u1', isTrashed: 0 },
-    { id: 'b', ownerId: 'u1', isTrashed: 0 },
+    { id: 'b', ownerId: 'u1', isTrashed: 0, mode: 'client', mime: 'video/mp4', playback: JSON.stringify({ size: 9, chunks: [{ index: 0, message_id: 2, file_id: 'p-b' }] }) },
     { id: 'gone', ownerId: 'u1', isTrashed: 1 },
     { id: 'theirs', ownerId: 'someone-else', isTrashed: 0 },
   ];
   for (const r of rows) {
-    await DB.prepare(`INSERT INTO photos (id, ownerId, fileName, fileSize, mimeType, fileCreatedAt, uploadedAt, isTrashed, telegramChunks, telegramThumbId, encryptionMode)
-      VALUES (?, ?, 'x.jpg', 10, 'image/jpeg', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', ?, ?, ?, 'server')`)
-      .bind(r.id, r.ownerId, r.isTrashed, JSON.stringify([{ index: 0, message_id: 1, file_id: `f-${r.id}` }]), `t-${r.id}`).run();
+    const x = r as any;
+    await DB.prepare(`INSERT INTO photos (id, ownerId, fileName, fileSize, mimeType, fileCreatedAt, uploadedAt, isTrashed, telegramChunks, telegramThumbId, encryptionMode, telegramPlaybackChunks)
+      VALUES (?, ?, 'x.jpg', 10, ?, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z', ?, ?, ?, ?, ?)`)
+      .bind(r.id, r.ownerId, x.mime || 'image/jpeg', r.isTrashed, JSON.stringify([{ index: 0, message_id: 1, file_id: `f-${r.id}` }]), `t-${r.id}`, x.mode || 'server', x.playback || null).run();
   }
   return DB;
 }
@@ -40,13 +41,16 @@ async function call(DB: any, method: string, path: string, body?: unknown) {
 }
 
 describe('bulk manifests', () => {
-  it('returns each manifest exactly as the single route does', async () => {
+  it('returns each manifest exactly as the single route does (server photo, client video with a playback copy)', async () => {
     const DB = await library();
     const bulk = (await (await call(DB, 'POST', '/api/assets/dc-manifests', { ids: ['a', 'b'] })).json()) as any;
-    const single = await (await call(DB, 'GET', '/api/assets/a/dc-manifest')).json();
-    expect(bulk.manifests.find((m: any) => m.id === 'a')).toEqual({ id: 'a', ...(single as any) });
     expect(bulk.manifests).toHaveLength(2);
     expect(bulk.missing).toEqual([]);
+    for (const id of ['a', 'b']) {
+      const single = (await (await call(DB, 'GET', `/api/assets/${id}/dc-manifest`)).json()) as any;
+      expect(bulk.manifests.find((m: any) => m.id === id)).toEqual({ id, ...single });
+    }
+    expect(JSON.stringify(bulk.manifests.find((m: any) => m.id === 'b'))).toContain('p-b');
   });
 
   it("puts unknown, deleted and other owners' ids in missing", async () => {

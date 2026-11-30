@@ -94,6 +94,7 @@ describe('/proxy passes a byte range through', () => {
     const res = await worker.fetch(new Request(`https://dc-x.sub.workers.dev/proxy?url=${encodeURIComponent(target)}`, { headers: { Range: 'bytes=0-1' } }),
       envWith(fakeD1({ botToken: OWN, channelId: '-100' })) as any, ctx);
     expect(res.status).toBe(206);
+    expect(res.headers.get('Content-Range')).toBe('bytes 0-1/10');
     expect(new Headers(fetchSpy.mock.calls[0][1].headers).get('Range')).toBe('bytes=0-1');
   });
 });
