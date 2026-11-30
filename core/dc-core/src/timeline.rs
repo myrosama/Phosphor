@@ -1,0 +1,242 @@
+//! The worker's timeline answers read into the index's rows (K2.2). A port of the iPhone app's `BucketColumns` and
+//! `Millis` (apps/ios/App/API/Models.swift), so every app gets the same tolerant reading from one place: a column
+//! whose length differs from `id`'s refuses the whole month (the previous rows stay); a duration may be a number or
+//! Immich's "H:MM:SS.mmm" text, and anything else is no duration rather than a lost month.
+
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::index::{Month, Row};
+
+/// `GET /api/timeline/buckets`: the months and their counts. `None` when it is not that shape.
+pub fn parse_months(json: &[u8]) -> Option<Vec<Month>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Bucket {
+        time_bucket: String,
+        count: u32,
+    }
+    let months: Vec<Bucket> = serde_json::from_slice(json).ok()?;
+    Some(months.into_iter().map(|b| Month { bucket: b.time_bucket, count: b.count }).collect())
+}
+
+/// `GET /api/timeline/bucket`: one month's columns as rows, in the order sent. `None` refuses the month.
+pub fn parse_month(json: &[u8]) -> Option<Vec<Row>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Columns {
+        id: Vec<String>,
+        is_image: Vec<bool>,
+        is_favorite: Vec<bool>,
+        file_created_at: Vec<String>,
+        local_offset_hours: Option<Vec<Option<f64>>>,
+        ratio: Vec<Option<f64>>,
+        duration: Option<Vec<Value>>,
+        live_photo_video_id: Vec<Option<String>>,
+        city: Option<Vec<Option<String>>>,
+        country: Option<Vec<Option<String>>>,
+        thumbhash: Option<Vec<Option<String>>>,
+        created_at: Option<Vec<String>>,
+        owner_id: Option<Vec<String>>,
+        visibility: Option<Vec<Option<String>>>,
+    }
+    let c: Columns = serde_json::from_slice(json).ok()?;
+    let n = c.id.len();
+    let required = [c.is_image.len(), c.is_favorite.len(), c.file_created_at.len(), c.ratio.len(), c.live_photo_video_id.len()];
+    let optional = [
+        c.local_offset_hours.as_ref().map(Vec::len),
+        c.duration.as_ref().map(Vec::len),
+        c.city.as_ref().map(Vec::len),
+        c.country.as_ref().map(Vec::len),
+        c.thumbhash.as_ref().map(Vec::len),
+        c.created_at.as_ref().map(Vec::len),
+        c.owner_id.as_ref().map(Vec::len),
+        c.visibility.as_ref().map(Vec::len),
+    ];
+    if required.iter().any(|&l| l != n) || optional.iter().flatten().any(|&l| l != n) {
+        return None;
+    }
+    let at = |col: &Option<Vec<Option<String>>>, i: usize| col.as_ref().and_then(|v| v.get(i).cloned().flatten());
+    let mut rows = Vec::with_capacity(n);
+    for (i, id) in c.id.iter().enumerate() {
+        rows.push(Row {
+            id: id.clone(),
+            is_image: *c.is_image.get(i)?,
+            is_favorite: *c.is_favorite.get(i)?,
+            file_created_at: c.file_created_at.get(i)?.clone(),
+            local_offset_hours: c.local_offset_hours.as_ref().and_then(|v| v.get(i).copied().flatten()),
+            ratio: *c.ratio.get(i)?,
+            duration_ms: c.duration.as_ref().and_then(|v| v.get(i)).and_then(duration),
+            live_photo_video_id: c.live_photo_video_id.get(i)?.clone(),
+            city: at(&c.city, i),
+            country: at(&c.country, i),
+            thumbhash: at(&c.thumbhash, i),
+            created_at: c.created_at.as_ref().and_then(|v| v.get(i).cloned()),
+            owner_id: c.owner_id.as_ref().and_then(|v| v.get(i).cloned()),
+            visibility: at(&c.visibility, i),
+        });
+    }
+    Some(rows)
+}
+
+/// `Millis.init(from:)`: a whole number as it is, another number truncated, text parsed, anything else none.
+fn duration(v: &Value) -> Option<i64> {
+    match v {
+        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().and_then(whole)),
+        Value::String(s) => parse_duration(s),
+        _ => None,
+    }
+}
+
+/// `Millis.parse`: "5000" → 5000, "0:00:05.500" → 5500; text with a '-' or anything unreadable → `None`.
+fn parse_duration(s: &str) -> Option<i64> {
+    if s.contains('-') {
+        return None;
+    }
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() == 1 {
+        return s.parse().ok();
+    }
+    let nums: Vec<f64> = parts.iter().map(|p| p.parse::<f64>().ok()).collect::<Option<_>>()?;
+    whole(nums.iter().fold(0.0, |acc, x| acc * 60.0 + x) * 1000.0)
+}
+
+/// `Millis.whole`: finite and below 1e15, truncated toward zero.
+#[allow(clippy::cast_possible_truncation)] // bounded just above
+fn whole(x: f64) -> Option<i64> {
+    (x.is_finite() && x.abs() < 1e15).then_some(x as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn month(v: Value) -> Option<Vec<Row>> {
+        parse_month(v.to_string().as_bytes())
+    }
+
+    fn minimal(n: usize) -> Value {
+        json!({
+            "id": (0..n).map(|i| format!("id{i}")).collect::<Vec<_>>(),
+            "isImage": vec![true; n],
+            "isFavorite": vec![false; n],
+            "fileCreatedAt": vec!["2026-08-01T10:00:00.000"; n],
+            "ratio": vec![1.5; n],
+            "livePhotoVideoId": vec![Value::Null; n],
+        })
+    }
+
+    #[test]
+    fn reads_every_column() {
+        let rows = month(json!({
+            "id": ["a"], "isImage": [false], "isFavorite": [true], "fileCreatedAt": ["2026-08-02T10:00:00.000"],
+            "localOffsetHours": [5], "ratio": [0.75], "duration": [12345], "livePhotoVideoId": ["v"],
+            "city": ["Tashkent"], "country": ["Uzbekistan"], "thumbhash": ["1QcSHQ"],
+            "createdAt": ["2026-08-03T00:00:00.000Z"], "ownerId": ["u1"], "visibility": ["archive"],
+            "somethingNew": [1]
+        }))
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![Row {
+                id: "a".into(),
+                is_image: false,
+                is_favorite: true,
+                file_created_at: "2026-08-02T10:00:00.000".into(),
+                local_offset_hours: Some(5.0),
+                ratio: Some(0.75),
+                duration_ms: Some(12345),
+                live_photo_video_id: Some("v".into()),
+                city: Some("Tashkent".into()),
+                country: Some("Uzbekistan".into()),
+                thumbhash: Some("1QcSHQ".into()),
+                created_at: Some("2026-08-03T00:00:00.000Z".into()),
+                owner_id: Some("u1".into()),
+                visibility: Some("archive".into()),
+            }]
+        );
+    }
+
+    #[test]
+    fn optional_columns_may_be_missing_or_null() {
+        let rows = month(minimal(2)).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].id, "id1");
+        assert_eq!(rows[0].ratio, Some(1.5));
+        assert_eq!(rows[0].duration_ms, None);
+        let mut v = minimal(1);
+        v["city"] = Value::Null;
+        v["ratio"] = json!([null]);
+        let rows = month(v).unwrap();
+        assert_eq!(rows[0].city, None);
+        assert_eq!(rows[0].ratio, None);
+    }
+
+    #[test]
+    fn a_column_of_another_length_refuses_the_month() {
+        for key in ["isImage", "isFavorite", "fileCreatedAt", "ratio", "livePhotoVideoId"] {
+            let mut v = minimal(2);
+            v[key].as_array_mut().unwrap().pop();
+            assert_eq!(month(v), None, "{key}");
+        }
+        let mut v = minimal(2);
+        v["thumbhash"] = json!(["x"]);
+        assert_eq!(month(v), None);
+    }
+
+    #[test]
+    fn a_wrong_type_in_a_strict_column_refuses_the_month() {
+        let mut v = minimal(1);
+        v["isImage"] = json!([1]);
+        assert_eq!(month(v), None);
+        let mut v = minimal(1);
+        v["id"] = json!([7]);
+        assert_eq!(month(v), None);
+        let mut v = minimal(1);
+        v.as_object_mut().unwrap().remove("ratio");
+        assert_eq!(month(v), None, "a required column missing");
+        assert_eq!(parse_month(b"not json"), None);
+    }
+
+    #[test]
+    fn durations_as_the_app_reads_them() {
+        let mut v = minimal(9);
+        v["duration"] =
+            json!([5000, 5500.9, "5000", "0:00:05.500", "1:02:03.004", "-5", "abc", true, null]);
+        let got: Vec<Option<i64>> = month(v).unwrap().into_iter().map(|r| r.duration_ms).collect();
+        assert_eq!(got, vec![Some(5000), Some(5500), Some(5000), Some(5500), Some(3_723_004), None, None, None, None]);
+    }
+
+    #[test]
+    fn duration_text_edge_cases() {
+        assert_eq!(parse_duration("+5"), Some(5));
+        assert_eq!(parse_duration("5.5"), None, "one part must be a whole number");
+        assert_eq!(parse_duration("0::05"), None, "an empty part");
+        assert_eq!(parse_duration("1:00"), Some(60_000));
+        assert_eq!(parse_duration("inf:00"), None);
+        assert_eq!(parse_duration("99999999999999:00"), None, "past the app's bound");
+    }
+
+    #[test]
+    fn huge_or_odd_numbers_are_no_duration() {
+        let mut v = minimal(3);
+        v["duration"] = json!([1e300, -2.5, 18446744073709551615u64]);
+        let got: Vec<Option<i64>> = month(v).unwrap().into_iter().map(|r| r.duration_ms).collect();
+        assert_eq!(got, vec![None, Some(-2), None]);
+    }
+
+    #[test]
+    fn months_and_counts() {
+        let got = parse_months(br#"[{"timeBucket":"2026-08-01T00:00:00.000Z","count":827},{"timeBucket":"2026-07-01","count":0}]"#);
+        assert_eq!(
+            got,
+            Some(vec![
+                Month { bucket: "2026-08-01T00:00:00.000Z".into(), count: 827 },
+                Month { bucket: "2026-07-01".into(), count: 0 }
+            ])
+        );
+        assert_eq!(parse_months(br#"[{"timeBucket":"x","count":-1}]"#), None);
+        assert_eq!(parse_months(br#"{"timeBucket":"x"}"#), None);
+    }
+}
