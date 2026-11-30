@@ -160,5 +160,22 @@ the worker never sees the master key unwrapped.
 | # | How | Needs |
 |---|---|---|
 | 9 | a scratch D1 database: a guard insert failing mid-batch rolls back what came before; `meta.changes` on a zero-match update; a 1.9 MB row; Time Travel shows a deleted row | the operator's OK to create a scratch database |
-| 14 | a benchmark page decrypting 64 KiB blocks with WebCrypto inside a service worker | Chrome and Firefox here; Safari on the Mac |
+| 14 | a benchmark page decrypting 64 KiB blocks with WebCrypto inside a service worker | **Done on Linux 2026-11-30** (below); Safari on the Mac |
 | 15 | 50,000 synthetic rows; time and rows read for the first-sync pages | locally with `wrangler dev`, then a scratch worker (the operator's OK) |
+
+### Live test 14 results (Linux, 2026-11-30)
+
+AES-256-GCM decrypt of 512 blocks of 64 KiB (32 MiB) with `crypto.subtle`
+inside a **service worker**, one fresh key, the nonce counter as in CORE_PLAN
+§5.2, on the Linux laptop:
+
+| Browser | One block after another | 8 blocks in flight |
+|---|---|---|
+| Chrome 150 | **68 µs a block** (922 MiB/s) | 930 MiB/s |
+| Firefox 161 | **199 µs a block** (314 MiB/s) | 681 MiB/s |
+
+Telegram delivers about 1 MB a second per ranged read (RESEARCH §16), so
+per-block decryption in the website's service worker costs well under 1 % of
+the time a block takes to arrive. R-5 holds for Chrome and Firefox; Safari is
+the Mac's to measure.
+
