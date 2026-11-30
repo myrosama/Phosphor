@@ -141,6 +141,30 @@ impl Fake {
         self.state.lock().unwrap().now_unix += secs;
     }
 
+    /// Another device adds an asset: these fields as the worker stores them. Its id.
+    pub fn put_asset(&self, fields: HashMap<String, String>) -> String {
+        let mut s = self.state.lock().unwrap();
+        let id = format!("{:08x}-{:08x}", s.assets.len() + 1, s.rng.next_u64() as u32);
+        s.assets.push(Asset {
+            id: id.clone(),
+            fields,
+        });
+        id
+    }
+
+    /// Another device deletes an asset.
+    pub fn remove_asset(&self, id: &str) {
+        self.state.lock().unwrap().assets.retain(|a| a.id != id);
+    }
+
+    /// Another device changes a field (`visibility`, `isFavorite`, `fileCreatedAt`, …).
+    pub fn set_field(&self, id: &str, key: &str, value: &str) {
+        let mut s = self.state.lock().unwrap();
+        if let Some(a) = s.assets.iter_mut().find(|a| a.id == id) {
+            a.fields.insert(key.to_owned(), value.to_owned());
+        }
+    }
+
     pub fn set_faults(&self, faults: Faults) {
         self.state.lock().unwrap().faults = faults;
     }
@@ -226,7 +250,7 @@ async fn handle(state: Arc<Mutex<State>>, request: Request<Incoming>) -> Reply {
     if let Some(p) = path.strip_prefix(&file_prefix) {
         return s.download(p, range.as_deref());
     }
-    s.worker(&method, &path, &content_type, &body)
+    s.worker(&method, &path, &query, &content_type, &body)
 }
 
 impl State {
@@ -463,7 +487,14 @@ impl State {
             .unwrap())
     }
 
-    fn worker(&mut self, method: &Method, path: &str, content_type: &str, body: &[u8]) -> Reply {
+    fn worker(
+        &mut self,
+        method: &Method,
+        path: &str,
+        query: &str,
+        content_type: &str,
+        body: &[u8],
+    ) -> Reply {
         match (method.as_str(), path) {
             ("POST", "/api/auth/login") => reply(
                 StatusCode::OK,
@@ -532,6 +563,52 @@ impl State {
                 }
                 reply(StatusCode::CREATED, json!({"id": id, "status": "created"}))
             }
+            // as the worker: a month's count is what the timeline shows; its columns include hidden items too
+            ("GET", "/api/timeline/buckets") => {
+                let mut months: BTreeMap<String, u32> = BTreeMap::new();
+                for a in self.assets.iter().filter(|a| shown(a)) {
+                    *months.entry(month_of(a)).or_default() += 1;
+                }
+                let list: Vec<Value> = months
+                    .into_iter()
+                    .rev()
+                    .map(|(m, n)| json!({"timeBucket": m, "count": n}))
+                    .collect();
+                reply(StatusCode::OK, Value::Array(list))
+            }
+            ("GET", "/api/timeline/bucket") => {
+                let bucket = query_value(query, "timeBucket").unwrap_or_default();
+                let mut items: Vec<&Asset> = self
+                    .assets
+                    .iter()
+                    .filter(|a| month_of(a) == bucket)
+                    .collect();
+                items.sort_by(|a, b| {
+                    (field(a, "fileCreatedAt"), &a.id).cmp(&(field(b, "fileCreatedAt"), &b.id))
+                });
+                let col = |f: &dyn Fn(&Asset) -> Value| {
+                    Value::Array(items.iter().map(|a| f(a)).collect())
+                };
+                reply(
+                    StatusCode::OK,
+                    json!({
+                        "id": col(&|a| json!(a.id)),
+                        "isImage": col(&|a| json!(field(a, "mimeType").starts_with("image/"))),
+                        "isFavorite": col(&|a| json!(field(a, "isFavorite") == "true")),
+                        "fileCreatedAt": col(&|a| json!(field(a, "fileCreatedAt"))),
+                        "ratio": col(&|a| {
+                            let (w, h) = (field(a, "width").parse::<f64>(), field(a, "height").parse::<f64>());
+                            match (w, h) {
+                                (Ok(w), Ok(h)) if h > 0.0 => json!(w / h),
+                                _ => Value::Null,
+                            }
+                        }),
+                        "livePhotoVideoId": col(&|_| Value::Null),
+                        "thumbhash": col(&|a| a.fields.get("thumbhash").map_or(Value::Null, |t| json!(t))),
+                        "visibility": col(&|a| json!(a.fields.get("visibility").map_or("timeline", String::as_str))),
+                    }),
+                )
+            }
             ("GET", p) if p.starts_with("/api/assets/") && p.ends_with("/dc-manifest") => {
                 let id = p
                     .trim_start_matches("/api/assets/")
@@ -547,6 +624,22 @@ impl State {
             ),
         }
     }
+}
+
+fn field<'a>(a: &'a Asset, key: &str) -> &'a str {
+    a.fields.get(key).map_or("", String::as_str)
+}
+
+fn shown(a: &Asset) -> bool {
+    a.fields.get("visibility").is_none_or(|v| v == "timeline")
+}
+
+/// The month an asset is listed under, as the worker names it.
+fn month_of(a: &Asset) -> String {
+    format!(
+        "{}-01T00:00:00.000Z",
+        field(a, "fileCreatedAt").get(..7).unwrap_or("0000-00")
+    )
 }
 
 /// The worker's `toAssetManifest` (workers/user-worker/src/asset-manifest.ts).

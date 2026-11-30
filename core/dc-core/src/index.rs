@@ -115,7 +115,11 @@ impl Index {
 
     pub fn set_months(&self, months: &[Month]) -> Result<(), CoreError> {
         let mut conn = self.conn();
-        let tx = conn.transaction().map_err(failed)?;
+        // IMMEDIATE: the write lock is taken at BEGIN, so another connection (a core still finishing after a restart)
+        // makes this wait out busy_timeout; a read that upgrades to a write is refused at once instead
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(failed)?;
         let keep: std::collections::HashSet<&str> =
             months.iter().map(|m| m.bucket.as_str()).collect();
         let stored: Vec<String> = {
@@ -159,7 +163,11 @@ impl Index {
 
     pub fn replace_month(&self, bucket: &str, rows: &[Row]) -> Result<(), CoreError> {
         let mut conn = self.conn();
-        let tx = conn.transaction().map_err(failed)?;
+        // IMMEDIATE: the write lock is taken at BEGIN, so another connection (a core still finishing after a restart)
+        // makes this wait out busy_timeout; a read that upgrades to a write is refused at once instead
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(failed)?;
         let listed: std::collections::HashSet<&str> = rows.iter().map(|r| r.id.as_str()).collect();
         let stored: Vec<String> = {
             let mut q = tx

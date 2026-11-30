@@ -223,9 +223,10 @@ impl Core {
             self.media.clear();
             // Uploads under way belong to the account that started them.
             let _ = std::fs::remove_dir_all(self.config.data_dir.join("uploads"));
-            remove_index(&self.index_path(current));
         }
         let path = self.index_path(&session);
+        // only this account's index stays: also one left by another account before this launch
+        remove_indexes(&self.config.data_dir, Some(&path));
         // Derived data: an index that does not open (damaged, or a newer app's) is rebuilt from the worker.
         let index = Index::open(&path).or_else(|_| {
             remove_index(&path);
@@ -252,9 +253,9 @@ impl Core {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        if let Some(gone) = gone {
-            remove_index(&self.index_path(gone.worker.session()));
-        }
+        drop(gone);
+        // every account's index, also with no account loaded (signed out before any restore)
+        remove_indexes(&self.config.data_dir, None);
         self.media.clear();
         let _ = std::fs::remove_dir_all(self.config.data_dir.join("uploads"));
         Ok(())
@@ -693,6 +694,22 @@ fn remember(manifests: &Mutex<Manifests>, asset_id: &str, manifest: &Arc<AssetMa
         cached.clear();
     }
     cached.insert(asset_id.to_owned(), (manifest.clone(), Instant::now()));
+}
+
+/// Every library index in `dir` but `keep`, with SQLite's companions.
+fn remove_indexes(dir: &std::path::Path, keep: Option<&std::path::Path>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("library-") && name.ends_with(".sqlite") && Some(path.as_path()) != keep
+        {
+            remove_index(&path);
+        }
+    }
 }
 
 /// The index file and SQLite's companions, together (a stale journal must never meet a new database).
@@ -1354,6 +1371,24 @@ pub(crate) mod tests {
         assert!(second.exists());
         core.sign_out().unwrap();
         assert!(!second.exists(), "signed out: no index left");
+        // one left by another account before this launch goes too, at sign-in and at sign-out
+        let stray = core
+            .config
+            .data_dir
+            .join("library-0123456789abcdef0123456789abcdef.sqlite");
+        std::fs::write(&stray, b"x").unwrap();
+        core.restore(other.clone()).unwrap();
+        assert!(
+            !stray.exists() && second.exists(),
+            "restore keeps only its own index"
+        );
+        std::fs::write(&stray, b"x").unwrap();
+        core.sign_out().unwrap();
+        core.sign_out().unwrap();
+        assert!(
+            !stray.exists(),
+            "sign-out with no account loaded still removes every index"
+        );
         assert!(matches!(core.months(), Err(CoreError::SignedOut)));
     }
 
