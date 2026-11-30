@@ -237,6 +237,12 @@ export default {
           const fwdHeaders = new Headers();
           const ct = request.headers.get('Content-Type');
           if (ct) fwdHeaders.set('Content-Type', ct);
+          // A ranged read of a Telegram file: Telegram answers 206 with just
+          // those bytes, and its status and headers pass back below.
+          const range = request.headers.get('Range');
+          if (range && (request.method === 'GET' || request.method === 'HEAD') && targetUrl!.pathname.startsWith('/file/bot')) {
+            fwdHeaders.set('Range', range);
+          }
           // STREAM the request body straight through instead of buffering it.
           // Drive relays its Telegram chunk uploads (~19 MB each) through this
           // endpoint on the user's own (free-tier) worker; buffering via

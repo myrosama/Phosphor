@@ -424,6 +424,24 @@ export async function handleAssets(request: Request, env: Env, path: string, url
       (path.endsWith('/video/playback') || path.endsWith('/original') || path.includes('/file/') || path.endsWith('/thumbnail'))) {
     return handleMediaHead(env, uid, resourceId, idToken, path);
   }
+  // Many manifests in one call (up to 500), so a client showing a month needs
+  // one request, not one per tile. Same shape as the single route; ids that are
+  // unknown, deleted or not the caller's come back in `missing`.
+  if (path === '/api/assets/dc-manifests' && request.method === 'POST') {
+    const body = (await request.json().catch(() => null)) as any;
+    const raw: unknown[] = Array.isArray(body?.ids) ? body.ids : [];
+    if (raw.length === 0 || raw.length > 500 || raw.some((x) => typeof x !== 'string' || x.length === 0 || x.length > 64)) {
+      return json({ message: 'ids: 1 to 500 asset ids' }, 400);
+    }
+    const ids = [...new Set(raw as string[])];
+    if (!env.DB) return json({ message: 'Needs the worker database' }, 501);
+    const rows = (await loadOwnedPhotos(env, uid, ids)).filter((p) => !p.isTrashed && !p.purgedAt);
+    const found = new Set(rows.map((p) => p.id));
+    return json({
+      manifests: rows.map((p) => ({ id: p.id, ...toAssetManifest(D1Adapter.normalizeRow(p)) })),
+      missing: ids.filter((id) => !found.has(id)),
+    });
+  }
   // Tiny metadata endpoint for the Photos web service worker. Returns the
   // Telegram file ids + encryption mode so the browser can read bytes straight
   // from Telegram (via the user's streaming /proxy) and decrypt them itself —
