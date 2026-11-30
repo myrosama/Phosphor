@@ -86,3 +86,14 @@ describe("/proxy on a user's worker relays only the owner's bot", () => {
     expect(res.headers.get('Vary')).toContain('Origin');
   });
 });
+
+describe('/proxy passes a byte range through', () => {
+  it("forwards the client's Range header on a file download, and Telegram's 206 comes back", async () => {
+    fetchSpy.mockResolvedValue(new Response('xy', { status: 206, headers: { 'Content-Range': 'bytes 0-1/10' } }));
+    const target = `https://api.telegram.org/file/bot${OWN}/documents/file_1.bin`;
+    const res = await worker.fetch(new Request(`https://dc-x.sub.workers.dev/proxy?url=${encodeURIComponent(target)}`, { headers: { Range: 'bytes=0-1' } }),
+      envWith(fakeD1({ botToken: OWN, channelId: '-100' })) as any, ctx);
+    expect(res.status).toBe(206);
+    expect(new Headers(fetchSpy.mock.calls[0][1].headers).get('Range')).toBe('bytes=0-1');
+  });
+});

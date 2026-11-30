@@ -152,8 +152,12 @@ restoring and becoming due each bump `rev`. `POST /api/v2/assets/restore
 Each is its own worker release with all four gates; the MacBook builds the
 core's side against each as it lands.
 
-1. **R8: the Trash on today's routes** (5b above). The website's Trash and the
-   apps' Recently Deleted work at once; no v2 needed.
+1. **R8: what K2 needs now** (operator, 2026-11-30): `POST
+   /api/assets/dc-manifests {ids}` (≤ 500, one call per screen instead of one per
+   tile) and `Range` passed through `/proxy`. **The Trash (5b) is folded into
+   contract v2** (operator, 2026-11-30): its states stay (in the trash, purge
+   due, purged), and under D36 the purge destroys the object's key; today's
+   routes keep deleting for good until then.
 2. **R9: `rev` + `GET /api/v2/changes` + `AssetRow`** (§2–4 with the 2026-11-20
    answers: `MAX(rev)+1`, old rows at rev 0, the `(rev, id)` cursor,
    `purgedThroughRev`, `durationMs` and the local time from R7).

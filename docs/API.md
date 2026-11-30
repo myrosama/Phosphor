@@ -106,6 +106,7 @@ through the worker. They are protected by the owner gate, not by obscurity.
 | POST | `/api/assets/{id}/thumbnail` | yes | web backfills, **mobile iOS bg** |
 | POST | `/api/assets/{id}/playback-rendition` | yes | web `video-backfill.ts` |
 | GET | `/api/assets/{id}/dc-manifest` | yes | Photos SW |
+| POST | `/api/assets/dc-manifests` | yes | native core (K2): `{ids}` (1–500) → `{manifests: [{id, …same as the single route}], missing: [ids]}`; deleted, unknown or another owner's ids are `missing` |
 | GET | `/api/assets/pending-thumbnail-fix` | yes | web fix modals |
 | GET | `/api/assets/zke-status` | yes | web nav bar, Drive util |
 | GET | `/api/assets/{id}/ocr` | **no** | web — answered early in `index.ts:166` |
