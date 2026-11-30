@@ -81,7 +81,26 @@ pub async fn sync(
     if full && synced.refused.is_empty() {
         index.set_meta(FULL_SYNC, &now_unix.to_string())?;
     }
+    fetch_manifests(&index, &worker, now_unix).await?;
     Ok(synced)
+}
+
+/// The storage fields of every asset in the index this phone does not hold fresh, 500 a call, so opening them
+/// costs no worker call. Every asset, not only the months just fetched: a sync cut short heals on the next one.
+/// A worker without the bulk route (`NotFound`) leaves them to be fetched one by one when shown.
+async fn fetch_manifests(index: &Index, worker: &Worker, now_unix: u64) -> Result<(), CoreError> {
+    let missing =
+        index.without_manifest(now_unix.saturating_sub(crate::index::MANIFEST_KEEP_SECS))?;
+    for ids in missing.chunks(500) {
+        let manifests = match worker.manifests(ids).await {
+            Err(CoreError::NotFound) => return Ok(()),
+            other => other?,
+        };
+        for (id, manifest) in manifests {
+            index.keep_manifest(&id, &manifest, now_unix)?;
+        }
+    }
+    Ok(())
 }
 
 /// `GET /api/timeline/buckets`: the months and their counts. `None` when it is not that shape.

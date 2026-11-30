@@ -34,8 +34,6 @@ const PART_CACHE: u64 = 3 * crate::chunk_plan::PART_SIZE;
 const MAX_KEPT: usize = 4 * 1024 * 1024;
 const MANIFEST_TTL: Duration = Duration::from_secs(10 * 60);
 const MANIFESTS_MAX: usize = 4096;
-/// A manifest kept in the library index is asked for again after this long (a "Fix Videos" rendition, say).
-const STORED_MANIFEST_SECS: u64 = 30 * 24 * 3600;
 /// Manifest requests a fling may have in flight; what the user opened and the
 /// viewer's next item skip the queue (Task 1.9: behind ~2,000 of them a
 /// tapped photo took 5–13 s).
@@ -466,7 +464,7 @@ impl Core {
             return Ok(manifest.clone());
         }
         // Fetched before on this phone: no worker call (K2).
-        let fresh_since = crate::env::now_unix().saturating_sub(STORED_MANIFEST_SECS);
+        let fresh_since = crate::env::now_unix().saturating_sub(crate::index::MANIFEST_KEEP_SECS);
         if let Some(manifest) = index
             .manifest(asset_id, fresh_since)
             .ok()
@@ -503,12 +501,7 @@ impl Core {
             .await??,
         );
         remember(&manifests, asset_id, &manifest);
-        // Kept only once it has its thumbnail: for some uploads the worker makes that later.
-        if !manifest.thumb_id.is_empty()
-            && let Ok(json) = serde_json::to_string(&*manifest)
-        {
-            let _ = index.set_manifest(asset_id, &json, crate::env::now_unix());
-        }
+        let _ = index.keep_manifest(asset_id, &manifest, crate::env::now_unix());
         Ok(manifest)
     }
 
@@ -1393,10 +1386,10 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_manifest_without_its_thumbnail_is_not_kept() {
-        // the worker makes some thumbnails later: such a manifest is asked for again after a restart
+    async fn a_manifest_without_its_thumbnail_is_kept_briefly() {
+        // the worker makes some thumbnails later: kept minutes (index::THUMBLESS_KEEP_SECS), not a month
         let m = photo(serde_json::json!({"originalId": "o"}));
-        let (server, core, dir) = library(m, true, vec![], 2).await;
+        let (server, core, dir) = library(m, true, vec![], 1).await;
         core.layout("a1", Rendition::Original).await.unwrap();
         let session = core.worker().unwrap().session().clone();
         drop(core);

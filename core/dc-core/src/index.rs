@@ -12,6 +12,12 @@ use std::sync::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::CoreError;
+use crate::worker::AssetManifest;
+
+/// A stored manifest is asked for again after this long (a "Fix Videos" rendition, say).
+pub const MANIFEST_KEEP_SECS: u64 = 30 * 24 * 3600;
+/// A manifest without its thumbnail is asked for again this soon: the worker makes some thumbnails later.
+pub const THUMBLESS_KEEP_SECS: u64 = 10 * 60;
 
 /// The schema this core writes; `PRAGMA user_version`. Forward-only migrations.
 const SCHEMA: i64 = 1;
@@ -291,6 +297,41 @@ impl Index {
             )
             .optional()
             .map_err(failed)
+    }
+
+    /// Keeps an asset's manifest for `MANIFEST_KEEP_SECS`, or only `THUMBLESS_KEEP_SECS` while it has no
+    /// thumbnail (stored as if fetched earlier, so it falls out of date sooner).
+    // shortcut: manifests of deleted assets stay in the table; prune them if it ever grows past the assets.
+    pub fn keep_manifest(
+        &self,
+        id: &str,
+        manifest: &AssetManifest,
+        now_unix: u64,
+    ) -> Result<(), CoreError> {
+        let json = serde_json::to_string(manifest)
+            .map_err(|e| CoreError::Internal(format!("manifest: {e}")))?;
+        let at = match manifest.thumb_id.is_empty() {
+            true => now_unix.saturating_sub(MANIFEST_KEEP_SECS - THUMBLESS_KEEP_SECS),
+            false => now_unix,
+        };
+        self.set_manifest(id, &json, at)
+    }
+
+    /// The assets with no manifest fetched at or after `fresh_since`, newest month first.
+    pub fn without_manifest(&self, fresh_since: u64) -> Result<Vec<String>, CoreError> {
+        let conn = self.conn();
+        let mut q = conn
+            .prepare(
+                "SELECT a.id FROM assets a LEFT JOIN manifests m ON m.id = a.id AND m.fetched_at >= ?1
+                 WHERE m.id IS NULL ORDER BY a.month DESC, a.pos",
+            )
+            .map_err(failed)?;
+        q.query_map([i64::try_from(fresh_since).unwrap_or(i64::MAX)], |r| {
+            r.get(0)
+        })
+        .map_err(failed)?
+        .collect::<Result<_, _>>()
+        .map_err(failed)
     }
 
     /// Forgets a stored manifest the storage no longer agrees with (the asset's files changed).
@@ -581,6 +622,61 @@ mod tests {
         index.set_manifest("x", "{}", 1).unwrap();
         index.forget_manifest("x").unwrap();
         assert_eq!(index.manifest("x", 0).unwrap(), None);
+    }
+
+    #[test]
+    fn a_manifest_without_its_thumbnail_is_kept_only_briefly() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = open(&dir);
+        let now = 2_000_000_000;
+        let bare: AssetManifest = serde_json::from_str("{}").unwrap();
+        let full: AssetManifest = serde_json::from_str(r#"{"thumbId":"t"}"#).unwrap();
+        index.keep_manifest("bare", &bare, now).unwrap();
+        index.keep_manifest("full", &full, now).unwrap();
+        let fresh_at = |t: u64| t.saturating_sub(MANIFEST_KEEP_SECS);
+        assert!(
+            index
+                .manifest("bare", fresh_at(now + THUMBLESS_KEEP_SECS - 1))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            index
+                .manifest("bare", fresh_at(now + THUMBLESS_KEEP_SECS + 1))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            index
+                .manifest("full", fresh_at(now + 29 * 24 * 3600))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn assets_without_a_fresh_manifest_are_listed_newest_month_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = open(&dir);
+        index
+            .set_months(&[
+                Month {
+                    bucket: AUG.into(),
+                    count: 2,
+                },
+                Month {
+                    bucket: JUL.into(),
+                    count: 1,
+                },
+            ])
+            .unwrap();
+        index.replace_month(JUL, &[row("j", "1")]).unwrap();
+        index
+            .replace_month(AUG, &[row("a", "1"), row("b", "2")])
+            .unwrap();
+        index.set_manifest("a", "{}", 100).unwrap();
+        index.set_manifest("j", "{}", 10).unwrap();
+        assert_eq!(index.without_manifest(50).unwrap(), vec!["b", "j"]);
     }
 
     #[test]

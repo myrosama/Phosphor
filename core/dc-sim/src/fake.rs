@@ -34,6 +34,8 @@ pub struct Faults {
     pub sends_per_minute: Option<usize>,
     /// Encrypted library (the test account's case) or not.
     pub encrypted: bool,
+    /// A worker not yet updated: no bulk manifest route (404).
+    pub old_worker: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -49,6 +51,9 @@ pub struct Stats {
     pub creates: usize,
     /// Sends that arrived while a `retry_after` this fake gave was still running: the core ignored the pause.
     pub sends_in_pause: usize,
+    /// `GET /api/assets/{id}/dc-manifest` calls, and bulk `POST /api/assets/dc-manifests` calls.
+    pub manifest_calls: usize,
+    pub bulk_manifest_calls: usize,
 }
 
 struct Message {
@@ -609,7 +614,34 @@ impl State {
                     }),
                 )
             }
+            ("POST", "/api/assets/dc-manifests") if !self.faults.old_worker => {
+                self.stats.bulk_manifest_calls += 1;
+                let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+                let ids: Vec<&str> = v["ids"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                if ids.is_empty() || ids.len() > 500 {
+                    return reply(StatusCode::BAD_REQUEST, json!({"message": "1-500 ids"}));
+                }
+                let (mut found, mut missing) = (Vec::new(), Vec::new());
+                for id in ids {
+                    match self.assets.iter().find(|a| a.id == id) {
+                        Some(a) => {
+                            let mut m = manifest(&a.fields);
+                            m["id"] = json!(id);
+                            found.push(m);
+                        }
+                        None => missing.push(json!(id)),
+                    }
+                }
+                reply(
+                    StatusCode::OK,
+                    json!({"manifests": found, "missing": missing}),
+                )
+            }
             ("GET", p) if p.starts_with("/api/assets/") && p.ends_with("/dc-manifest") => {
+                self.stats.manifest_calls += 1;
                 let id = p
                     .trim_start_matches("/api/assets/")
                     .trim_end_matches("/dc-manifest");

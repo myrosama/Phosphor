@@ -147,6 +147,41 @@ impl Worker {
             .await?;
         Ok(read_json::<BulkCheckReply>(reply, JSON_CAP).await?.results)
     }
+
+    /// Up to 500 manifests in one call (`POST /api/assets/dc-manifests`, Linux R8). Ids the worker does not
+    /// have (deleted, another owner's) are left out. `NotFound` from a worker not yet updated.
+    pub async fn manifests(
+        &self,
+        ids: &[String],
+    ) -> Result<Vec<(String, AssetManifest)>, CoreError> {
+        #[derive(Deserialize)]
+        struct Entry {
+            id: String,
+            #[serde(flatten)]
+            manifest: AssetManifest,
+        }
+        #[derive(Deserialize)]
+        struct Reply {
+            manifests: Vec<Entry>,
+        }
+        let reply = self
+            .http
+            .post(format!(
+                "{}/api/assets/dc-manifests",
+                self.session.worker_url
+            ))
+            .bearer_auth(self.session.token.expose())
+            .json(&serde_json::json!({ "ids": ids }))
+            .send()
+            .await?;
+        // a normal month is ~150 KB; 500 long videos with playback copies can reach 10-20 MB (Linux)
+        let reply: Reply = read_json(reply, TIMELINE_CAP).await?;
+        Ok(reply
+            .manifests
+            .into_iter()
+            .map(|e| (e.id, e.manifest))
+            .collect())
+    }
 }
 
 /// What a library's encryption settings give: on or off, and the key —

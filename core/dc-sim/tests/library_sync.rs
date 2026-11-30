@@ -53,6 +53,16 @@ fn asset(rng: &mut Rng) -> HashMap<String, String> {
         ("width".to_owned(), "4032".to_owned()),
         ("height".to_owned(), "3024".to_owned()),
         ("isFavorite".to_owned(), "false".to_owned()),
+        (
+            "telegramThumbId".to_owned(),
+            format!("thumb-{}", rng.next_u64()),
+        ),
+        (
+            "telegramOriginalId".to_owned(),
+            format!("orig-{}", rng.next_u64()),
+        ),
+        ("encryptionMode".to_owned(), "server".to_owned()),
+        ("fileSize".to_owned(), "1000".to_owned()),
     ])
 }
 
@@ -178,10 +188,12 @@ fn shown(core: &Core) -> BTreeMap<String, u32> {
 
 async fn scenario(seed: u64) -> Result<String, String> {
     let mut rng = Rng::new(seed);
+    let old_worker = rng.chance(0.25);
     let fake = Fake::start(
         seed,
         Faults {
             encrypted: true,
+            old_worker,
             ..Faults::default()
         },
     )
@@ -212,6 +224,25 @@ async fn scenario(seed: u64) -> Result<String, String> {
             "after the first sync the index differs from the worker\nindex  {:?}\nworker {now:?}",
             index_view(&core)
         ));
+    }
+    // opening any synced asset needs no worker call: its manifest came in bulk (a worker without the bulk
+    // route: one call per asset, as before)
+    let before_calls = fake.snapshot().stats.manifest_calls;
+    for id in ids.iter().take(10) {
+        core.layout(id, dc_core::reader::Rendition::Original)
+            .await
+            .map_err(|e| format!("layout {id}: {e}"))?;
+    }
+    let calls = fake.snapshot().stats.manifest_calls - before_calls;
+    let opened = ids.len().min(10);
+    match (old_worker, calls) {
+        (false, 0) => {}
+        (true, n) if n == opened => {}
+        (_, n) => {
+            return Err(format!(
+                "{n} manifest calls for {opened} opened assets (old worker: {old_worker}, crashes: {crashed})"
+            ));
+        }
     }
 
     let rounds = 3 + rng.below(5);
@@ -271,9 +302,12 @@ async fn scenario(seed: u64) -> Result<String, String> {
             ));
         }
     }
+    let stats = fake.snapshot().stats;
     Ok(format!(
-        "{} assets, {rounds} rounds, {changes} changes, {crashed} crashes",
-        ids.len()
+        "{} assets, {rounds} rounds, {changes} changes, {crashed} crashes, {} bulk manifest calls{}",
+        ids.len(),
+        stats.bulk_manifest_calls,
+        if old_worker { " (old worker)" } else { "" }
     ))
 }
 
