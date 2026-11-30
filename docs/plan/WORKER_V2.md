@@ -144,6 +144,13 @@ clock; the same call renews, and `DELETE` releases.
 | `POST /api/v2/devices` | register and heartbeat |
 | `GET/PUT /api/v2/library` | the manifest; `PUT` is a compare-and-swap on `rev` (password change = one rewrap) |
 
+**The Trash's rules [agreed 2026-11-30]:** a Live Photo's still and video are
+trashed, restored and purged together, keyed by the still (the video stays
+hidden); album membership is kept while in the trash and comes back on restore.
+On today's routes the apps speak Immich's semantics: `DELETE /api/assets {ids}`
+moves to the trash, `{ids, force: true}` deletes now; `POST
+/api/v2/assets/delete` is the v2 purge with the same behaviour.
+
 ## 6. Deleting for real (D36)
 
 A purge sets `objectKey` to `NULL` and keeps a tombstone; devices drop their
@@ -209,7 +216,7 @@ it makes a server-mode library unreadable, so before any such library goes v2:
 | 14 | a benchmark page decrypting 64 KiB blocks with WebCrypto inside a service worker | **Done on Linux 2026-11-30** (below); Safari on the Mac |
 | 15 | 50,000 synthetic rows; time and rows read for the first-sync pages | **Done 2026-11-30:** 50,000 rows locally, 5,000 on the real D1 (below) |
 | 16 | does a `PUT` without `keep_bindings` drop a secret that is not on the list (§7) | a throwaway worker; before server mode is built |
-| 17 | rows written by `CREATE INDEX … (rev, id)` on a library that already has 50,000 rows, and whether a partial index (`WHERE rev > 0`) avoids it while the cursor still seeks | a scratch D1; before the `rev` migration ships |
+| 17 | rows written by `CREATE INDEX … (rev, id)` on a library that already has rows (one a row is expected, so a library near 100,000 would use up a free day on its own); whether a partial index (`WHERE rev > 0`) avoids it while the cursor still seeks; and the plan for the old rows at `rev = 0`, which a partial index can't serve (probably `rev = 0 AND id > ? ORDER BY id` on the primary key) | a scratch D1; blocks the `rev` migration |
 
 ### Live test 14 results (Linux, 2026-11-30)
 
@@ -290,9 +297,13 @@ allows 10 ms a request; six runs each):
 | 500 | 2–4 ms |
 | 1,000 | 3–6 ms (up to 8 ms in an earlier run) |
 
-The test worker did no sign-in check, so **`/changes` serves at most 500 rows a
-page**: 100 requests and about 26 MB of JSON before compression for a first sync
-of 50,000 items.
+These rows were about 515 bytes of JSON and the test worker did no sign-in
+check; real rows carry EXIF, chunk lists, `objectKey` and `ext`, and the CPU goes
+with the bytes. So **`/changes` ends a page at 500 rows or 256 KB of JSON,
+whichever comes first**, and the client follows the returned cursor: a short
+page is not the end. With rows this size a first sync of 50,000 items is about
+100 requests and 26 MB before compression. Re-measure with real rows before
+`/changes` ships.
 
 ### What a write costs on `photos` today (real D1, 2026-11-30)
 
