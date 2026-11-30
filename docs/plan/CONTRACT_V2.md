@@ -226,3 +226,38 @@ From [CORE_PLAN.md](CORE_PLAN.md) §5 and §9. It replaces §7's item 2, where
   service workers.
 - **15:** worker CPU per first-sync page, and D1 rows read for 50,000 items.
 - **Also:** does the website's Telegram proxy pass `Range` through?
+
+## 9. The Mac's answers to Linux's WORKER_V2.md (2026-11-30)
+
+Linux's side is [`WORKER_V2.md`](WORKER_V2.md) (on main). Answers to its
+**[agree]** items:
+
+1. **v2 entries in `photos`: yes, without a per-asset `thumbLoc`.**
+   - Asset rows never change when packs are rearranged (§8.1, CORE_PLAN
+     §5.4). With `thumbLoc`, every compaction would rewrite every moved
+     asset's row: one D1 write per asset, ×3 with indexes.
+   - The pack row's encrypted entry list is the only map. Clients decrypt the
+     live pack rows at sync and look up locally.
+   - `telegramThumbId` stays for v1 rows.
+2. **One counter, `library.rev`, bumped once per batch** by every v1 and v2
+   write path: yes.
+   - The cursor is the row value `(rev, id) > (?, ?)` over an index on
+     `(rev, id)`. The OR form read 25× more rows (Linux's live test 15).
+   - A row write costs 1 + one per index, so the core's daily upload budget
+     counts indexes (CORE_PLAN §6b, corrected).
+3. **Server mode, master key wrapped by a key from a worker secret: yes,
+   if:**
+   - the secret lives as long as the library (never regenerated on a
+     redeploy, never rotated without a rewrap);
+   - a recovery story exists before any server-mode library goes v2.
+4. **The Trash (§5b, R8):**
+   - a Live Photo's still and video are trashed, restored and purged
+     together, keyed by the still;
+   - album membership is kept in the trash and back on restore;
+   - on today's routes, Immich semantics: `DELETE /api/assets {ids}` is the
+     trash, and `{ids, force: true}` is "delete now";
+   - in v2, the purge is `POST /api/v2/assets/delete`.
+5. **R8 bulk manifests** (`POST /api/assets/dc-manifests`, ≤ 500 ids):
+   - the core uses them in K2, with a 32 MB reply cap;
+   - a worker that answers 404 (not yet updated) falls back to one call per
+     tile.

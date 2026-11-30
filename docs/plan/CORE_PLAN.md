@@ -369,8 +369,10 @@ batch of 10 is ≈ 140 KB. A pack is capped at 19 MiB (~1,300–1,600 items).
    - its rows (entry, objects with wrapped keys, part locations, preview,
      `moov` location, ThumbHash);
    - for the first album, the **pack-directory row**.
-   - D1 cost ≈ 6 rows per item + 1 per pack, counted against a daily budget
-     that pauses backup before D1's 100,000 writes a day.
+   - D1 cost ≈ 6 rows per item + 1 per pack, **each multiplied by (1 + the
+     table's indexes)** (Linux's live test 15: one row with one index = 3
+     rows written). It is counted against a daily budget that pauses backup
+     before D1's 100,000 writes a day.
 5. **Crash anywhere:** the journal resumes at the step it reached.
    Documents sent but never committed are unreadable (their keys never
    reached the index). They are deleted by the orphan sweep while still under
