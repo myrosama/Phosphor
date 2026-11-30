@@ -10,7 +10,12 @@
 //! The core already takes both addresses as settings, so it runs unchanged against this.
 
 // A test harness: a broken fake must fail loudly, not hide behind error handling.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::cast_possible_truncation)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::cast_possible_truncation
+)]
 
 pub mod fake;
 pub mod rng;

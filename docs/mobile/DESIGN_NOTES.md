@@ -856,4 +856,14 @@ Plan: [`plans/K1-foundations.md`](plans/K1-foundations.md); branch
     core is byte-identical to the worker's copy; a fresh upload read back
     byte-identical, then deleted;
   - a 40-seed random sweep is running.
-- **Gate 3:** two reviews running.
+- **Gate 3 (2026-11-30):**
+  - security: nothing HIGH;
+  - spec: three MEDIUMs, all fixed: the manifest merge, the shared test
+    clock, the simulation's missing invariants;
+  - also fixed: an empty file in an unencrypted library (Telegram refuses
+    0-byte documents, measured), and send-limit validation;
+  - the new "no send inside a pause" invariant found a real bug: a restart
+    forgot Telegram's `retry_after`. The pause is now kept on disk;
+  - replay depth and unexercised fake rules are deferred in writing to
+    K5/K6;
+  - the full list is in the K1 plan's "Gate 3" section.

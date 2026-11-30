@@ -115,7 +115,13 @@ impl Core {
             && limits.max_next >= 1
             && limits.max_background >= 1
             && limits.max_sending >= 1;
-        if !(rate_ok && burst_ok && slots_ok && !limits.job_timeout.is_zero()) {
+        // Sends: an infinite burst would loop forever on a recent send mark, a zero or huge period panics or
+        // switches pacing off.
+        let send_ok = !limits.send_every.is_zero()
+            && limits.send_every <= Duration::from_secs(3600)
+            && limits.send_burst.is_finite()
+            && (1.0..=100.0).contains(&limits.send_burst);
+        if !(rate_ok && burst_ok && slots_ok && send_ok && !limits.job_timeout.is_zero()) {
             return Err(CoreError::Internal(
                 "the read limits would stall every read".to_owned(),
             ));
@@ -1042,6 +1048,26 @@ pub(crate) mod tests {
             },
             Limits {
                 read_burst: f64::INFINITY,
+                ..Limits::default()
+            },
+            Limits {
+                send_every: Duration::ZERO,
+                ..Limits::default()
+            },
+            Limits {
+                send_every: Duration::MAX,
+                ..Limits::default()
+            },
+            Limits {
+                send_burst: f64::INFINITY,
+                ..Limits::default()
+            },
+            Limits {
+                send_burst: f64::NAN,
+                ..Limits::default()
+            },
+            Limits {
+                send_burst: 0.5,
                 ..Limits::default()
             },
             Limits {

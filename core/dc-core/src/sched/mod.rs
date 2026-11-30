@@ -65,8 +65,8 @@ impl Default for Limits {
             reads_per_sec: 60.0,
             read_burst: 24.0,
             job_timeout: Duration::from_secs(300),
-            send_every: Duration::from_millis(3500),
-            send_burst: 2.0,
+            send_every: crate::telegram::SEND_EVERY,
+            send_burst: crate::telegram::SEND_BURST,
         }
     }
 }

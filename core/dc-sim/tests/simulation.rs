@@ -6,9 +6,14 @@
 //! `DC_SIM_SEEDS=n` runs n random seeds after the fixed ones; a failure prints its seed so it can be replayed
 //! with `DC_SIM_SEED=<seed>`.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::cast_possible_truncation)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::cast_possible_truncation
+)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -18,7 +23,7 @@ use dc_core::sched::{Class, Limits};
 use dc_core::session::Deployment;
 use dc_core::upload::UploadRequest;
 use dc_core::{Core, CoreConfig};
-use dc_sim::{Fake, Faults, Rng};
+use dc_sim::{Fake, Faults, Rng, Snapshot};
 
 /// Fixed seeds run on every test run; they are never changed, only added to.
 const SEEDS: &[u64] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
@@ -33,13 +38,19 @@ fn config(data: &std::path::Path, cache: &std::path::Path, api: &str) -> CoreCon
     let mut c = CoreConfig::new(data.to_owned(), cache.to_owned());
     c.telegram_api = api.to_owned();
     // the simulation does not wait 3.5 s between sends; the 429 budget in the fake still applies
-    c.limits = Limits { send_every: Duration::from_millis(2), send_burst: 8.0, ..Limits::default() };
+    c.limits = Limits {
+        send_every: Duration::from_millis(2),
+        send_burst: 8.0,
+        ..Limits::default()
+    };
     c
 }
 
 async fn started(dir: &std::path::Path, fake: &Fake) -> Core {
     let core = Core::start(config(&dir.join("data"), &dir.join("cache"), &fake.url)).unwrap();
-    core.sign_in(&fake.url, Deployment::SelfHosted, "sim@example.com", "pw").await.unwrap();
+    core.sign_in(&fake.url, Deployment::SelfHosted, "sim@example.com", "pw")
+        .await
+        .unwrap();
     core
 }
 
@@ -57,7 +68,9 @@ fn request(u: &Upload, n: usize) -> UploadRequest {
         duration: None,
         favorite: false,
         live_photo_video_id: None,
-        thumbnail: n.is_multiple_of(2).then(|| vec![0xFF, 0xD8, n as u8, 0xFF, 0xD9]),
+        thumbnail: n
+            .is_multiple_of(2)
+            .then(|| vec![0xFF, 0xD8, n as u8, 0xFF, 0xD9]),
         preview: None,
         thumbhash: None,
         exif: None,
@@ -77,7 +90,10 @@ fn size(rng: &mut Rng, big: bool) -> usize {
 }
 
 async fn read_back(core: &Core, asset_id: &str, want: &[u8], rng: &mut Rng) -> Result<(), String> {
-    let layout = core.layout(asset_id, Rendition::Original).await.map_err(|e| format!("layout: {e}"))?;
+    let layout = core
+        .layout(asset_id, Rendition::Original)
+        .await
+        .map_err(|e| format!("layout: {e}"))?;
     if layout.size != want.len() as u64 {
         return Err(format!("size {} != {}", layout.size, want.len()));
     }
@@ -93,7 +109,13 @@ async fn read_back(core: &Core, asset_id: &str, want: &[u8], rng: &mut Rng) -> R
             return Err(format!("no range {start}-{end}"));
         };
         let mut reader = core
-            .range(asset_id, Rendition::Original, layout.size, slices, Class::Opened)
+            .range(
+                asset_id,
+                Rendition::Original,
+                layout.size,
+                slices,
+                Class::Opened,
+            )
             .await
             .map_err(|e| format!("range: {e}"))?;
         let mut got = Vec::new();
@@ -130,7 +152,11 @@ async fn scenario(seed: u64) -> Result<String, String> {
         rng.fill(&mut bytes);
         let path = dir.path().join(format!("file-{n}"));
         std::fs::write(&path, &bytes).unwrap();
-        let u = Upload { request_id: format!("dev-{seed}-{n}"), bytes, path };
+        let u = Upload {
+            request_id: format!("dev-{seed}-{n}"),
+            bytes,
+            path,
+        };
         asked.push(u.request_id.clone());
 
         // sometimes the app dies mid-upload and starts again on the same folders
@@ -141,6 +167,20 @@ async fn scenario(seed: u64) -> Result<String, String> {
             drop(core);
             crashes += 1;
             core = started(dir.path(), &fake).await;
+        }
+        // Telegram refuses an empty document; the core refuses it first, with nothing sent
+        if u.bytes.is_empty() && !faults.encrypted {
+            match core.upload(request(&u, n)).await {
+                Err(e) if e.to_string().contains("empty") => {}
+                other => {
+                    return Err(format!(
+                        "an empty plain upload gave {:?}",
+                        other.map(|u| u.asset_id)
+                    ));
+                }
+            }
+            asked.pop();
+            continue;
         }
         // the app retries until the upload is through (lost answers and 429s are expected)
         let mut done = None;
@@ -159,57 +199,128 @@ async fn scenario(seed: u64) -> Result<String, String> {
         }
         let Some(id) = done else {
             errors.dedup();
-            return Err(format!("upload {n} ({} bytes) never went through: {}", u.bytes.len(), errors.join(" | ")));
+            return Err(format!(
+                "upload {n} ({} bytes) never went through: {}",
+                u.bytes.len(),
+                errors.join(" | ")
+            ));
         };
         if let Some(prev) = committed.get(&id)
             && prev != &u.bytes
         {
-            return Err(format!("asset {id} came back for different bytes (upload {n})"));
+            return Err(format!(
+                "asset {id} came back for different bytes (upload {n})"
+            ));
         }
         committed.insert(id.clone(), u.bytes.clone());
+        check(&fake.snapshot(), &asked).map_err(|e| format!("after upload {n}: {e}"))?;
         if rng.chance(0.5) {
-            read_back(&core, &id, &u.bytes, &mut rng).await.map_err(|e| format!("upload {n} ({id}): {e}"))?;
+            read_back(&core, &id, &u.bytes, &mut rng)
+                .await
+                .map_err(|e| format!("upload {n} ({id}): {e}"))?;
         }
     }
 
-    // invariants
     let snap = fake.snapshot();
+    check(&snap, &asked)?;
     for (id, bytes) in &committed {
-        read_back(&core, id, bytes, &mut rng).await.map_err(|e| format!("final read of {id}: {e}"))?;
-        let fields = snap.assets.get(id).ok_or_else(|| format!("{id} is not on the worker"))?;
-        let chunks: serde_json::Value = serde_json::from_str(fields.get("telegramChunks").map_or("[]", String::as_str)).unwrap();
-        for c in chunks.as_array().unwrap() {
-            let f = c["file_id"].as_str().unwrap();
-            if snap.deleted_files.contains(f) {
-                return Err(format!("{id} points at a deleted message ({f})"));
-            }
+        if !snap.assets.contains_key(id) {
+            return Err(format!("{id} is not on the worker"));
+        }
+        read_back(&core, id, bytes, &mut rng)
+            .await
+            .map_err(|e| format!("final read of {id}: {e}"))?;
+    }
+    // A lost answer leaves a message the core never learns about; a crash can leave the send it was in. Those are
+    // the only orphans allowed (the nightly sweep is K6).
+    let referenced: HashSet<String> = snap.assets.values().flat_map(file_ids).collect();
+    let orphans = snap
+        .live_files
+        .iter()
+        .filter(|f| !referenced.contains(*f))
+        .count();
+    if orphans > snap.stats.dropped_answers + crashes {
+        return Err(format!(
+            "{orphans} orphan messages, more than {} lost answers + {crashes} crashes",
+            snap.stats.dropped_answers
+        ));
+    }
+    Ok(format!(
+        "{} uploads, {} crashes, {} sends ({} albums), {} answers lost, {} 429s, {} orphans, {} orphan deletes",
+        committed.len(),
+        crashes,
+        snap.stats.sends,
+        snap.stats.albums,
+        snap.stats.dropped_answers,
+        snap.stats.refused_429,
+        orphans,
+        snap.stats.deletes
+    ))
+}
+
+/// Every Telegram file an asset points at: its parts, thumbnail and preview.
+fn file_ids(fields: &HashMap<String, String>) -> Vec<String> {
+    let chunks: serde_json::Value =
+        serde_json::from_str(fields.get("telegramChunks").map_or("[]", String::as_str)).unwrap();
+    let mut ids: Vec<String> = chunks
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["file_id"].as_str().map(str::to_owned))
+        .collect();
+    for key in ["telegramOriginalId", "telegramThumbId", "telegramPreviewId"] {
+        if let Some(id) = fields.get(key).filter(|v| !v.is_empty()) {
+            ids.push(id.clone());
         }
     }
-    let mut per_device_asset: BTreeMap<&str, usize> = BTreeMap::new();
-    for fields in snap.assets.values() {
+    ids
+}
+
+/// The invariants that must hold after every step.
+fn check(snap: &Snapshot, asked: &[String]) -> Result<(), String> {
+    if snap.stats.sends_in_pause > 0 {
+        return Err(format!(
+            "{} sends during a retry_after pause",
+            snap.stats.sends_in_pause
+        ));
+    }
+    let mut checksums = HashSet::new();
+    for (id, fields) in &snap.assets {
         let d = fields.get("deviceAssetId").map_or("", String::as_str);
         if !asked.iter().any(|a| a == d) {
             return Err(format!("the worker holds an asset nobody uploaded ({d})"));
         }
-        *per_device_asset.entry(d).or_default() += 1;
+        // the real worker has no unique constraint: the same bytes twice is the core's fault
+        if !checksums.insert(fields.get("checksum").cloned().unwrap_or_default()) {
+            return Err(format!("{id} repeats another asset's checksum"));
+        }
+        if let Some(f) = file_ids(fields)
+            .iter()
+            .find(|f| snap.deleted_files.contains(*f))
+        {
+            return Err(format!("{id} points at a deleted message ({f})"));
+        }
     }
-    if let Some((d, n)) = per_device_asset.iter().find(|(_, n)| **n > 1) {
-        return Err(format!("{d} was committed {n} times"));
-    }
-    Ok(format!(
-        "{} uploads, {} crashes, {} sends ({} albums), {} answers lost, {} 429s, {} orphan deletes",
-        committed.len(), crashes, snap.stats.sends, snap.stats.albums, snap.stats.dropped_answers,
-        snap.stats.refused_429, snap.stats.deletes
-    ))
+    Ok(())
 }
 
 fn seeds() -> Vec<u64> {
-    if let Some(one) = std::env::var("DC_SIM_SEED").ok().and_then(|s| s.parse().ok()) {
+    if let Some(one) = std::env::var("DC_SIM_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+    {
         return vec![one];
     }
-    let extra: u64 = std::env::var("DC_SIM_SEEDS").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let extra: u64 = std::env::var("DC_SIM_SEEDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
     let start = dc_core::env::now_unix();
-    SEEDS.iter().copied().chain((0..extra).map(|i| start.wrapping_mul(31).wrapping_add(i))).collect()
+    SEEDS
+        .iter()
+        .copied()
+        .chain((0..extra).map(|i| start.wrapping_mul(31).wrapping_add(i)))
+        .collect()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -222,5 +333,10 @@ async fn nothing_committed_is_ever_lost_or_doubled() {
             Err(_) => failures.push(format!("seed {seed}: timed out")),
         }
     }
-    assert!(failures.is_empty(), "{} failed (replay with DC_SIM_SEED=<seed>):\n{}", failures.len(), failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "{} failed (replay with DC_SIM_SEED=<seed>):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }

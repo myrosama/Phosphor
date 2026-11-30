@@ -706,6 +706,12 @@ The core reserves these so adding them never changes the core:
 | 15 | worker CPU per first-sync page; D1 rows read for 50,000 items | first sync within the free plan |
 | 16 | long-run growth of the chat's bytes | undeletable copies |
 
+**Added 2026-11-30 (K1 Gate 3):** `deleteMessages` with several ids, all
+older than 48 h — does it answer `true` while deleting nothing? (Our
+supergroup: one id gives `400 message can't be deleted`, RESEARCH §17.)
+Test messages 15446 and 15447 were kept on 2026-11-30 07:51 UTC for it (due
+after 2026-12-02 08:00 UTC, together with test 2's 1-week re-check).
+
 ## 13. Build order
 
 Each step goes through the four gates (GATES.md), with records written the

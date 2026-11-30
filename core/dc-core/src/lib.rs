@@ -4,10 +4,10 @@
 pub mod chunk_plan;
 mod core;
 pub mod crypto;
-pub mod format;
 mod disk_cache;
 pub mod env;
 mod error;
+pub mod format;
 pub mod http;
 pub mod logging;
 pub mod media_server;

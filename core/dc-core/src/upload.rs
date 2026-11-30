@@ -266,6 +266,10 @@ impl Core {
             // Never a plaintext upload into a library meant to be encrypted.
             return Err(release(CoreError::NotProvisioned));
         }
+        if size == 0 && encryption.key.is_none() {
+            // Telegram refuses an empty document (measured 2026-11-30); encrypted, it is 28 bytes. v2 always has a header.
+            return Err(release(CoreError::Corrupt("the file is empty".to_owned())));
+        }
         let fingerprint = encryption.key.as_ref().map(|k| k.fingerprint());
         if journal.checksum != checksum || journal.key != fingerprint {
             // Another file or another key: what was sent cannot be used —

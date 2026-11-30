@@ -63,18 +63,35 @@ impl Telegram {
     /// One send every `every`, bursts of `burst` (`Limits::send_every`, `send_burst`).
     pub fn paced(mut self, every: Duration, burst: f64) -> Self {
         self.pacing = (every, burst);
-        self.pacer = SendPacer::with(false, every, burst);
+        let recent = self.sent_mark.as_deref().is_some_and(sent_recently);
+        self.pacer = SendPacer::with(recent, every, burst);
+        self.restore_pause();
         self
     }
 
     /// Remembers sends in `mark`; one within the last minute (an earlier run
-    /// of the app) means starting without a burst.
+    /// of the app) means starting without a burst, and a pause Telegram asked
+    /// for still holds after a restart.
     pub fn remembering(mut self, mark: std::path::PathBuf) -> Self {
         if sent_recently(&mark) {
             self.pacer = SendPacer::with(true, self.pacing.0, self.pacing.1);
         }
         self.sent_mark = Some(mark);
+        self.restore_pause();
         self
+    }
+
+    fn restore_pause(&self) {
+        let Some(mark) = &self.sent_mark else { return };
+        let until = std::fs::read_to_string(mark.with_extension("pause"))
+            .ok()
+            .and_then(|t| t.trim().parse::<u64>().ok());
+        if let Some(left) = until
+            .map(|u| u.saturating_sub(unix_now()))
+            .filter(|s| *s > 0)
+        {
+            self.pacer.pause_for(Duration::from_secs(left));
+        }
     }
 
     fn method_url(&self, method: &str) -> String {
@@ -278,6 +295,11 @@ impl Telegram {
         if let Err(CoreError::RateLimited { retry_after }) = result {
             log::warn!("rate limited: sends paused {retry_after} s");
             self.pacer.pause_for(Duration::from_secs(*retry_after));
+            // a restart inside the pause must not send either (the simulation caught it, K1 Gate 3)
+            if let Some(mark) = &self.sent_mark {
+                let until = unix_now().saturating_add((*retry_after).min(MAX_PAUSE_SECS));
+                let _ = std::fs::write(mark.with_extension("pause"), until.to_string());
+            }
         }
     }
 
@@ -477,8 +499,8 @@ fn judge<T: DeserializeOwned>(
 /// chat is a supergroup; 1 per 3 s drew a refusal after 40 sends, Task 1.8;
 /// 1 per 3.5 s ran 10 minutes clean, Task 1.9) — and a full stop after
 /// Telegram says `retry_after`.
-const SEND_EVERY: Duration = Duration::from_millis(3500);
-const SEND_BURST: f64 = 2.0;
+pub(crate) const SEND_EVERY: Duration = Duration::from_millis(3500);
+pub(crate) const SEND_BURST: f64 = 2.0;
 
 pub(crate) struct SendPacer {
     state: Mutex<(TokenBucket, Option<Instant>)>,
@@ -708,6 +730,44 @@ mod tests {
         let start = tokio::time::Instant::now();
         tg.pacer.acquire().await;
         assert_eq!(start.elapsed(), std::time::Duration::from_millis(3500));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pause_telegram_asked_for_holds_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("sent");
+        std::fs::write(mark.with_extension("pause"), (unix_now() + 30).to_string()).unwrap();
+        let tg = Telegram::new(
+            crate::http::client().unwrap(),
+            "http://127.0.0.1:9".to_owned(),
+            Secret::new(TOKEN.to_owned()),
+            "-1".to_owned(),
+        )
+        .unwrap()
+        .remembering(mark.clone());
+        let start = tokio::time::Instant::now();
+        tg.pacer.acquire().await;
+        assert!(
+            start.elapsed() >= std::time::Duration::from_secs(29),
+            "{:?}",
+            start.elapsed()
+        );
+        std::fs::write(mark.with_extension("pause"), (unix_now() - 5).to_string()).unwrap();
+        let after = Telegram::new(
+            crate::http::client().unwrap(),
+            "http://127.0.0.1:9".to_owned(),
+            Secret::new(TOKEN.to_owned()),
+            "-1".to_owned(),
+        )
+        .unwrap()
+        .remembering(mark);
+        let start = tokio::time::Instant::now();
+        after.pacer.acquire().await;
+        assert_eq!(
+            start.elapsed(),
+            std::time::Duration::ZERO,
+            "a pause that ended holds nothing"
+        );
     }
 
     #[tokio::test]

@@ -47,6 +47,8 @@ pub struct Stats {
     pub deletes: usize,
     pub deletes_refused: usize,
     pub creates: usize,
+    /// Sends that arrived while a `retry_after` this fake gave was still running: the core ignored the pause.
+    pub sends_in_pause: usize,
 }
 
 struct Message {
@@ -70,6 +72,7 @@ struct State {
     messages: BTreeMap<i64, Message>,
     next_message: i64,
     sends_window: VecDeque<Instant>,
+    paused_until: Option<Instant>,
     assets: Vec<Asset>,
     stats: Stats,
 }
@@ -110,16 +113,20 @@ impl Fake {
             messages: BTreeMap::new(),
             next_message: 1,
             sends_window: VecDeque::new(),
+            paused_until: None,
             assets: Vec::new(),
             stats: Stats::default(),
         }));
         let shared = state.clone();
         let server = tokio::spawn(async move {
             loop {
-                let Ok((stream, _)) = listener.accept().await else { continue };
+                let Ok((stream, _)) = listener.accept().await else {
+                    continue;
+                };
                 let state = shared.clone();
                 tokio::spawn(async move {
-                    let service = hyper::service::service_fn(move |request| handle(state.clone(), request));
+                    let service =
+                        hyper::service::service_fn(move |request| handle(state.clone(), request));
                     let _ = hyper::server::conn::http1::Builder::new()
                         .serve_connection(TokioIo::new(stream), service)
                         .await;
@@ -140,7 +147,10 @@ impl Fake {
 
     pub fn snapshot(&self) -> Snapshot {
         let s = self.state.lock().unwrap();
-        let mut snap = Snapshot { stats: s.stats.clone(), ..Snapshot::default() };
+        let mut snap = Snapshot {
+            stats: s.stats.clone(),
+            ..Snapshot::default()
+        };
         for a in &s.assets {
             snap.assets.insert(a.id.clone(), a.fields.clone());
         }
@@ -178,7 +188,10 @@ fn tg_error(code: u16, description: &str) -> Reply {
 
 /// The answer never arrives: the connection drops after the work was done.
 fn lost() -> Reply {
-    Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "simulated: answer lost"))
+    Err(std::io::Error::new(
+        std::io::ErrorKind::ConnectionReset,
+        "simulated: answer lost",
+    ))
 }
 
 async fn handle(state: Arc<Mutex<State>>, request: Request<Incoming>) -> Reply {
@@ -191,8 +204,18 @@ async fn handle(state: Arc<Mutex<State>>, request: Request<Incoming>) -> Reply {
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_owned();
-    let range = request.headers().get("range").and_then(|v| v.to_str().ok()).map(str::to_owned);
-    let body = request.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default();
+    let range = request
+        .headers()
+        .get("range")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    // a body that never arrived whole (the client died mid-request) is refused, never read as empty
+    let Ok(body) = request.into_body().collect().await.map(|b| b.to_bytes()) else {
+        return reply(
+            StatusCode::BAD_REQUEST,
+            json!({"message": "incomplete request"}),
+        );
+    };
     let mut s = state.lock().unwrap();
 
     let bot = format!("/bot{BOT_TOKEN}/");
@@ -209,21 +232,30 @@ async fn handle(state: Arc<Mutex<State>>, request: Request<Incoming>) -> Reply {
 impl State {
     fn bot(&mut self, method: &str, query: &str, content_type: &str, body: &[u8]) -> Reply {
         match method {
-            "sendDocument" | "sendMediaGroup" | "sendPhoto" => self.send(method, content_type, body),
+            "sendDocument" | "sendMediaGroup" | "sendPhoto" => {
+                self.send(method, content_type, body)
+            }
             "getFile" => {
                 self.stats.get_files += 1;
                 let id = query_value(query, "file_id").unwrap_or_default();
                 match self.files.get(&id) {
                     None => tg_error(400, "Bad Request: invalid file_id"),
-                    Some(b) if b.len() > DOWNLOAD_MAX_BYTES => tg_error(400, "Bad Request: file is too big"),
-                    Some(b) => ok(json!({"file_id": id, "file_size": b.len(), "file_path": format!("documents/{id}")})),
+                    Some(b) if b.len() > DOWNLOAD_MAX_BYTES => {
+                        tg_error(400, "Bad Request: file is too big")
+                    }
+                    Some(b) => ok(
+                        json!({"file_id": id, "file_size": b.len(), "file_path": format!("documents/{id}")}),
+                    ),
                 }
             }
             "deleteMessage" | "deleteMessages" => {
                 let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
                 let ids: Vec<i64> = match method {
                     "deleteMessage" => v["message_id"].as_i64().into_iter().collect(),
-                    _ => v["message_ids"].as_array().map(|a| a.iter().filter_map(Value::as_i64).collect()).unwrap_or_default(),
+                    _ => v["message_ids"]
+                        .as_array()
+                        .map(|a| a.iter().filter_map(Value::as_i64).collect())
+                        .unwrap_or_default(),
                 };
                 if ids.is_empty() || ids.len() > 100 {
                     return tg_error(400, "Bad Request: message identifiers are invalid");
@@ -259,14 +291,29 @@ impl State {
     fn send(&mut self, method: &str, content_type: &str, body: &[u8]) -> Reply {
         if let Some(limit) = self.faults.sends_per_minute {
             let now = Instant::now();
-            while self.sends_window.front().is_some_and(|t| now.duration_since(*t) > Duration::from_secs(60)) {
+            if self.paused_until.is_some_and(|until| now < until) {
+                self.stats.sends_in_pause += 1;
+            }
+            while self
+                .sends_window
+                .front()
+                .is_some_and(|t| now.duration_since(*t) > Duration::from_secs(60))
+            {
                 self.sends_window.pop_front();
             }
             if self.sends_window.len() >= limit {
                 self.stats.refused_429 += 1;
                 // as Telegram does: how long until the oldest send leaves the minute
-                let age = self.sends_window.front().map_or(Duration::ZERO, |t| now.duration_since(*t));
-                let wait = Duration::from_secs(60).saturating_sub(age).as_secs().max(1);
+                let age = self
+                    .sends_window
+                    .front()
+                    .map_or(Duration::ZERO, |t| now.duration_since(*t));
+                let wait = Duration::from_secs(60)
+                    .saturating_sub(age)
+                    .as_secs_f64()
+                    .ceil()
+                    .max(1.0) as u64;
+                self.paused_until = Some(now + Duration::from_secs(wait));
                 return reply(
                     StatusCode::TOO_MANY_REQUESTS,
                     json!({"ok": false, "error_code": 429, "description": format!("Too Many Requests: retry after {wait}"), "parameters": {"retry_after": wait}}),
@@ -276,24 +323,41 @@ impl State {
         }
         let parts = multipart(content_type, body);
         let documents: Vec<Bytes> = if method == "sendDocument" || method == "sendPhoto" {
-            let field = if method == "sendPhoto" { "photo" } else { "document" };
-            parts.iter().filter(|p| p.name == field).map(|p| p.data.clone()).collect()
+            let field = if method == "sendPhoto" {
+                "photo"
+            } else {
+                "document"
+            };
+            parts
+                .iter()
+                .filter(|p| p.name == field)
+                .map(|p| p.data.clone())
+                .collect()
         } else {
             let media: Value = parts
                 .iter()
                 .find(|p| p.name == "media")
                 .and_then(|p| serde_json::from_slice(&p.data).ok())
                 .unwrap_or(Value::Null);
-            let Some(items) = media.as_array() else { return tg_error(400, "Bad Request: media is invalid") };
+            let Some(items) = media.as_array() else {
+                return tg_error(400, "Bad Request: media is invalid");
+            };
             if !(2..=10).contains(&items.len()) {
                 return tg_error(400, "Bad Request: wrong number of media in the album");
             }
             let mut docs = Vec::new();
             for item in items {
                 if item["type"] != "document" {
-                    return tg_error(400, "Bad Request: documents can only be grouped with documents");
+                    return tg_error(
+                        400,
+                        "Bad Request: documents can only be grouped with documents",
+                    );
                 }
-                let name = item["media"].as_str().unwrap_or_default().trim_start_matches("attach://").to_owned();
+                let name = item["media"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .trim_start_matches("attach://")
+                    .to_owned();
                 match parts.iter().find(|p| p.name == name) {
                     Some(p) => docs.push(p.data.clone()),
                     None => return tg_error(400, "Bad Request: attached file not found"),
@@ -303,6 +367,10 @@ impl State {
         };
         if documents.is_empty() {
             return tg_error(400, "Bad Request: there is no document in the request");
+        }
+        // measured 2026-11-30
+        if documents.iter().any(Bytes::is_empty) {
+            return tg_error(400, "Bad Request: file must be non-empty");
         }
         if documents.iter().map(Bytes::len).sum::<usize>() > ALBUM_MAX_BYTES {
             return Ok(Response::builder()
@@ -327,27 +395,55 @@ impl State {
                 json!({"message_id": n, "date": self.now_unix, "document": file})
             });
             self.files.insert(file_id.clone(), data);
-            self.messages.insert(n, Message { file_id, sent_at: self.now_unix, deleted: false });
+            self.messages.insert(
+                n,
+                Message {
+                    file_id,
+                    sent_at: self.now_unix,
+                    deleted: false,
+                },
+            );
         }
         if self.rng.chance(self.faults.drop_after_send) {
             self.stats.dropped_answers += 1;
             return lost();
         }
-        if method == "sendMediaGroup" { ok(Value::Array(messages)) } else { ok(messages.remove(0)) }
+        if method == "sendMediaGroup" {
+            ok(Value::Array(messages))
+        } else {
+            ok(messages.remove(0))
+        }
     }
 
     fn download(&mut self, path: &str, range: Option<&str>) -> Reply {
         self.stats.downloads += 1;
         let id = path.trim_start_matches("documents/");
         let Some(data) = self.files.get(id).cloned() else {
-            return Ok(Response::builder().status(StatusCode::NOT_FOUND).body(Full::new(Bytes::new())).unwrap());
+            return Ok(Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .body(Full::new(Bytes::new()))
+                .unwrap());
         };
         let len = data.len();
         let Some(spec) = range.and_then(|r| r.strip_prefix("bytes=")) else {
-            return Ok(Response::builder().status(StatusCode::OK).header("content-length", len).body(Full::new(data)).unwrap());
+            return Ok(Response::builder()
+                .status(StatusCode::OK)
+                .header("content-length", len)
+                .body(Full::new(data))
+                .unwrap());
         };
         let (a, b) = spec.split_once('-').unwrap_or((spec, ""));
-        let (start, end) = match (a.parse::<usize>().ok(), b.parse::<usize>().ok()) {
+        let (first, last) = (a.parse::<usize>().ok(), b.parse::<usize>().ok());
+        if let (Some(f), Some(l)) = (first, last)
+            && l < f
+        {
+            // RFC 9110: an invalid range is ignored — the whole file
+            return Ok(Response::builder()
+                .status(StatusCode::OK)
+                .body(Full::new(data))
+                .unwrap());
+        }
+        let (start, end) = match (first, last) {
             (Some(s), Some(e)) => (s, e.min(len.saturating_sub(1))),
             (Some(s), None) => (s, len.saturating_sub(1)),
             (None, Some(n)) => (len.saturating_sub(n), len.saturating_sub(1)),
@@ -373,9 +469,10 @@ impl State {
                 StatusCode::OK,
                 json!({"accessToken": "sim-token", "userId": "sim-user", "name": "Sim", "workerUrl": null}),
             ),
-            ("GET", "/api/server/telegram-config") => {
-                reply(StatusCode::OK, json!({"botToken": BOT_TOKEN, "channelId": "-100100"}))
-            }
+            ("GET", "/api/server/telegram-config") => reply(
+                StatusCode::OK,
+                json!({"botToken": BOT_TOKEN, "channelId": "-100100"}),
+            ),
             ("GET", "/api/server/zke-config") => reply(
                 StatusCode::OK,
                 if self.faults.encrypted {
@@ -417,8 +514,15 @@ impl State {
                 let id = match self.assets.iter().find(|a| same(a)) {
                     Some(a) => a.id.clone(),
                     None => {
-                        let id = format!("{:08x}-{:08x}", self.assets.len() + 1, self.rng.next_u64() as u32);
-                        self.assets.push(Asset { id: id.clone(), fields });
+                        let id = format!(
+                            "{:08x}-{:08x}",
+                            self.assets.len() + 1,
+                            self.rng.next_u64() as u32
+                        );
+                        self.assets.push(Asset {
+                            id: id.clone(),
+                            fields,
+                        });
                         id
                     }
                 };
@@ -429,13 +533,18 @@ impl State {
                 reply(StatusCode::CREATED, json!({"id": id, "status": "created"}))
             }
             ("GET", p) if p.starts_with("/api/assets/") && p.ends_with("/dc-manifest") => {
-                let id = p.trim_start_matches("/api/assets/").trim_end_matches("/dc-manifest");
+                let id = p
+                    .trim_start_matches("/api/assets/")
+                    .trim_end_matches("/dc-manifest");
                 let Some(a) = self.assets.iter().find(|a| a.id == id) else {
                     return reply(StatusCode::NOT_FOUND, json!({"message": "Not found"}));
                 };
                 reply(StatusCode::OK, manifest(&a.fields))
             }
-            _ => reply(StatusCode::NOT_FOUND, json!({"message": format!("Cannot {method} {path}")})),
+            _ => reply(
+                StatusCode::NOT_FOUND,
+                json!({"message": format!("Cannot {method} {path}")}),
+            ),
         }
     }
 }
@@ -451,7 +560,10 @@ fn manifest(f: &HashMap<String, String>) -> Value {
         .filter(|c| c["file_id"].is_string())
         .map(|c| json!({"index": c["index"].as_u64().unwrap_or(0), "file_id": c["file_id"]}))
         .collect();
-    let mime = f.get("mimeType").cloned().unwrap_or_else(|| "application/octet-stream".to_owned());
+    let mime = f
+        .get("mimeType")
+        .cloned()
+        .unwrap_or_else(|| "application/octet-stream".to_owned());
     json!({
         "thumbId": get("telegramThumbId"),
         "previewId": get("telegramPreviewId"),
@@ -497,7 +609,9 @@ struct Part {
 
 /// A small `multipart/form-data` reader: enough for what the core sends.
 fn multipart(content_type: &str, body: &[u8]) -> Vec<Part> {
-    let Some(boundary) = content_type.split("boundary=").nth(1) else { return Vec::new() };
+    let Some(boundary) = content_type.split("boundary=").nth(1) else {
+        return Vec::new();
+    };
     let delimiter = format!("--{}", boundary.trim_matches('"'));
     let d = delimiter.as_bytes();
     let mut starts = Vec::new();
@@ -514,15 +628,24 @@ fn multipart(content_type: &str, body: &[u8]) -> Vec<Part> {
     for w in starts.windows(2) {
         let seg = &body[w[0] + d.len()..w[1]];
         let seg = seg.strip_prefix(b"\r\n").unwrap_or(seg);
-        let Some(split) = seg.windows(4).position(|x| x == b"\r\n\r\n") else { continue };
+        let Some(split) = seg.windows(4).position(|x| x == b"\r\n\r\n") else {
+            continue;
+        };
         let head = String::from_utf8_lossy(&seg[..split]);
         let data = &seg[split + 4..];
         let data = data.strip_suffix(b"\r\n").unwrap_or(data);
         let name = head
             .split(';')
-            .find_map(|p| p.trim().strip_prefix("name=").map(|n| n.trim_matches('"').to_owned()))
+            .find_map(|p| {
+                p.trim()
+                    .strip_prefix("name=")
+                    .map(|n| n.trim_matches('"').to_owned())
+            })
             .unwrap_or_default();
-        parts.push(Part { name, data: Bytes::copy_from_slice(data) });
+        parts.push(Part {
+            name,
+            data: Bytes::copy_from_slice(data),
+        });
     }
     parts
 }
@@ -543,6 +666,9 @@ mod tests {
 
     #[test]
     fn decodes_query_values() {
-        assert_eq!(query_value("a=1&file_id=AB%2DC", "file_id").as_deref(), Some("AB-C"));
+        assert_eq!(
+            query_value("a=1&file_id=AB%2DC", "file_id").as_deref(),
+            Some("AB-C")
+        );
     }
 }

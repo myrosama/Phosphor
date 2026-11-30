@@ -46,6 +46,8 @@ jobs:
       # --workspace: since P0 task 0.4 the plugin's binding crate is a member too.
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # the test-only `sim` seam runs in its own process (it sets the clock and generator process-wide)
+      - run: cargo test -p dc-core --features sim --test sim_env --locked
       # Rust → JavaScript: the production crypto.js must decrypt what the core
       # encrypted (the other direction is in the unit tests' vectors).
       - uses: actions/setup-node@v4
