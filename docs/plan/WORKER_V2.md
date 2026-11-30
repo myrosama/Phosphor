@@ -93,6 +93,12 @@ devices feed `/changes` too, so **the counter is `library.rev`** **[agree]**:
   is one batch, one rev);
 - a batch is one transaction, so two batches never share a rev; rows written
   together share one, and the cursor stays `(rev, id)`;
+- **the cursor must be a row value:** `WHERE (rev, id) > (?, ?) ORDER BY rev, id
+  LIMIT ?` over an index on `(rev, id)`. The form in my 2026-11-20 answer,
+  `rev > ? OR (rev = ? AND id > ?)`, cannot seek the index: measured on 50,000
+  rows it reads 25,500 rows a page and 1,275,000 for one first sync (a quarter
+  of the free day), growing with the square of the library; the row value reads
+  1,000 a page, 50,049 in all (live test 15, below);
 - every v1 write path (uploads, favourites, edits, deletes) bumps it the same
   way, so `/changes` sees the website's changes too.
 
@@ -159,9 +165,9 @@ the worker never sees the master key unwrapped.
 
 | # | How | Needs |
 |---|---|---|
-| 9 | a scratch D1 database: a guard insert failing mid-batch rolls back what came before; `meta.changes` on a zero-match update; a 1.9 MB row; Time Travel shows a deleted row | the operator's OK to create a scratch database |
+| 9 | a scratch D1 database: a guard insert failing mid-batch rolls back what came before; `meta.changes` on a zero-match update; a 1.9 MB row; Time Travel shows a deleted row | **local simulator done** (below); the real D1 waits for D1 Edit on wrangler's token (operator, 2026-11-30) |
 | 14 | a benchmark page decrypting 64 KiB blocks with WebCrypto inside a service worker | **Done on Linux 2026-11-30** (below); Safari on the Mac |
-| 15 | 50,000 synthetic rows; time and rows read for the first-sync pages | locally with `wrangler dev`, then a scratch worker (the operator's OK) |
+| 15 | 50,000 synthetic rows; time and rows read for the first-sync pages | **local simulator done** (below); the real D1 at 5,000 rows to stay well inside the account's daily write limit |
 
 ### Live test 14 results (Linux, 2026-11-30)
 
@@ -178,4 +184,34 @@ Telegram delivers about 1 MB a second per ranged read (RESEARCH §16), so
 per-block decryption in the website's service worker costs well under 1 % of
 the time a block takes to arrive. R-5 holds for Chrome and Firefox; Safari is
 the Mac's to measure.
+
+### Live tests 9 and 15 on the local D1 simulator (Linux, 2026-11-30)
+
+`wrangler dev --local` (Miniflare's SQLite), a throwaway worker, synthetic rows
+only. **Indicative:** the real D1 repeats them before anything is built on them.
+
+**Test 9:**
+- A `guard` insert whose `COUNT(*)` is 0 throws `CHECK constraint failed` and
+  **the whole batch rolls back**, including the insert before it (0 rows left).
+- An `UPDATE` that matches nothing inside a batch gives `meta.changes = 0`, and
+  the batch carries on; a passing guard (`COUNT = 1`) inserts fine.
+- **Row size: not answerable locally**, because the simulator stored 2.1 MB.
+  The real D1 documents a 2 MB limit.
+
+**Test 15**, with 50,000 rows of a v2-like shape, ~515 bytes of JSON each:
+
+| Cursor | Rows read for the whole first sync | Per 1,000-row page |
+|---|---|---|
+| `rev > ? OR (rev = ? AND id > ?)` | 1,275,000 | 25,500 on average, growing |
+| `(rev, id) > (?, ?)` | **50,049** | **1,000** |
+
+- A page is ~515 KB of JSON; 50 pages to sync 50,000 items.
+- **Writes:** each row cost **3 rows written** (the table, its primary key and
+  the `(rev, id)` index), so seeding 50,000 rows wrote 150,000, past the free
+  plan's 100,000 a day. Every index on `photos` adds a row written per insert
+  or update; at today's v1 indexes a new photo costs more, so the uploads'
+  daily budget (CORE_PLAN §6b step 5) must count indexes, and a library can
+  never be rebuilt in one day on the free plan.
+- CPU per page needs the real worker (`wrangler tail` reports it); the
+  simulator's timings are not comparable.
 
