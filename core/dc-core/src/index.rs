@@ -55,9 +55,13 @@ fn failed(e: rusqlite::Error) -> CoreError {
 impl Index {
     pub fn open(path: &Path) -> Result<Self, CoreError> {
         let conn = Connection::open(path).map_err(failed)?;
-        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
+        )
+        .map_err(failed)?;
+        let version: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(failed)?;
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).map_err(failed)?;
         match version {
             0 => conn
                 .execute_batch(&format!(
@@ -98,24 +102,34 @@ impl Index {
                 )));
             }
         }
-        Ok(Self { conn: Mutex::new(conn) })
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
     }
 
     fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
-        self.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        self.conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     pub fn set_months(&self, months: &[Month]) -> Result<(), CoreError> {
         let mut conn = self.conn();
         let tx = conn.transaction().map_err(failed)?;
-        let keep: std::collections::HashSet<&str> = months.iter().map(|m| m.bucket.as_str()).collect();
+        let keep: std::collections::HashSet<&str> =
+            months.iter().map(|m| m.bucket.as_str()).collect();
         let stored: Vec<String> = {
             let mut q = tx.prepare("SELECT bucket FROM months").map_err(failed)?;
-            q.query_map([], |r| r.get(0)).map_err(failed)?.collect::<Result<_, _>>().map_err(failed)?
+            q.query_map([], |r| r.get(0))
+                .map_err(failed)?
+                .collect::<Result<_, _>>()
+                .map_err(failed)?
         };
         for gone in stored.iter().filter(|b| !keep.contains(b.as_str())) {
-            tx.execute("DELETE FROM assets WHERE month = ?1", [gone]).map_err(failed)?;
-            tx.execute("DELETE FROM months WHERE bucket = ?1", [gone]).map_err(failed)?;
+            tx.execute("DELETE FROM assets WHERE month = ?1", [gone])
+                .map_err(failed)?;
+            tx.execute("DELETE FROM months WHERE bucket = ?1", [gone])
+                .map_err(failed)?;
         }
         for m in months {
             tx.execute(
@@ -129,11 +143,18 @@ impl Index {
 
     pub fn months(&self) -> Result<Vec<Month>, CoreError> {
         let conn = self.conn();
-        let mut q = conn.prepare("SELECT bucket, count FROM months ORDER BY bucket DESC").map_err(failed)?;
-        q.query_map([], |r| Ok(Month { bucket: r.get(0)?, count: r.get(1)? }))
-            .map_err(failed)?
-            .collect::<Result<_, _>>()
-            .map_err(failed)
+        let mut q = conn
+            .prepare("SELECT bucket, count FROM months ORDER BY bucket DESC")
+            .map_err(failed)?;
+        q.query_map([], |r| {
+            Ok(Month {
+                bucket: r.get(0)?,
+                count: r.get(1)?,
+            })
+        })
+        .map_err(failed)?
+        .collect::<Result<_, _>>()
+        .map_err(failed)
     }
 
     pub fn replace_month(&self, bucket: &str, rows: &[Row]) -> Result<(), CoreError> {
@@ -141,15 +162,23 @@ impl Index {
         let tx = conn.transaction().map_err(failed)?;
         let listed: std::collections::HashSet<&str> = rows.iter().map(|r| r.id.as_str()).collect();
         let stored: Vec<String> = {
-            let mut q = tx.prepare("SELECT id FROM assets WHERE month = ?1").map_err(failed)?;
-            q.query_map([bucket], |r| r.get(0)).map_err(failed)?.collect::<Result<_, _>>().map_err(failed)?
+            let mut q = tx
+                .prepare("SELECT id FROM assets WHERE month = ?1")
+                .map_err(failed)?;
+            q.query_map([bucket], |r| r.get(0))
+                .map_err(failed)?
+                .collect::<Result<_, _>>()
+                .map_err(failed)?
         };
         for gone in stored.iter().filter(|id| !listed.contains(id.as_str())) {
-            tx.execute("DELETE FROM assets WHERE id = ?1", [gone]).map_err(failed)?;
+            tx.execute("DELETE FROM assets WHERE id = ?1", [gone])
+                .map_err(failed)?;
         }
-        tx.execute("UPDATE months SET loaded = 1 WHERE bucket = ?1", [bucket]).map_err(failed)?;
+        tx.execute("UPDATE months SET loaded = 1 WHERE bucket = ?1", [bucket])
+            .map_err(failed)?;
         for (pos, r) in rows.iter().enumerate() {
-            let pos = i64::try_from(pos).map_err(|_| CoreError::Internal("a month too large".to_owned()))?;
+            let pos = i64::try_from(pos)
+                .map_err(|_| CoreError::Internal("a month too large".to_owned()))?;
             // only the grid's columns: `extension` and the stored manifests are never touched by a sync
             tx.execute(
                 "INSERT INTO assets (id, month, pos, is_image, is_favorite, file_created_at, local_offset_hours, ratio,
@@ -209,7 +238,11 @@ impl Index {
     pub fn month_state(&self, bucket: &str) -> Result<(bool, u32), CoreError> {
         let conn = self.conn();
         let loaded: bool = conn
-            .query_row("SELECT loaded FROM months WHERE bucket = ?1", [bucket], |r| r.get(0))
+            .query_row(
+                "SELECT loaded FROM months WHERE bucket = ?1",
+                [bucket],
+                |r| r.get(0),
+            )
             .optional()
             .map_err(failed)?
             .unwrap_or(false);
@@ -224,7 +257,10 @@ impl Index {
     }
 
     pub fn meta(&self, key: &str) -> Result<Option<String>, CoreError> {
-        self.conn().query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)).optional().map_err(failed)
+        self.conn()
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()
+            .map_err(failed)
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> Result<(), CoreError> {
@@ -239,14 +275,19 @@ impl Index {
 
     pub fn manifest(&self, id: &str) -> Result<Option<String>, CoreError> {
         self.conn()
-            .query_row("SELECT json FROM manifests WHERE id = ?1", [id], |r| r.get(0))
+            .query_row("SELECT json FROM manifests WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
             .optional()
             .map_err(failed)
     }
 
     /// Forgets a stored manifest the storage no longer agrees with (the asset's files changed).
     pub fn forget_manifest(&self, id: &str) -> Result<(), CoreError> {
-        self.conn().execute("DELETE FROM manifests WHERE id = ?1", [id]).map(|_| ()).map_err(failed)
+        self.conn()
+            .execute("DELETE FROM manifests WHERE id = ?1", [id])
+            .map(|_| ())
+            .map_err(failed)
     }
 
     pub fn set_manifest(&self, id: &str, json: &str) -> Result<(), CoreError> {
@@ -265,7 +306,12 @@ mod tests {
     use super::*;
 
     fn row(id: &str, created: &str) -> Row {
-        Row { id: id.to_owned(), is_image: true, file_created_at: created.to_owned(), ..Row::default() }
+        Row {
+            id: id.to_owned(),
+            is_image: true,
+            file_created_at: created.to_owned(),
+            ..Row::default()
+        }
     }
 
     fn open(dir: &tempfile::TempDir) -> Index {
@@ -280,7 +326,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let index = open(&dir);
         assert!(index.months().unwrap().is_empty());
-        let version: i64 = index.conn.lock().unwrap().query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        let version: i64 = index
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(version, SCHEMA);
     }
 
@@ -288,8 +339,31 @@ mod tests {
     fn months_come_back_newest_first_with_their_counts() {
         let dir = tempfile::tempdir().unwrap();
         let index = open(&dir);
-        index.set_months(&[Month { bucket: JUL.into(), count: 3 }, Month { bucket: AUG.into(), count: 5 }]).unwrap();
-        assert_eq!(index.months().unwrap(), vec![Month { bucket: AUG.into(), count: 5 }, Month { bucket: JUL.into(), count: 3 }]);
+        index
+            .set_months(&[
+                Month {
+                    bucket: JUL.into(),
+                    count: 3,
+                },
+                Month {
+                    bucket: AUG.into(),
+                    count: 5,
+                },
+            ])
+            .unwrap();
+        assert_eq!(
+            index.months().unwrap(),
+            vec![
+                Month {
+                    bucket: AUG.into(),
+                    count: 5
+                },
+                Month {
+                    bucket: JUL.into(),
+                    count: 3
+                }
+            ]
+        );
     }
 
     #[test]
@@ -313,8 +387,15 @@ mod tests {
             visibility: Some("archive".into()),
         };
         let bare = row("b", "2026-08-01T09:00:00.000");
-        index.set_months(&[Month { bucket: AUG.into(), count: 2 }]).unwrap();
-        index.replace_month(AUG, &[bare.clone(), full.clone()]).unwrap();
+        index
+            .set_months(&[Month {
+                bucket: AUG.into(),
+                count: 2,
+            }])
+            .unwrap();
+        index
+            .replace_month(AUG, &[bare.clone(), full.clone()])
+            .unwrap();
         assert_eq!(index.month(AUG).unwrap(), vec![bare, full]);
     }
 
@@ -322,8 +403,15 @@ mod tests {
     fn replacing_a_month_removes_what_the_worker_no_longer_lists() {
         let dir = tempfile::tempdir().unwrap();
         let index = open(&dir);
-        index.set_months(&[Month { bucket: AUG.into(), count: 2 }]).unwrap();
-        index.replace_month(AUG, &[row("a", "1"), row("b", "2")]).unwrap();
+        index
+            .set_months(&[Month {
+                bucket: AUG.into(),
+                count: 2,
+            }])
+            .unwrap();
+        index
+            .replace_month(AUG, &[row("a", "1"), row("b", "2")])
+            .unwrap();
         index.replace_month(AUG, &[row("b", "2")]).unwrap();
         assert_eq!(index.month(AUG).unwrap(), vec![row("b", "2")]);
     }
@@ -332,9 +420,25 @@ mod tests {
     fn a_month_the_worker_no_longer_lists_goes_with_its_rows() {
         let dir = tempfile::tempdir().unwrap();
         let index = open(&dir);
-        index.set_months(&[Month { bucket: AUG.into(), count: 1 }, Month { bucket: JUL.into(), count: 1 }]).unwrap();
+        index
+            .set_months(&[
+                Month {
+                    bucket: AUG.into(),
+                    count: 1,
+                },
+                Month {
+                    bucket: JUL.into(),
+                    count: 1,
+                },
+            ])
+            .unwrap();
         index.replace_month(JUL, &[row("j", "1")]).unwrap();
-        index.set_months(&[Month { bucket: AUG.into(), count: 1 }]).unwrap();
+        index
+            .set_months(&[Month {
+                bucket: AUG.into(),
+                count: 1,
+            }])
+            .unwrap();
         assert!(index.month(JUL).unwrap().is_empty());
         assert_eq!(index.months().unwrap().len(), 1);
     }
@@ -343,7 +447,18 @@ mod tests {
     fn a_redated_asset_moves_to_its_new_month() {
         let dir = tempfile::tempdir().unwrap();
         let index = open(&dir);
-        index.set_months(&[Month { bucket: AUG.into(), count: 1 }, Month { bucket: JUL.into(), count: 1 }]).unwrap();
+        index
+            .set_months(&[
+                Month {
+                    bucket: AUG.into(),
+                    count: 1,
+                },
+                Month {
+                    bucket: JUL.into(),
+                    count: 1,
+                },
+            ])
+            .unwrap();
         index.replace_month(AUG, &[row("a", "aug")]).unwrap();
         index.replace_month(JUL, &[row("a", "jul")]).unwrap();
         assert_eq!(index.month(JUL).unwrap(), vec![row("a", "jul")]);
@@ -354,15 +469,45 @@ mod tests {
     fn a_sync_never_touches_columns_it_does_not_set() {
         let dir = tempfile::tempdir().unwrap();
         let index = open(&dir);
-        index.set_months(&[Month { bucket: AUG.into(), count: 1 }]).unwrap();
+        index
+            .set_months(&[Month {
+                bucket: AUG.into(),
+                count: 1,
+            }])
+            .unwrap();
         index.replace_month(AUG, &[row("a", "1")]).unwrap();
-        index.conn.lock().unwrap().execute("UPDATE assets SET extension = '{\"future\":1}' WHERE id = 'a'", []).unwrap();
+        index
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE assets SET extension = '{\"future\":1}' WHERE id = 'a'",
+                [],
+            )
+            .unwrap();
         index.set_manifest("a", r#"{"thumbId":"t"}"#).unwrap();
-        index.replace_month(AUG, &[Row { is_favorite: true, ..row("a", "1") }]).unwrap();
-        let ext: String =
-            index.conn.lock().unwrap().query_row("SELECT extension FROM assets WHERE id = 'a'", [], |r| r.get(0)).unwrap();
+        index
+            .replace_month(
+                AUG,
+                &[Row {
+                    is_favorite: true,
+                    ..row("a", "1")
+                }],
+            )
+            .unwrap();
+        let ext: String = index
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT extension FROM assets WHERE id = 'a'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
         assert_eq!(ext, r#"{"future":1}"#);
-        assert_eq!(index.manifest("a").unwrap().as_deref(), Some(r#"{"thumbId":"t"}"#));
+        assert_eq!(
+            index.manifest("a").unwrap().as_deref(),
+            Some(r#"{"thumbId":"t"}"#)
+        );
         assert!(index.month(AUG).unwrap()[0].is_favorite);
     }
 
@@ -370,16 +515,41 @@ mod tests {
     fn a_month_is_loaded_once_its_rows_are_stored_and_counts_what_the_timeline_shows() {
         let dir = tempfile::tempdir().unwrap();
         let index = open(&dir);
-        index.set_months(&[Month { bucket: AUG.into(), count: 1 }]).unwrap();
+        index
+            .set_months(&[Month {
+                bucket: AUG.into(),
+                count: 1,
+            }])
+            .unwrap();
         assert_eq!(index.month_state(AUG).unwrap(), (false, 0));
-        let hidden = Row { visibility: Some("archive".into()), ..row("h", "2") };
-        let shown = Row { visibility: Some("timeline".into()), ..row("s", "3") };
-        index.replace_month(AUG, &[row("a", "1"), hidden, shown]).unwrap();
+        let hidden = Row {
+            visibility: Some("archive".into()),
+            ..row("h", "2")
+        };
+        let shown = Row {
+            visibility: Some("timeline".into()),
+            ..row("s", "3")
+        };
+        index
+            .replace_month(AUG, &[row("a", "1"), hidden, shown])
+            .unwrap();
         assert_eq!(index.month_state(AUG).unwrap(), (true, 2));
-        index.set_months(&[Month { bucket: AUG.into(), count: 5 }]).unwrap();
-        assert!(index.month_state(AUG).unwrap().0, "a new count keeps it loaded");
+        index
+            .set_months(&[Month {
+                bucket: AUG.into(),
+                count: 5,
+            }])
+            .unwrap();
+        assert!(
+            index.month_state(AUG).unwrap().0,
+            "a new count keeps it loaded"
+        );
         index.replace_month(AUG, &[]).unwrap();
-        assert_eq!(index.month_state(AUG).unwrap(), (true, 0), "an empty month is still loaded");
+        assert_eq!(
+            index.month_state(AUG).unwrap(),
+            (true, 0),
+            "an empty month is still loaded"
+        );
     }
 
     #[test]
@@ -407,14 +577,22 @@ mod tests {
         assert_eq!(open(&dir).manifest("x").unwrap(), None);
         open(&dir).set_manifest("x", "{}").unwrap();
         open(&dir).set_manifest("x", r#"{"v":2}"#).unwrap();
-        assert_eq!(open(&dir).manifest("x").unwrap().as_deref(), Some(r#"{"v":2}"#));
+        assert_eq!(
+            open(&dir).manifest("x").unwrap().as_deref(),
+            Some(r#"{"v":2}"#)
+        );
     }
 
     #[test]
     fn data_survives_a_restart() {
         let dir = tempfile::tempdir().unwrap();
         let index = open(&dir);
-        index.set_months(&[Month { bucket: AUG.into(), count: 1 }]).unwrap();
+        index
+            .set_months(&[Month {
+                bucket: AUG.into(),
+                count: 1,
+            }])
+            .unwrap();
         index.replace_month(AUG, &[row("a", "1")]).unwrap();
         drop(index);
         assert_eq!(open(&dir).month(AUG).unwrap(), vec![row("a", "1")]);
@@ -425,7 +603,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("index.sqlite");
         drop(Index::open(&path).unwrap());
-        Connection::open(&path).unwrap().execute_batch(&format!("PRAGMA user_version = {}", SCHEMA + 1)).unwrap();
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(&format!("PRAGMA user_version = {}", SCHEMA + 1))
+            .unwrap();
         assert!(Index::open(&path).is_err());
     }
 }

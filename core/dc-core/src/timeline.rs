@@ -17,7 +17,15 @@ pub fn parse_months(json: &[u8]) -> Option<Vec<Month>> {
         count: u32,
     }
     let months: Vec<Bucket> = serde_json::from_slice(json).ok()?;
-    Some(months.into_iter().map(|b| Month { bucket: b.time_bucket, count: b.count }).collect())
+    Some(
+        months
+            .into_iter()
+            .map(|b| Month {
+                bucket: b.time_bucket,
+                count: b.count,
+            })
+            .collect(),
+    )
 }
 
 /// `GET /api/timeline/bucket`: one month's columns as rows, in the order sent. `None` refuses the month.
@@ -42,7 +50,13 @@ pub fn parse_month(json: &[u8]) -> Option<Vec<Row>> {
     }
     let c: Columns = serde_json::from_slice(json).ok()?;
     let n = c.id.len();
-    let required = [c.is_image.len(), c.is_favorite.len(), c.file_created_at.len(), c.ratio.len(), c.live_photo_video_id.len()];
+    let required = [
+        c.is_image.len(),
+        c.is_favorite.len(),
+        c.file_created_at.len(),
+        c.ratio.len(),
+        c.live_photo_video_id.len(),
+    ];
     let optional = [
         c.local_offset_hours.as_ref().map(Vec::len),
         c.duration.as_ref().map(Vec::len),
@@ -56,7 +70,9 @@ pub fn parse_month(json: &[u8]) -> Option<Vec<Row>> {
     if required.iter().any(|&l| l != n) || optional.iter().flatten().any(|&l| l != n) {
         return None;
     }
-    let at = |col: &Option<Vec<Option<String>>>, i: usize| col.as_ref().and_then(|v| v.get(i).cloned().flatten());
+    let at = |col: &Option<Vec<Option<String>>>, i: usize| {
+        col.as_ref().and_then(|v| v.get(i).cloned().flatten())
+    };
     let mut rows = Vec::with_capacity(n);
     for (i, id) in c.id.iter().enumerate() {
         rows.push(Row {
@@ -64,9 +80,16 @@ pub fn parse_month(json: &[u8]) -> Option<Vec<Row>> {
             is_image: *c.is_image.get(i)?,
             is_favorite: *c.is_favorite.get(i)?,
             file_created_at: c.file_created_at.get(i)?.clone(),
-            local_offset_hours: c.local_offset_hours.as_ref().and_then(|v| v.get(i).copied().flatten()),
+            local_offset_hours: c
+                .local_offset_hours
+                .as_ref()
+                .and_then(|v| v.get(i).copied().flatten()),
             ratio: *c.ratio.get(i)?,
-            duration_ms: c.duration.as_ref().and_then(|v| v.get(i)).and_then(duration),
+            duration_ms: c
+                .duration
+                .as_ref()
+                .and_then(|v| v.get(i))
+                .and_then(duration),
             live_photo_video_id: c.live_photo_video_id.get(i)?.clone(),
             city: at(&c.city, i),
             country: at(&c.country, i),
@@ -97,7 +120,10 @@ fn parse_duration(s: &str) -> Option<i64> {
     if parts.len() == 1 {
         return s.parse().ok();
     }
-    let nums: Vec<f64> = parts.iter().map(|p| p.parse::<f64>().ok()).collect::<Option<_>>()?;
+    let nums: Vec<f64> = parts
+        .iter()
+        .map(|p| p.parse::<f64>().ok())
+        .collect::<Option<_>>()?;
     whole(nums.iter().fold(0.0, |acc, x| acc * 60.0 + x) * 1000.0)
 }
 
@@ -175,7 +201,13 @@ mod tests {
 
     #[test]
     fn a_column_of_another_length_refuses_the_month() {
-        for key in ["isImage", "isFavorite", "fileCreatedAt", "ratio", "livePhotoVideoId"] {
+        for key in [
+            "isImage",
+            "isFavorite",
+            "fileCreatedAt",
+            "ratio",
+            "livePhotoVideoId",
+        ] {
             let mut v = minimal(2);
             v[key].as_array_mut().unwrap().pop();
             assert_eq!(month(v), None, "{key}");
@@ -202,27 +234,65 @@ mod tests {
     #[test]
     fn durations_as_the_app_reads_them() {
         let mut v = minimal(9);
-        v["duration"] =
-            json!([5000, 5500.9, "5000", "0:00:05.500", "1:02:03.004", "-5", "abc", true, null]);
-        let got: Vec<Option<i64>> = month(v).unwrap().into_iter().map(|r| r.duration_ms).collect();
-        assert_eq!(got, vec![Some(5000), Some(5500), Some(5000), Some(5500), Some(3_723_004), None, None, None, None]);
+        v["duration"] = json!([
+            5000,
+            5500.9,
+            "5000",
+            "0:00:05.500",
+            "1:02:03.004",
+            "-5",
+            "abc",
+            true,
+            null
+        ]);
+        let got: Vec<Option<i64>> = month(v)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.duration_ms)
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                Some(5000),
+                Some(5500),
+                Some(5000),
+                Some(5500),
+                Some(3_723_004),
+                None,
+                None,
+                None,
+                None
+            ]
+        );
     }
 
     #[test]
     fn duration_text_edge_cases() {
         assert_eq!(parse_duration("+5"), Some(5));
-        assert_eq!(parse_duration("5.5"), None, "one part must be a whole number");
+        assert_eq!(
+            parse_duration("5.5"),
+            None,
+            "one part must be a whole number"
+        );
         assert_eq!(parse_duration("0::05"), None, "an empty part");
         assert_eq!(parse_duration("1:00"), Some(60_000));
         assert_eq!(parse_duration("inf:00"), None);
-        assert_eq!(parse_duration("99999999999999:00"), None, "past the app's bound");
+        assert_eq!(
+            parse_duration("99999999999999:00"),
+            None,
+            "past the app's bound"
+        );
     }
 
     #[test]
     fn huge_or_odd_numbers_are_no_duration() {
         let mut v = minimal(3);
         v["duration"] = json!([1e300, -2.5, 18446744073709551615u64]);
-        let got: Vec<Option<i64>> = month(v).unwrap().into_iter().map(|r| r.duration_ms).collect();
+        let got: Vec<Option<i64>> = month(v)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.duration_ms)
+            .collect();
         assert_eq!(got, vec![None, Some(-2), None]);
     }
 
@@ -232,8 +302,14 @@ mod tests {
         assert_eq!(
             got,
             Some(vec![
-                Month { bucket: "2026-08-01T00:00:00.000Z".into(), count: 827 },
-                Month { bucket: "2026-07-01".into(), count: 0 }
+                Month {
+                    bucket: "2026-08-01T00:00:00.000Z".into(),
+                    count: 827
+                },
+                Month {
+                    bucket: "2026-07-01".into(),
+                    count: 0
+                }
             ])
         );
         assert_eq!(parse_months(br#"[{"timeBucket":"x","count":-1}]"#), None);

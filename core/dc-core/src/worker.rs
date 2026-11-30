@@ -88,7 +88,11 @@ impl Worker {
 
     /// The timeline as the app shows it: the month list (`bucket` none) or one month's columns.
     pub async fn timeline(&self, bucket: Option<&str>) -> Result<serde_json::Value, CoreError> {
-        let mut query = vec![("visibility", "timeline"), ("withStacked", "true"), ("withPartners", "true")];
+        let mut query = vec![
+            ("visibility", "timeline"),
+            ("withStacked", "true"),
+            ("withPartners", "true"),
+        ];
         let path = match bucket {
             Some(b) => {
                 query.push(("timeBucket", b));
@@ -96,9 +100,17 @@ impl Worker {
             }
             None => "buckets",
         };
-        let url = reqwest::Url::parse_with_params(&format!("{}/api/timeline/{path}", self.session.worker_url), query)
-            .map_err(|_| CoreError::BadAddress)?;
-        let reply = self.http.get(url).bearer_auth(self.session.token.expose()).send().await?;
+        let url = reqwest::Url::parse_with_params(
+            &format!("{}/api/timeline/{path}", self.session.worker_url),
+            query,
+        )
+        .map_err(|_| CoreError::BadAddress)?;
+        let reply = self
+            .http
+            .get(url)
+            .bearer_auth(self.session.token.expose())
+            .send()
+            .await?;
         read_json(reply, TIMELINE_CAP).await
     }
 
