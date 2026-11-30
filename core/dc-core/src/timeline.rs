@@ -3,20 +3,96 @@
 //! whose length differs from `id`'s refuses the whole month (the previous rows stay); a duration may be a number or
 //! Immich's "H:MM:SS.mmm" text, and anything else is no duration rather than a lost month.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::index::{Month, Row};
+use crate::CoreError;
+use crate::index::{Index, Month, Row};
+use crate::worker::Worker;
+
+/// When the last sync fetched every month (UTC seconds), in the index's meta table.
+const FULL_SYNC: &str = "fullSyncAt";
+
+/// What a sync changed: the months whose rows were fetched again, and months the worker answered with columns
+/// that do not add up (their previous rows stay).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Synced {
+    pub fetched: Vec<String>,
+    pub refused: Vec<String>,
+}
+
+/// The app's rule (TimelineStore.reload): a month is fetched again when it was never stored, its count changed,
+/// the rows it holds do not match its count, it is one of the two newest, or once a day for all of them.
+pub async fn sync(
+    index: Arc<Index>,
+    worker: Arc<Worker>,
+    now_unix: u64,
+) -> Result<Synced, CoreError> {
+    let months = parse_months(worker.timeline(None).await?)
+        .ok_or_else(|| CoreError::Server("the timeline's month list is unreadable".to_owned()))?;
+    let before: HashMap<String, u32> = index
+        .months()?
+        .into_iter()
+        .map(|m| (m.bucket, m.count))
+        .collect();
+    index.set_months(&months)?;
+    let last_full = index
+        .meta(FULL_SYNC)?
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    let full = now_unix.saturating_sub(last_full) > 86_400;
+    let mut newest_first: Vec<&Month> = months.iter().collect();
+    newest_first.sort_by(|a, b| b.bucket.cmp(&a.bucket));
+    let mut due = Vec::new();
+    for (rank, m) in newest_first.iter().enumerate() {
+        let (loaded, shown) = index.month_state(&m.bucket)?;
+        if !loaded
+            || full
+            || rank < 2
+            || before.get(&m.bucket) != Some(&m.count)
+            || shown != m.count
+        {
+            due.push(m.bucket.clone());
+        }
+    }
+    let mut synced = Synced::default();
+    // six at a time, as the app's loadAll; newest first, so the top of the grid fills first
+    for batch in due.chunks(6) {
+        let mut set = tokio::task::JoinSet::new();
+        for bucket in batch {
+            let (worker, bucket) = (worker.clone(), bucket.clone());
+            set.spawn(async move { (worker.timeline(Some(&bucket)).await, bucket) });
+        }
+        while let Some(joined) = set.join_next().await {
+            let (answer, bucket) =
+                joined.map_err(|e| CoreError::Internal(format!("a sync task stopped: {e}")))?;
+            match parse_month(answer?) {
+                Some(rows) => {
+                    index.replace_month(&bucket, &rows)?;
+                    synced.fetched.push(bucket);
+                }
+                None => synced.refused.push(bucket),
+            }
+        }
+    }
+    if full && synced.refused.is_empty() {
+        index.set_meta(FULL_SYNC, &now_unix.to_string())?;
+    }
+    Ok(synced)
+}
 
 /// `GET /api/timeline/buckets`: the months and their counts. `None` when it is not that shape.
-pub fn parse_months(json: &[u8]) -> Option<Vec<Month>> {
+pub fn parse_months(json: Value) -> Option<Vec<Month>> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Bucket {
         time_bucket: String,
         count: u32,
     }
-    let months: Vec<Bucket> = serde_json::from_slice(json).ok()?;
+    let months: Vec<Bucket> = serde_json::from_value(json).ok()?;
     Some(
         months
             .into_iter()
@@ -29,7 +105,7 @@ pub fn parse_months(json: &[u8]) -> Option<Vec<Month>> {
 }
 
 /// `GET /api/timeline/bucket`: one month's columns as rows, in the order sent. `None` refuses the month.
-pub fn parse_month(json: &[u8]) -> Option<Vec<Row>> {
+pub fn parse_month(json: Value) -> Option<Vec<Row>> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Columns {
@@ -48,7 +124,7 @@ pub fn parse_month(json: &[u8]) -> Option<Vec<Row>> {
         owner_id: Option<Vec<String>>,
         visibility: Option<Vec<Option<String>>>,
     }
-    let c: Columns = serde_json::from_slice(json).ok()?;
+    let c: Columns = serde_json::from_value(json).ok()?;
     let n = c.id.len();
     let required = [
         c.is_image.len(),
@@ -139,7 +215,7 @@ mod tests {
     use serde_json::json;
 
     fn month(v: Value) -> Option<Vec<Row>> {
-        parse_month(v.to_string().as_bytes())
+        parse_month(v)
     }
 
     fn minimal(n: usize) -> Value {
@@ -228,7 +304,7 @@ mod tests {
         let mut v = minimal(1);
         v.as_object_mut().unwrap().remove("ratio");
         assert_eq!(month(v), None, "a required column missing");
-        assert_eq!(parse_month(b"not json"), None);
+        assert_eq!(parse_month(json!("not an object")), None);
     }
 
     #[test]
@@ -298,7 +374,9 @@ mod tests {
 
     #[test]
     fn months_and_counts() {
-        let got = parse_months(br#"[{"timeBucket":"2026-08-01T00:00:00.000Z","count":827},{"timeBucket":"2026-07-01","count":0}]"#);
+        let got = parse_months(
+            json!([{"timeBucket":"2026-08-01T00:00:00.000Z","count":827},{"timeBucket":"2026-07-01","count":0}]),
+        );
         assert_eq!(
             got,
             Some(vec![
@@ -312,7 +390,7 @@ mod tests {
                 }
             ])
         );
-        assert_eq!(parse_months(br#"[{"timeBucket":"x","count":-1}]"#), None);
-        assert_eq!(parse_months(br#"{"timeBucket":"x"}"#), None);
+        assert_eq!(parse_months(json!([{"timeBucket":"x","count":-1}])), None);
+        assert_eq!(parse_months(json!({"timeBucket":"x"})), None);
     }
 }

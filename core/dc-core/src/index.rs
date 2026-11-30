@@ -89,7 +89,7 @@ impl Index {
                          extension TEXT
                      );
                      CREATE INDEX assets_by_month ON assets (month, pos);
-                     CREATE TABLE manifests (id TEXT PRIMARY KEY, json TEXT NOT NULL);
+                     CREATE TABLE manifests (id TEXT PRIMARY KEY, json TEXT NOT NULL, fetched_at INTEGER NOT NULL);
                      PRAGMA user_version = {SCHEMA};
                      COMMIT;"
                 ))
@@ -273,11 +273,14 @@ impl Index {
             .map_err(failed)
     }
 
-    pub fn manifest(&self, id: &str) -> Result<Option<String>, CoreError> {
+    /// The stored manifest if it was fetched at or after `fresh_since` (UTC seconds).
+    pub fn manifest(&self, id: &str, fresh_since: u64) -> Result<Option<String>, CoreError> {
         self.conn()
-            .query_row("SELECT json FROM manifests WHERE id = ?1", [id], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT json FROM manifests WHERE id = ?1 AND fetched_at >= ?2",
+                params![id, i64::try_from(fresh_since).unwrap_or(i64::MAX)],
+                |r| r.get(0),
+            )
             .optional()
             .map_err(failed)
     }
@@ -290,11 +293,12 @@ impl Index {
             .map_err(failed)
     }
 
-    pub fn set_manifest(&self, id: &str, json: &str) -> Result<(), CoreError> {
+    pub fn set_manifest(&self, id: &str, json: &str, fetched_at: u64) -> Result<(), CoreError> {
         self.conn()
             .execute(
-                "INSERT INTO manifests (id, json) VALUES (?1, ?2) ON CONFLICT(id) DO UPDATE SET json = excluded.json",
-                params![id, json],
+                "INSERT INTO manifests (id, json, fetched_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET json = excluded.json, fetched_at = excluded.fetched_at",
+                params![id, json, i64::try_from(fetched_at).unwrap_or(i64::MAX)],
             )
             .map(|_| ())
             .map_err(failed)
@@ -485,7 +489,7 @@ mod tests {
                 [],
             )
             .unwrap();
-        index.set_manifest("a", r#"{"thumbId":"t"}"#).unwrap();
+        index.set_manifest("a", r#"{"thumbId":"t"}"#, 1).unwrap();
         index
             .replace_month(
                 AUG,
@@ -505,7 +509,7 @@ mod tests {
             .unwrap();
         assert_eq!(ext, r#"{"future":1}"#);
         assert_eq!(
-            index.manifest("a").unwrap().as_deref(),
+            index.manifest("a", 0).unwrap().as_deref(),
             Some(r#"{"thumbId":"t"}"#)
         );
         assert!(index.month(AUG).unwrap()[0].is_favorite);
@@ -566,19 +570,28 @@ mod tests {
     fn a_forgotten_manifest_is_fetched_again() {
         let dir = tempfile::tempdir().unwrap();
         let index = open(&dir);
-        index.set_manifest("x", "{}").unwrap();
+        index.set_manifest("x", "{}", 1).unwrap();
         index.forget_manifest("x").unwrap();
-        assert_eq!(index.manifest("x").unwrap(), None);
+        assert_eq!(index.manifest("x", 0).unwrap(), None);
+    }
+
+    #[test]
+    fn a_manifest_older_than_asked_is_not_returned() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = open(&dir);
+        index.set_manifest("x", "{}", 100).unwrap();
+        assert_eq!(index.manifest("x", 100).unwrap().as_deref(), Some("{}"));
+        assert_eq!(index.manifest("x", 101).unwrap(), None);
     }
 
     #[test]
     fn manifests_are_kept_and_survive_a_restart() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(open(&dir).manifest("x").unwrap(), None);
-        open(&dir).set_manifest("x", "{}").unwrap();
-        open(&dir).set_manifest("x", r#"{"v":2}"#).unwrap();
+        assert_eq!(open(&dir).manifest("x", 0).unwrap(), None);
+        open(&dir).set_manifest("x", "{}", 1).unwrap();
+        open(&dir).set_manifest("x", r#"{"v":2}"#, 1).unwrap();
         assert_eq!(
-            open(&dir).manifest("x").unwrap().as_deref(),
+            open(&dir).manifest("x", 0).unwrap().as_deref(),
             Some(r#"{"v":2}"#)
         );
     }

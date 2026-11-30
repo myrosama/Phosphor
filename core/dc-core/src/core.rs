@@ -14,11 +14,13 @@ use tokio::sync::OnceCell;
 
 use crate::chunk_plan::PartSlices;
 use crate::disk_cache::DiskCache;
+use crate::index::{Index, Month, Row};
 use crate::media_server::{Listeners, MediaServer};
 use crate::reader::{self, Image, Layout, PartCache, RangeReader, Rendition, Stored};
 use crate::sched::{Class, Fetch, Limits, Scheduler};
 use crate::session::{Deployment, Session};
 use crate::telegram::Telegram;
+use crate::timeline::Synced;
 use crate::worker::{AssetManifest, Worker};
 use crate::{CoreError, Secret};
 
@@ -32,6 +34,8 @@ const PART_CACHE: u64 = 3 * crate::chunk_plan::PART_SIZE;
 const MAX_KEPT: usize = 4 * 1024 * 1024;
 const MANIFEST_TTL: Duration = Duration::from_secs(10 * 60);
 const MANIFESTS_MAX: usize = 4096;
+/// A manifest kept in the library index is asked for again after this long (a "Fix Videos" rendition, say).
+const STORED_MANIFEST_SECS: u64 = 30 * 24 * 3600;
 /// Manifest requests a fling may have in flight; what the user opened and the
 /// viewer's next item skip the queue (Task 1.9: behind ~2,000 of them a
 /// tapped photo took 5–13 s).
@@ -87,6 +91,8 @@ struct Account {
     /// Every download; its fetch holds this account's bot and Photos key.
     scheduler: Arc<OnceCell<Arc<Scheduler>>>,
     manifests: Arc<Mutex<Manifests>>,
+    /// The library index on the phone (K2): the timeline and the storage fields of assets seen.
+    index: Arc<Index>,
     parts: Arc<Mutex<PartCache>>,
     /// The encryption settings' digest and what they give.
     encryption: Arc<Mutex<Option<(String, Encryption)>>>,
@@ -217,12 +223,20 @@ impl Core {
             self.media.clear();
             // Uploads under way belong to the account that started them.
             let _ = std::fs::remove_dir_all(self.config.data_dir.join("uploads"));
+            remove_index(&self.index_path(current));
         }
+        let path = self.index_path(&session);
+        // Derived data: an index that does not open (damaged, or a newer app's) is rebuilt from the worker.
+        let index = Index::open(&path).or_else(|_| {
+            remove_index(&path);
+            Index::open(&path)
+        })?;
         *account = Some(Account {
             worker: Arc::new(Worker::new(self.http.clone(), session)),
             telegram: Arc::default(),
             scheduler: Arc::default(),
             manifests: Arc::default(),
+            index: Arc::new(index),
             parts: Arc::new(Mutex::new(PartCache::new(
                 usize::try_from(PART_CACHE).unwrap_or(usize::MAX),
             ))),
@@ -233,13 +247,51 @@ impl Core {
 
     pub fn sign_out(&self) -> Result<(), CoreError> {
         // Drop the token even if the lock was poisoned.
-        *self
+        let gone = self
             .account
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(gone) = gone {
+            remove_index(&self.index_path(gone.worker.session()));
+        }
         self.media.clear();
         let _ = std::fs::remove_dir_all(self.config.data_dir.join("uploads"));
         Ok(())
+    }
+
+    /// One file per account (worker and user), named by a digest so no address or id is in a file name.
+    fn index_path(&self, session: &Session) -> PathBuf {
+        use sha2::Digest;
+        let digest = sha2::Sha256::digest(format!("{}\n{}", session.worker_url, session.user_id));
+        let name = crate::disk_cache::hex(digest.get(..16).unwrap_or_default());
+        self.config.data_dir.join(format!("library-{name}.sqlite"))
+    }
+
+    fn index(&self) -> Result<Arc<Index>, CoreError> {
+        let account = self.account.read().map_err(|_| poisoned())?;
+        account
+            .as_ref()
+            .map(|a| a.index.clone())
+            .ok_or(CoreError::SignedOut)
+    }
+
+    /// Brings the library index up to date with the worker (`timeline::sync`'s rule) and says which months it
+    /// fetched again.
+    pub async fn sync_library(&self) -> Result<Synced, CoreError> {
+        let (worker, index) = (self.worker()?, self.index()?);
+        self.run(crate::timeline::sync(index, worker, crate::env::now_unix()))
+            .await?
+    }
+
+    /// The library's months, newest first, from the phone: no network.
+    pub fn months(&self) -> Result<Vec<Month>, CoreError> {
+        self.index()?.months()
+    }
+
+    /// One month's assets, in the order the worker sent them: no network.
+    pub fn month(&self, bucket: &str) -> Result<Vec<Row>, CoreError> {
+        self.index()?.month(bucket)
     }
 
     /// The signed-in account's worker, or `SignedOut`.
@@ -398,15 +450,31 @@ impl Core {
 
     /// `gated`: anything but what the user opened waits for a place.
     async fn manifest(&self, asset_id: &str, gated: bool) -> Result<Arc<AssetManifest>, CoreError> {
-        let (worker, manifests) = {
+        let (worker, manifests, index) = {
             let account = self.account.read().map_err(|_| poisoned())?;
             let account = account.as_ref().ok_or(CoreError::SignedOut)?;
-            (account.worker.clone(), account.manifests.clone())
+            (
+                account.worker.clone(),
+                account.manifests.clone(),
+                account.index.clone(),
+            )
         };
         if let Some((manifest, at)) = lock(&manifests).get(asset_id)
             && at.elapsed() < MANIFEST_TTL
         {
             return Ok(manifest.clone());
+        }
+        // Fetched before on this phone: no worker call (K2).
+        let fresh_since = crate::env::now_unix().saturating_sub(STORED_MANIFEST_SECS);
+        if let Some(manifest) = index
+            .manifest(asset_id, fresh_since)
+            .ok()
+            .flatten()
+            .and_then(|json| serde_json::from_str::<AssetManifest>(&json).ok())
+        {
+            let manifest = Arc::new(manifest);
+            remember(&manifests, asset_id, &manifest);
+            return Ok(manifest);
         }
         let place = match gated {
             true => {
@@ -433,18 +501,45 @@ impl Core {
             })
             .await??,
         );
-        let mut cached = lock(&manifests);
-        if cached.len() >= MANIFESTS_MAX {
-            cached.clear();
+        remember(&manifests, asset_id, &manifest);
+        // Kept only once it has its thumbnail: for some uploads the worker makes that later.
+        if !manifest.thumb_id.is_empty()
+            && let Ok(json) = serde_json::to_string(&*manifest)
+        {
+            let _ = index.set_manifest(asset_id, &json, crate::env::now_unix());
         }
-        cached.insert(asset_id.to_owned(), (manifest.clone(), Instant::now()));
         Ok(manifest)
+    }
+
+    /// A read with this asset's manifest found its files changed: ask the worker again next time.
+    fn forget_manifest(&self, asset_id: &str) {
+        if let Ok(account) = self.account.read()
+            && let Some(account) = account.as_ref()
+        {
+            lock(&account.manifests).remove(asset_id);
+            let _ = account.index.forget_manifest(asset_id);
+        }
     }
 
     /// A thumbnail or preview (or the one-file original standing in for it):
     /// from the disk cache, else downloaded, decrypted and kept. Never a
     /// video: a video with no preview gets its grid thumbnail.
     pub async fn image(
+        &self,
+        asset_id: &str,
+        rendition: Rendition,
+        class: Class,
+    ) -> Result<Image, CoreError> {
+        let image = self.image_once(asset_id, rendition, class).await;
+        // a file id the storage refuses: the stored manifest may be out of date (a damaged file is not: asking
+        // the worker again would not mend it, only cost a call on every try)
+        if let Err(CoreError::TelegramRejected(_)) = &image {
+            self.forget_manifest(asset_id);
+        }
+        image
+    }
+
+    async fn image_once(
         &self,
         asset_id: &str,
         rendition: Rendition,
@@ -589,6 +684,23 @@ impl Core {
         let url = format!("{}/", self.config.telegram_api.trim_end_matches('/'));
         self.run(async move { Ok(http.get(url).send().await?.status().as_u16()) })
             .await?
+    }
+}
+
+fn remember(manifests: &Mutex<Manifests>, asset_id: &str, manifest: &Arc<AssetManifest>) {
+    let mut cached = lock(manifests);
+    if cached.len() >= MANIFESTS_MAX {
+        cached.clear();
+    }
+    cached.insert(asset_id.to_owned(), (manifest.clone(), Instant::now()));
+}
+
+/// The index file and SQLite's companions, together (a stale journal must never meet a new database).
+fn remove_index(path: &std::path::Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = path.as_os_str().to_owned();
+        p.push(suffix);
+        let _ = std::fs::remove_file(p);
     }
 }
 
@@ -1188,7 +1300,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_restart_keeps_the_cache_and_another_account_clears_it() {
         let thumb = photo(serde_json::json!({"thumbId": "t"}));
-        let (server, core, dir) = library(thumb, true, vec![("t", sealed(b"jpeg"), 1)], 2).await;
+        // one manifest call: the restarted core reads it from the library index (K2)
+        let (server, core, dir) = library(thumb, true, vec![("t", sealed(b"jpeg"), 1)], 1).await;
         core.image("a1", Rendition::Thumbnail, Class::Visible)
             .await
             .unwrap();
@@ -1222,6 +1335,68 @@ pub(crate) mod tests {
             std::fs::read_dir(&media).unwrap().next().is_none(),
             "another account: emptied"
         );
+    }
+
+    #[tokio::test]
+    async fn the_library_index_is_one_file_per_account_and_goes_at_sign_out() {
+        let (_server, core, _dir) = library(photo(serde_json::json!({})), true, vec![], 0).await;
+        let session = core.worker().unwrap().session().clone();
+        let first = core.index_path(&session);
+        assert!(first.exists());
+        let other = Session {
+            user_id: "u2".into(),
+            ..session
+        };
+        core.restore(other.clone()).unwrap();
+        let second = core.index_path(&other);
+        assert_ne!(first, second, "two accounts never share a file");
+        assert!(!first.exists(), "another account: the previous index goes");
+        assert!(second.exists());
+        core.sign_out().unwrap();
+        assert!(!second.exists(), "signed out: no index left");
+        assert!(matches!(core.months(), Err(CoreError::SignedOut)));
+    }
+
+    #[tokio::test]
+    async fn a_manifest_without_its_thumbnail_is_not_kept() {
+        // the worker makes some thumbnails later: such a manifest is asked for again after a restart
+        let m = photo(serde_json::json!({"originalId": "o"}));
+        let (server, core, dir) = library(m, true, vec![], 2).await;
+        core.layout("a1", Rendition::Original).await.unwrap();
+        let session = core.worker().unwrap().session().clone();
+        drop(core);
+        let mut config = config_in(&dir);
+        config.telegram_api = server.uri();
+        let core = Core::start(config).unwrap();
+        core.restore(session).unwrap();
+        core.layout("a1", Rendition::Original).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refused_file_id_makes_the_core_ask_the_worker_again() {
+        use wiremock::matchers::{path, query_param};
+        use wiremock::{Mock, ResponseTemplate};
+        let (server, core, _dir) = library(
+            photo(serde_json::json!({"thumbId": "gone"})),
+            true,
+            vec![],
+            2,
+        )
+        .await;
+        Mock::given(path("/bot1:A/getFile"))
+            .and(query_param("file_id", "gone"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(
+                serde_json::json!({"ok": false, "error_code": 400, "description": "Bad Request: invalid file_id"}),
+            ))
+            .mount(&server)
+            .await;
+        for _ in 0..2 {
+            let err = core
+                .image("a1", Rendition::Thumbnail, Class::Visible)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, CoreError::TelegramRejected(_)), "{err}");
+        }
     }
 
     #[test]
