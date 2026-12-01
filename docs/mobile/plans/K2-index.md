@@ -98,3 +98,58 @@ On the operator's iPhone, release build, the test account (2,123 items):
 - Contract v2's change feed and pack rows (Linux).
 - Albums and favourites written through the core (I7, I8).
 - The v2 format (K3).
+
+## As built (2026-11-30 – 2026-12-01)
+
+Branch `core/k2-index` (on `core/k1-foundations`).
+
+- **The index** (`index.rs`):
+  - one SQLite file per account, `library-<digest>.sqlite`, named by a
+    SHA-256 of the worker address and user id;
+  - per-asset rows, as planned; an advisor check confirmed the choice, so
+    Android reuses the Rust parsing instead of re-implementing Swift's;
+  - months with `loaded`, a meta table, manifests with `fetched_at`;
+  - writes in IMMEDIATE transactions (a restarted core waits instead of
+    "database is locked": the sweep found it);
+  - a newer schema is refused and the file rebuilt.
+- **The parser** (`timeline.rs`):
+  - a port of the app's `BucketColumns`/`Millis`, identical to the app's
+    own decoding on 1,312 real test-account rows;
+  - that comparison ran locally, and the real data was deleted, never
+    committed;
+  - it found serde_json one bit off on some numbers, so `float_roundtrip`
+    is on.
+- **Sync:** the app's month rule moved into the core:
+  - a month is fetched when it was never loaded, its count changed, its
+    shown rows don't match its count, it is one of the two newest, or once
+    a day;
+  - six at a time, newest first.
+- **Manifests:**
+  - read from the index (30 days; 10 minutes while the thumbnail is
+    missing); dropped when the storage refuses a file id;
+  - fetched in bulk after every sync, through Linux's R8 route (500 a call,
+    each entry capped, only ids asked for), for every asset without a fresh
+    one, so a sync cut short heals next time;
+  - an old worker falls back to one call per tile.
+- **Accounts:**
+  - signing in keeps only its own index;
+  - signing out removes every index (security review);
+  - two accounts never share a file (test).
+- **UniFFI:** `sync_library`, `months`, `month`, `month_changed`.
+- **iPhone (I6):**
+  - `TimelineStore` reads months and photos from the index, and the core's
+    sync runs behind;
+  - edits mark their month for the next sync;
+  - one row conversion (`Asset.timeline`) for both sources (test);
+  - the worker's routes stay the fallback without a core session.
+- **Tests:**
+  - core 242, app 18, plus `dc-sim library_sync`: a model of the month rule
+    against random changes from another device (adds, deletes, hides,
+    favourites, re-dates), crashes during the first sync, old workers;
+    16 fixed seeds and 1,000+ random;
+  - opening a synced asset costs no worker call.
+- **Measured:**
+  - Simulator: all 2,122 items from the index 0.52 s after launch (the JSON
+    copy took ~1.0–1.3 s); loading every month 0.2–0.4 s (1.2 s from the
+    worker).
+  - **The phone (Gate 2) is still to do:** launch timings and airplane mode.

@@ -867,3 +867,23 @@ Plan: [`plans/K1-foundations.md`](plans/K1-foundations.md); branch
   - replay depth and unexercised fake rules are deferred in writing to
     K5/K6;
   - the full list is in the K1 plan's "Gate 3" section.
+
+## K2 — The library index in the core, and the iPhone grid from it (I6)          2026-12-01
+
+Plan and "As built": [`plans/K2-index.md`](plans/K2-index.md).
+
+**Bugs the simulation and the checks found before any user:**
+- **A Telegram pause ended up to 1 s early after a restart.** The saved end
+  was in whole seconds; it is now rounded up.
+- **"Database is locked" when a restarted core opened the index** while the
+  old one was still writing. Writes now take the lock up front.
+- **A crash between "full sync done" and the bulk manifest step** left older
+  months without stored manifests until the next daily sync. The bulk step
+  now covers every asset without a fresh manifest.
+- **serde_json read some numbers one bit off;** `float_roundtrip` is on.
+- **Security review of the commits:**
+  - indexes left behind when no account was loaded;
+  - bulk manifest entries had no per-entry cap.
+  - Both fixed.
+- **The model's own mistakes** were corrected in the test, not the core:
+  rows move with their month, and the shown-row count comes from the index.
