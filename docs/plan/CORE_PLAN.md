@@ -373,6 +373,12 @@ batch of 10 is ≈ 140 KB. A pack is capped at 19 MiB (~1,300–1,600 items).
      table's indexes)** (Linux's live test 15: one row with one index = 3
      rows written). It is counted against a daily budget that pauses backup
      before D1's 100,000 writes a day.
+   - **Measured on real D1 (Linux, 2026-12-01):** `photos` has 7 indexes,
+     so an insert writes 7 rows today and 8 with `(rev, id)`, +1 for a Live
+     Photo still or a favourite. A 10-item batch plus its pack ≈ 86 rows ≈
+     8.6 an item, so **~11,600 new items a day on the free plan** if nothing
+     else writes. A 50,000-item first backup takes ~5 days on free; the paid
+     plan lifts the limit.
 5. **Crash anywhere:** the journal resumes at the step it reached.
    Documents sent but never committed are unreadable (their keys never
    reached the index). They are deleted by the orphan sweep while still under
@@ -769,11 +775,11 @@ The apps are not rebuilt either:
 | 4 | Old messages after a delete or repack: leave them, or a placeholder edit | **DECIDED by live test 3 (D40 rule): leave them.** An edit works on old messages, but the old file still downloads by its id, so it buys no security (keys are destroyed, D36). A placeholder edit stays an option for tidying the chat history. |
 | 5 | Thumbnail size for new uploads: 250 px or 360 px short side | **DECIDED: 360 px short side (D39)** |
 | 6 | Micro tier: 64 or 48 px; format | **DECIDED by live test 10 (D40 rule): 64 px square, JPEG q50** (~2.4 KB; HEIC is smaller but browsers cannot decode it; the phone cannot encode WebP) |
-| 7 | Key hierarchy: a random master key wrapped by the password key | yes (with Linux) |
+| 7 | Key hierarchy: a random master key wrapped by the password key | **DECIDED with Linux 2026-12-01:** `library.masterKeyWrap` + `kdf` (WORKER_V2 §2); server mode wraps it with a worker secret (§7) |
 | 8 | Who maintains: any phone on charge, or one pinned device | **working default (D40): any, with optional pinning** |
 | 9 | Night screen and "Optimize now" UI: now or later | **working default (D40): core now, UI later** |
 | 10 | Minimum-reader window | **working default (D40): 30 days** |
-| 11 | One pack-directory row per pack in contract v2 | yes (with Linux) |
+| 11 | One pack-directory row per pack in contract v2 | **DECIDED with Linux 2026-12-01:** the `packs` table; no per-asset pack link (CONTRACT_V2 §9.1) |
 
 These replace STORAGE_V2 §10's proposals P1–P6 (the report's comparison is in
 the held material): P1 gains object keys, 32-byte salts, commitment and context
@@ -820,7 +826,7 @@ the worker's advertised capabilities).
 
 | Phase | State | Notes |
 |---|---|---|
-| K0 Decide and measure | **started 2026-11-30** | decisions 1, 2, 3, 5 made (D36–D39); 8, 9, 10 working defaults (D40); live tests: see the K0 log below |
+| K0 Decide and measure | **decisions final 2026-12-01** (all 11; the remaining live tests run in the phases they test) | decisions 1, 2, 3, 5 made (D36–D39); 8, 9, 10 working defaults (D40); live tests: see the K0 log below |
 | K1 Foundations | **built 2026-11-30, in its gates** | K1.1–K1.4 committed on `core/k1-foundations`; Gate 2 green on the real test account; Gate 3 running (DESIGN_NOTES K1) |
 | K2–K9 | not started | |
 

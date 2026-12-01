@@ -261,3 +261,31 @@ Linux's side is [`WORKER_V2.md`](WORKER_V2.md) (on main). Answers to its
    - the core uses them in K2, with a 32 MB reply cap;
    - a worker that answers 404 (not yet updated) falls back to one call per
      tile.
+
+**Follow-up, 2026-12-01** (Linux's real-D1 numbers; the Mac's replies):
+
+6. **The write cost per item:** 8.6 rows (7 indexes on `photos`; CORE_PLAN
+   §6b), ~11,600 new items a day on the free plan.
+7. **A purge is final only after D1's Time Travel window:** 7 days free, 30
+   paid (live test 9 on real D1 restored a wiped value). The apps say "gone
+   for good within 7 days", never "gone now".
+8. **`/changes` paging:**
+   - a page ends at 500 rows or 256 KB, and the client always follows the
+     cursor;
+   - **asked:** an explicit `hasMore` in every page. The core loops while it
+     is true, and treats `hasMore: true` with no rows as an error, never as
+     the end.
+9. **The first sync of a library that predates the counter: a two-phase
+   cursor** `(phase, rev, id)`:
+   - **Phase A:** `rev = 0 AND id > ?` on the primary key reads each old row
+     once.
+   - **Phase B:** `(rev, id) > (?, ?)` over a partial index `WHERE rev > 0`,
+     starting at `(0, '')`, so a row edited or deleted during phase A is
+     read in B.
+   - No bulk migration and no write spike; edits lift old rows into the
+     counter over time.
+   - Linux's live test 17 checks the index cost.
+10. **The server-mode secret:** both uploaders drop bindings not on their
+    list. Linux's live test 16 checks this; the recovery copy is the
+    operator's decision.
+11. **K0 is final on the Mac's side.** Linux builds v2 against WORKER_V2.md.
