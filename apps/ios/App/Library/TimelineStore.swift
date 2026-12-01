@@ -420,6 +420,7 @@ final class TimelineStore {
     }
 
     func remove(_ id: String) {
+        CoreBridge.assetRemoved(id)
         for (k, d) in data where d.assets?.contains(where: { $0.id == id }) == true {
             d.set(d.assets!.filter { $0.id != id }); forget(k)
         }

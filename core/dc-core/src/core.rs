@@ -293,6 +293,11 @@ impl Core {
         self.index()?.month_changed(bucket)
     }
 
+    /// The app took an asset out of the timeline (hidden, deleted): see `Index::remove_asset`.
+    pub fn asset_removed(&self, asset_id: &str) -> Result<(), CoreError> {
+        self.index()?.remove_asset(asset_id)
+    }
+
     /// One month's assets, in the order the worker sent them: no network.
     pub fn month(&self, bucket: &str) -> Result<Vec<Row>, CoreError> {
         self.index()?.month(bucket)

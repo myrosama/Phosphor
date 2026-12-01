@@ -96,10 +96,17 @@ enum CoreBridge {
         return rows.map(\.asset)
     }
 
-    /// The app changed something in this month (a favourite, a delete): the next sync fetches it again.
+    /// The app changed something in this month (a favourite): the next sync fetches it again.
     static func monthChanged(_ bucket: String) {
-        guard sessionInCore else { return }
-        try? core?.monthChanged(bucket: bucket)
+        guard let core, sessionInCore else { return }
+        do { try core.monthChanged(bucket: bucket) } catch { PerfLog.mark("Index: Monat nicht markiert: \(message(error))") }
+    }
+
+    /// The app took an asset out of the timeline (hidden, deleted): out of the index at once, so a launch before the
+    /// next sync never shows it again.
+    static func assetRemoved(_ id: String) {
+        guard let core, sessionInCore else { return }
+        do { try core.assetRemoved(assetId: id) } catch { PerfLog.mark("Index: Objekt nicht entfernt: \(message(error))") }
     }
 
     /// In the user's language by kind; otherwise the core's own words (the generated `errorDescription` shows the

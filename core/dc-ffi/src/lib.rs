@@ -208,6 +208,12 @@ impl Core {
         Ok(self.inner.month_changed(&bucket)?)
     }
 
+    /// The app took an asset out of the timeline (hidden, deleted): gone from the index at once, so a launch
+    /// before the next sync never shows it again.
+    pub fn asset_removed(&self, asset_id: String) -> Result<(), CoreError> {
+        Ok(self.inner.asset_removed(&asset_id)?)
+    }
+
     /// One month's assets in the order the worker sent them, from the phone: no network.
     pub fn month(&self, bucket: String) -> Result<Vec<LibraryAsset>, CoreError> {
         Ok(self

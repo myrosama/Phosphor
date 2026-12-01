@@ -278,6 +278,23 @@ impl Index {
             .map_err(failed)
     }
 
+    /// The app took an asset out of the timeline (hidden, deleted): gone from the index at once, and its month
+    /// fetched again by the next sync, so a launch before that sync never shows it again.
+    pub fn remove_asset(&self, id: &str) -> Result<(), CoreError> {
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(failed)?;
+        tx.execute(
+            "UPDATE months SET loaded = 0 WHERE bucket = (SELECT month FROM assets WHERE id = ?1)",
+            [id],
+        )
+        .map_err(failed)?;
+        tx.execute("DELETE FROM assets WHERE id = ?1", [id])
+            .map_err(failed)?;
+        tx.commit().map_err(failed)
+    }
+
     pub fn meta(&self, key: &str) -> Result<Option<String>, CoreError> {
         self.conn()
             .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
@@ -634,6 +651,30 @@ mod tests {
             1,
             "still shown until the sync"
         );
+    }
+
+    #[test]
+    fn an_asset_the_app_removed_is_gone_at_once_and_its_month_due() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = open(&dir);
+        index
+            .set_months(&[Month {
+                bucket: AUG.into(),
+                count: 2,
+            }])
+            .unwrap();
+        index
+            .replace_month(AUG, &[row("a", "1"), row("b", "2")])
+            .unwrap();
+        index.remove_asset("a").unwrap();
+        drop(index);
+        let index = open(&dir); // the next launch, before any sync
+        assert_eq!(index.month(AUG).unwrap(), vec![row("b", "2")]);
+        assert!(
+            !index.month_state(AUG).unwrap().0,
+            "fetched again by the next sync"
+        );
+        index.remove_asset("unknown").unwrap();
     }
 
     #[test]
