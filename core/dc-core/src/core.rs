@@ -469,6 +469,7 @@ impl Core {
             .manifest(asset_id, fresh_since)
             .ok()
             .flatten()
+            .filter(|json| json.len() <= crate::worker::MANIFEST_CAP)
             .and_then(|json| serde_json::from_str::<AssetManifest>(&json).ok())
         {
             let manifest = Arc::new(manifest);

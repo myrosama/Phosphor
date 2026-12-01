@@ -310,6 +310,9 @@ impl Index {
     ) -> Result<(), CoreError> {
         let json = serde_json::to_string(manifest)
             .map_err(|e| CoreError::Internal(format!("manifest: {e}")))?;
+        if json.len() > crate::worker::MANIFEST_CAP {
+            return Ok(()); // never kept: asked for again when shown, under the single route's cap
+        }
         let at = match manifest.thumb_id.is_empty() {
             true => now_unix.saturating_sub(MANIFEST_KEEP_SECS - THUMBLESS_KEEP_SECS),
             false => now_unix,

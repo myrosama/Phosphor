@@ -162,7 +162,7 @@ impl Worker {
         }
         #[derive(Deserialize)]
         struct Reply {
-            manifests: Vec<Entry>,
+            manifests: Vec<serde_json::Value>,
         }
         let reply = self
             .http
@@ -176,11 +176,21 @@ impl Worker {
             .await?;
         // a normal month is ~150 KB; 500 long videos with playback copies can reach 10-20 MB (Linux)
         let reply: Reply = read_json(reply, TIMELINE_CAP).await?;
-        Ok(reply
-            .manifests
-            .into_iter()
-            .map(|e| (e.id, e.manifest))
-            .collect())
+        // The single route's limits hold per entry: none over MANIFEST_CAP, only ids asked for, each once.
+        let mut wanted: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let mut out = Vec::new();
+        for value in reply.manifests {
+            if value.to_string().len() > MANIFEST_CAP {
+                continue;
+            }
+            let Ok(entry) = serde_json::from_value::<Entry>(value) else {
+                continue;
+            };
+            if wanted.remove(entry.id.as_str()) {
+                out.push((entry.id, entry.manifest));
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -222,7 +232,7 @@ use crate::http::JSON_CAP;
 
 /// Manifests are kept in memory (up to 4,096): 1 MiB each at most. A part
 /// entry is about 100 bytes, so that is ~9,500 parts — some 180 GB.
-const MANIFEST_CAP: usize = 1024 * 1024;
+pub(crate) const MANIFEST_CAP: usize = 1024 * 1024;
 /// A month of 50,000 items is ~10 MB of columns.
 const TIMELINE_CAP: usize = 32 * 1024 * 1024;
 
@@ -607,6 +617,35 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn bulk_manifests_keep_only_what_was_asked_for_within_the_cap() {
+        let server = MockServer::start().await;
+        let big = "x".repeat(MANIFEST_CAP + 1);
+        Mock::given(method("POST"))
+            .and(path("/api/assets/dc-manifests"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"manifests": [
+                {"id": "a", "thumbId": "t1"},
+                {"id": "a", "thumbId": "again"},
+                {"id": "not-asked", "thumbId": "t2"},
+                {"id": "b", "thumbId": big},
+                {"id": "c", "thumbId": 7},
+            ], "missing": []})),
+            )
+            .mount(&server)
+            .await;
+        let got = worker(&server)
+            .manifests(&["a".into(), "b".into(), "c".into()])
+            .await
+            .unwrap();
+        assert_eq!(
+            got.len(),
+            1,
+            "a once; not-asked, oversized and malformed left out"
+        );
+        assert_eq!((got[0].0.as_str(), got[0].1.thumb_id.as_str()), ("a", "t1"));
     }
 
     #[tokio::test]
