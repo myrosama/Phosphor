@@ -270,6 +270,14 @@ impl Index {
         Ok((loaded, shown))
     }
 
+    /// The app changed something in this month (a favourite, a delete): the next sync fetches it again.
+    pub fn month_changed(&self, bucket: &str) -> Result<(), CoreError> {
+        self.conn()
+            .execute("UPDATE months SET loaded = 0 WHERE bucket = ?1", [bucket])
+            .map(|_| ())
+            .map_err(failed)
+    }
+
     pub fn meta(&self, key: &str) -> Result<Option<String>, CoreError> {
         self.conn()
             .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
@@ -605,6 +613,26 @@ mod tests {
             index.month_state(AUG).unwrap(),
             (true, 0),
             "an empty month is still loaded"
+        );
+    }
+
+    #[test]
+    fn a_month_the_app_changed_is_due_again_but_keeps_its_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = open(&dir);
+        index
+            .set_months(&[Month {
+                bucket: AUG.into(),
+                count: 1,
+            }])
+            .unwrap();
+        index.replace_month(AUG, &[row("a", "1")]).unwrap();
+        index.month_changed(AUG).unwrap();
+        assert_eq!(index.month_state(AUG).unwrap(), (false, 1));
+        assert_eq!(
+            index.month(AUG).unwrap().len(),
+            1,
+            "still shown until the sync"
         );
     }
 

@@ -288,6 +288,11 @@ impl Core {
         self.index()?.months()
     }
 
+    /// The app changed something in this month (a favourite, a delete): the next sync fetches it again.
+    pub fn month_changed(&self, bucket: &str) -> Result<(), CoreError> {
+        self.index()?.month_changed(bucket)
+    }
+
     /// One month's assets, in the order the worker sent them: no network.
     pub fn month(&self, bucket: &str) -> Result<Vec<Row>, CoreError> {
         self.index()?.month(bucket)

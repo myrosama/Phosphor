@@ -203,6 +203,11 @@ impl Core {
             .collect())
     }
 
+    /// The app changed something in this month (a favourite, a delete): the next sync fetches it again.
+    pub fn month_changed(&self, bucket: String) -> Result<(), CoreError> {
+        Ok(self.inner.month_changed(&bucket)?)
+    }
+
     /// One month's assets in the order the worker sent them, from the phone: no network.
     pub fn month(&self, bucket: String) -> Result<Vec<LibraryAsset>, CoreError> {
         Ok(self
