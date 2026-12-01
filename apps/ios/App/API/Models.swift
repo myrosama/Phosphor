@@ -61,22 +61,45 @@ struct BucketColumns: Decodable {
                                 thumbhash?.count, createdAt?.count, ownerId?.count, visibility?.count]
         guard required.allSatisfy({ $0 == n }), optional.allSatisfy({ $0 == nil || $0 == n }) else { return nil }
         return id.indices.map { i in
-            ImageCache.shared.setHash(id[i], thumbhash?[i] ?? nil, video: !isImage[i])
-            let utc = DateParsing.wallClock(fileCreatedAt[i]) ?? .distantPast
-            let offset = (localOffsetHours?[i] ?? nil) ?? 0
-            return Asset(id: id[i],
-                  isImage: isImage[i],
-                  isFavorite: isFavorite[i],
-                  date: utc.addingTimeInterval(offset * 3600),
-                  ratio: ratio[i] ?? 1,
-                  durationMs: duration?[i].value,
-                  livePhotoVideoId: livePhotoVideoId[i],
-                  city: city?[i] ?? nil,
-                  country: country?[i] ?? nil,
-                  addedAt: createdAt.flatMap { DateParsing.wallClock($0[i]) },
-                  ownerId: ownerId?[i],
-                  isHidden: (visibility?[i] ?? nil).map { $0 != "timeline" } ?? false)
+            Asset.timeline(id: id[i], isImage: isImage[i], isFavorite: isFavorite[i], fileCreatedAt: fileCreatedAt[i],
+                           localOffsetHours: localOffsetHours?[i] ?? nil, ratio: ratio[i], durationMs: duration?[i].value,
+                           livePhotoVideoId: livePhotoVideoId[i], city: city?[i] ?? nil, country: country?[i] ?? nil,
+                           thumbhash: thumbhash?[i] ?? nil, createdAt: createdAt?[i], ownerId: ownerId?[i],
+                           visibility: visibility?[i] ?? nil)
         }
+    }
+}
+
+extension Asset {
+    /// One timeline row as the grid shows it — from the worker's month columns or the core's library index (I6),
+    /// read the same way either way.
+    nonisolated static func timeline(id: String, isImage: Bool, isFavorite: Bool, fileCreatedAt: String,
+                                     localOffsetHours: Double?, ratio: Double?, durationMs: Int?, livePhotoVideoId: String?,
+                                     city: String?, country: String?, thumbhash: String?, createdAt: String?, ownerId: String?,
+                                     visibility: String?) -> Asset {
+        ImageCache.shared.setHash(id, thumbhash, video: !isImage)
+        let utc = DateParsing.wallClock(fileCreatedAt) ?? .distantPast
+        return Asset(id: id,
+                     isImage: isImage,
+                     isFavorite: isFavorite,
+                     date: utc.addingTimeInterval((localOffsetHours ?? 0) * 3600),
+                     ratio: ratio ?? 1,
+                     durationMs: durationMs,
+                     livePhotoVideoId: livePhotoVideoId,
+                     city: city,
+                     country: country,
+                     addedAt: createdAt.flatMap { DateParsing.wallClock($0) },
+                     ownerId: ownerId,
+                     isHidden: visibility.map { $0 != "timeline" } ?? false)
+    }
+}
+
+extension LibraryAsset {
+    var asset: Asset {
+        .timeline(id: id, isImage: isImage, isFavorite: isFavorite, fileCreatedAt: fileCreatedAt,
+                  localOffsetHours: localOffsetHours, ratio: ratio, durationMs: durationMs.map { Int($0) },
+                  livePhotoVideoId: livePhotoVideoId, city: city, country: country, thumbhash: thumbhash,
+                  createdAt: createdAt, ownerId: ownerId, visibility: visibility)
     }
 }
 

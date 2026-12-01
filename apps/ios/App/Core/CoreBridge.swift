@@ -72,6 +72,36 @@ enum CoreBridge {
     /// The core holds the session (signed in or restored through it), so its media server can serve.
     nonisolated(unsafe) private static var sessionInCore = false
 
+    // MARK: The library index (K2, I6)
+
+    /// The core holds this account's library index: the grid reads months and photos from the phone, no network.
+    /// False on the debug token path (no core session): the timeline uses the worker's routes as before.
+    static var hasLibrary: Bool { core != nil && sessionInCore }
+
+    /// Brings the index up to date with the worker; the months it fetched again.
+    static func syncLibrary() async throws -> LibrarySynced {
+        guard let core, sessionInCore else { throw CoreFailure(message: startError ?? "") }
+        do { return try await core.syncLibrary() } catch { throw CoreFailure(message: message(error)) }
+    }
+
+    /// The months in the index (nil without a core session). Reads SQLite: off the main thread for big libraries.
+    static func months() -> [TimeBucket]? {
+        guard let core, sessionInCore, let m = try? core.months() else { return nil }
+        return m.map { TimeBucket(timeBucket: $0.bucket, count: Int($0.count)) }
+    }
+
+    /// One month from the index, hidden photos included (the store filters them). Off the main thread.
+    static func month(_ bucket: String) -> [Asset]? {
+        guard let core, sessionInCore, let rows = try? core.month(bucket: bucket) else { return nil }
+        return rows.map(\.asset)
+    }
+
+    /// The app changed something in this month (a favourite, a delete): the next sync fetches it again.
+    static func monthChanged(_ bucket: String) {
+        guard sessionInCore else { return }
+        try? core?.monthChanged(bucket: bucket)
+    }
+
     /// In the user's language by kind; otherwise the core's own words (the generated `errorDescription` shows the
     /// type name).
     static func message(_ error: Error) -> String {
