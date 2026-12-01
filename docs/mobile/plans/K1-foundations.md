@@ -176,6 +176,12 @@ it checked.
     bans for clients that ignore its pauses.
   - The core now saves the pause beside its "sent recently" mark and
     respects it after a restart (`a_pause_telegram_asked_for_holds_after_a_restart`).
+  - **2026-12-01:** seed 6 failed once more. The saved end was in whole
+    seconds, so a restart could resume up to a second early. It is now
+    rounded up.
+  - **Known limit:** an app killed between receiving the 429 and saving it
+    can send once more after a restart and be told to wait again; one extra
+    refusal, not a loop.
 - **Fixtures:** the first hash is pinned in the test, so editing a fixture
   together with its list line still fails.
 - **The fake:** an incomplete request body is refused, never read as empty;
