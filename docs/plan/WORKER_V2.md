@@ -37,7 +37,7 @@ first use like the others:
 | `objectKey` | the wrapped object key (opaque); `NULL` once shredded |
 | `moovOffset`, `moovLength` | for video (D37) |
 | `ext` | the client-encrypted extension field (opaque) |
-| `rev` | change number, indexed; old rows stay at 0 |
+| `rev` | change number; **NULL** on old rows until something changes them, with a partial index `ON photos(rev, id) WHERE rev IS NOT NULL` (§3) |
 | `deletedAt`, `purgeAt` | the Trash states (CONTRACT_V2 5b, folded into v2) |
 
 `telegramChunks` and `telegramPreviewId` keep holding part and preview
@@ -103,14 +103,36 @@ devices feed `/changes` too, so **the counter is `library.rev`** **[agreed]**:
   is one batch, one rev);
 - a batch is one transaction, so two batches never share a rev; rows written
   together share one, and the cursor stays `(rev, id)`;
-- **the cursor must be a row value:** `WHERE (rev, id) > (?, ?) ORDER BY rev, id
-  LIMIT ?` over an index on `(rev, id)`. The form in my 2026-11-20 answer,
+- **the cursor must be a row value:** `WHERE rev IS NOT NULL AND (rev, id) > (?, ?)
+  ORDER BY rev, id LIMIT ?` over the partial index above, **with exactly that
+  wording** (test 17: without `rev IS NOT NULL` the index isn't used, and with
+  `rev > 0` in its place SQLite may seek on that and read the whole index). The form in my 2026-11-20 answer,
   `rev > ? OR (rev = ? AND id > ?)`, cannot seek the index: measured on 50,000
   rows it reads 25,500 rows a page and 1,275,000 for one first sync (a quarter
   of the free day), growing with the square of the library; the row value reads
   1,000 a page, 50,049 in all (live test 15, below);
 - every v1 write path (uploads, favourites, edits, deletes) bumps it the same
   way, so `/changes` sees the website's changes too.
+
+**The first sync** (proposed to the MacBook 2026-12-01, after test 17), in two
+phases:
+
+1. **A, every row once by id:** the first page reads `R0 = library.rev`; then
+   `WHERE id > ? ORDER BY id LIMIT ?` over the primary key, **with no filter on
+   `rev`**.
+2. **B, changes from `R0`:** the cursor above, starting at `(R0, '')` plus ids
+   after it. A row edited, deleted or added while A runs takes a `rev` above
+   `R0`, so B returns it; a row that didn't change was read in A. At worst a row
+   comes twice, and the client applies by id.
+
+The earlier idea (A filtered to old rows, B from 0) reads the changed rows a
+second time, and its A page can scan 45,500 rows when most rows have a `rev`.
+
+**The cursor is one opaque string** the client stores and sends back, because
+`/changes` covers several tables and a bare `(rev, id)` can't order across them
+(a pack and an asset can share a `rev`). Inside it: the phase, `R0`, the table
+and the last key. **Every page says `hasMore: true|false`** (the MacBook's ask);
+a page with `hasMore: true` and no rows is a bug.
 
 ## 4. Fenced swaps (compare-and-swap plus the lease) (test 9 passed)
 
@@ -166,7 +188,8 @@ are deleted; older ones are kept and recorded as `kept`, never retried.
 > **PARKED (operator, 2026-11-30): do not build this section yet.** Where the
 > key lives is decided when K3 reaches the server-mode part, and before any v2
 > library goes live. Options: keep the key in the user's own D1 as today (Linux
-> recommends this), the worker secret below, or a password only the user has.
+> recommends this), the worker secret below, or a password only the user has
+> (with a recovery phrase, as Ente does: docs/research/2026-12-01-ente.md).
 
 Today a server-mode library's key sits in D1 in the clear (`zke_password`). In
 v2 the master key is random, and in server mode **the worker holds it wrapped by
@@ -221,7 +244,7 @@ it makes a server-mode library unreadable, so before any such library goes v2:
 | 14 | a benchmark page decrypting 64 KiB blocks with WebCrypto inside a service worker | **Done on Linux 2026-11-30** (below); Safari on the Mac |
 | 15 | 50,000 synthetic rows; time and rows read for the first-sync pages | **Done 2026-11-30:** 50,000 rows locally, 5,000 on the real D1 (below) |
 | 16 | does a `PUT` without `keep_bindings` drop a secret that is not on the list (§7) | a throwaway worker; before server mode is built |
-| 17 | rows written by `CREATE INDEX … (rev, id)` on a library that already has rows (one a row is expected, so a library near 100,000 would use up a free day on its own); whether a partial index (`WHERE rev > 0`) avoids it while the cursor still seeks; and the plan for the old rows at `rev = 0`, which a partial index can't serve (probably `rev = 0 AND id > ? ORDER BY id` on the primary key) | a scratch D1; blocks the `rev` migration |
+| 17 | **Done on the local simulator 2026-12-01** (below). Was: rows written by `CREATE INDEX … (rev, id)` on a library that already has rows (one a row is expected, so a library near 100,000 would use up a free day on its own); whether a partial index (`WHERE rev > 0`) avoids it while the cursor still seeks; and the plan for the old rows at `rev = 0`, which a partial index can't serve (probably `rev = 0 AND id > ? ORDER BY id` on the primary key) | the real D1 repeats it once R9 runs on the operator's own account |
 
 ### Live test 14 results (Linux, 2026-11-30)
 
@@ -336,3 +359,34 @@ text primary key is one more.
 - Today's `isTrashed` index costs one row on every insert. Whether it and the
   other four always-on indexes earn their cost is worth checking before the v2
   migration.
+
+### Live test 17 on the local D1 simulator (Linux, 2026-12-01)
+
+50,000 made-up rows with today's kind of text primary key; pages of 500. The
+simulator's read and write counts matched the real D1 in tests 9 and 15.
+
+| Adding `rev` to a library of 50,000 | Rows written |
+|---|---|
+| `ALTER TABLE … ADD COLUMN rev` | 1 |
+| A full index on `(rev, id)` | **50,001** (half a free day) |
+| A partial index, old rows left out | **1** (and 50,001 read, once) |
+| First edit that sets `rev` on an old row | 2 |
+
+Reading 45,000 changed rows out of 50,000:
+
+| Query | Rows read | Worst page |
+|---|---|---|
+| index `WHERE rev > 0`, `rev > 0 AND (rev, id) > (?, ?)` | **2,092,500** | 45,000 |
+| the same, clauses swapped | 45,090 | 501 |
+| index `WHERE rev > 0`, also `rev >= ?` | 2,092,500 | 45,000 |
+| no partial index used (no `rev` condition in the query) | 6.6 to 7.6 million | 95,000 to 100,000 |
+| **`rev` NULL on old rows, index `WHERE rev IS NOT NULL`, `rev IS NOT NULL AND (rev, id) > (?, ?)`** | **45,090** | **501** |
+
+- With `rev > 0` the planner has two ways to seek and the order of the clauses
+  decides; with `IS NOT NULL` there is only the cursor, so it can't go wrong.
+  `EXPLAIN QUERY PLAN`: `SEARCH … USING INDEX ((rev,id)>(?,?))`. A test in the
+  worker pins that plan.
+- 10,000 rows sharing one `rev` page correctly (10,020 read).
+- A poll with nothing new reads **1 row**.
+- First-sync phase A: every row by id reads 50,001 in all, 500 a page; filtered
+  to the old rows it reads the same in all but up to 45,500 in one page.
