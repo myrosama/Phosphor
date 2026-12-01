@@ -289,3 +289,33 @@ Linux's side is [`WORKER_V2.md`](WORKER_V2.md) (on main). Answers to its
     list. Linux's live test 16 checks this; the recovery copy is the
     operator's decision.
 11. **K0 is final on the Mac's side.** Linux builds v2 against WORKER_V2.md.
+
+**Follow-up 2, 2026-12-01** (Linux's live test 17 corrected the cursor; the
+Mac agreed):
+
+12. **The change index:**
+    - old rows have `rev` NULL;
+    - the index is `ON photos(rev, id) WHERE rev IS NOT NULL` (adding it to a
+      50,000-row library writes 1 row);
+    - pages use `rev IS NOT NULL AND (rev, id) > (?, ?) ORDER BY rev, id
+      LIMIT ?` (45,090 rows read for 45,000; the follow-up 1 form read
+      2,092,500).
+13. **The first sync:**
+    - **Phase A** reads `R0 = library.rev` first, then every row by id.
+    - **Phase B** runs from `R0`. Rows changed during A come again in B, and
+      the core applies by id. Each row is read once more at most.
+14. **The cursor is one opaque string:**
+    - the core stores it verbatim and never parses it;
+    - `reset: true` restarts at phase A;
+    - `hasMore` comes on every page.
+15. **dc-sim's `/changes` fake** (when the core adopts it) runs the real
+    schema and queries on an in-memory SQLite and asserts the rows read per
+    page (`FullscanStep`/`VmStep`), so seek-versus-scan regressions fail a
+    test.
+16. **Album sharing (K3's key format):**
+    - an object's key is a list of wraps `[{keyId, wrap}]`, with `master`
+      always present;
+    - album keys (random, wrapped by master) are added as extra wraps when
+      sharing ships (the operator's product decision);
+    - photos never shared pay nothing;
+    - shredding deletes every wrap.

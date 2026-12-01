@@ -208,7 +208,14 @@ password ─PBKDF2→ key-encryption key ─wraps→ random master key (in the l
 | Delete | final once every copy of the key is gone | never final (password + chat history still decrypt) |
 | Recovery | needs the index (D1, or any device's full copy) | password + Telegram history |
 
-### 5.2 v2 container (every new file: part, preview, thumbnail record, micro record)
+#**Wraps, decided with Linux 2026-12-01 (CONTRACT_V2 §9.16):**
+- an object key is stored as a list of wraps, `[{keyId, wrap}]`, with the
+  `master` wrap always present;
+- an album key for sharing, when it ships, is one more wrap per photo of
+  that album, never a mandatory middle layer;
+- shredding deletes every wrap.
+
+## 5.2 v2 container (every new file: part, preview, thumbnail record, micro record)
 
 - **Header (~80 B):** `"DC2"` ‖ version ‖ feature bits ‖ algorithm id ‖
   block-size code ‖ salt (32 B) ‖ nonce prefix (7 B) ‖ key commitment (32 B).
