@@ -16,6 +16,7 @@ import { requireAuth, json, durationToMs, localTimeOf } from './helpers';
 import { PHOTO_COLUMNS } from './d1-adapter';
 import { ensureDeduplicationSchema } from './assets';
 import { ensureAlbumSortOrder } from './albums';
+import { getLibrary, putLibrary, postAssets } from './v2-write';
 
 /** Columns no phone shows or stores: changing them logs nothing. Every other
  *  photo column logs, so a column added later is sent to phones by default. */
@@ -47,13 +48,17 @@ const MAX_ROUNDS = 8;
 export const phaseAAssetsSql = (cols: string) => `SELECT ${cols} FROM photos WHERE +ownerId = ? AND id > ? ORDER BY id LIMIT ?`;
 const PHASE_A_ALBUMS_SQL = 'SELECT * FROM albums WHERE id > ? ORDER BY id LIMIT ?';
 const PHASE_A_MEMBERS_SQL = 'SELECT albumId, assetId FROM album_assets WHERE (albumId, assetId) > (?, ?) ORDER BY albumId, assetId LIMIT ?';
+const PACK_COLUMNS = 'id, fileId, messageId, size, entries, state, version';
+const PHASE_A_PACKS_SQL = `SELECT ${PACK_COLUMNS} FROM packs WHERE id > ? ORDER BY id LIMIT ?`;
 // Kinds this release knows; a later release's kinds are skipped, not stalled on.
-const LOG_SQL = "SELECT rev, kind, id, id2, tag FROM changes WHERE rev > ? AND kind IN ('asset', 'album', 'member') ORDER BY rev LIMIT ?";
+const LOG_SQL = "SELECT rev, kind, id, id2, tag FROM changes WHERE rev > ? AND kind IN ('asset', 'album', 'member', 'pack', 'library') ORDER BY rev LIMIT ?";
 // Each row once however often it was logged in the window, looked up by its primary key.
 const logAssetsSql = (cols: string) => `SELECT ${cols} FROM photos
   WHERE id IN (SELECT id FROM changes WHERE kind = 'asset' AND rev > ? AND rev <= ?)`;
 const LOG_ALBUMS_SQL = `SELECT * FROM albums
   WHERE id IN (SELECT id FROM changes WHERE kind = 'album' AND rev > ? AND rev <= ?)`;
+const LOG_PACKS_SQL = `SELECT ${PACK_COLUMNS} FROM packs
+  WHERE id IN (SELECT id FROM changes WHERE kind = 'pack' AND rev > ? AND rev <= ?)`;
 const LOG_MEMBERS_SQL = `SELECT DISTINCT c.id AS albumId, c.id2 AS assetId FROM changes c
   JOIN album_assets m ON m.albumId = c.id AND m.assetId = c.id2
   WHERE c.kind = 'member' AND c.rev > ? AND c.rev <= ?`;
@@ -62,15 +67,23 @@ const LOG_MEMBERS_SQL = `SELECT DISTINCT c.id AS albumId, c.id2 AS assetId FROM 
 // reuses rev numbers, and the tag is what tells the new row at a rev from the old.
 const log = (kind: string, id: string, id2 = "''") =>
   `BEGIN INSERT INTO changes (kind, id, id2, tag) VALUES ('${kind}', ${id}, ${id2}, abs(random() % 1000000007)); END`;
-const TRIGGERS: Array<[string, string]> = [
-  ['changes_photo_insert', `AFTER INSERT ON photos ${log('asset', 'NEW.id')}`],
-  ['changes_photo_delete', `AFTER DELETE ON photos ${log('asset', 'OLD.id')}`],
-  ['changes_album_insert', `AFTER INSERT ON albums ${log('album', 'NEW.id')}`],
-  ['changes_album_update', `AFTER UPDATE ON albums ${log('album', 'NEW.id')}`],
-  ['changes_album_delete', `AFTER DELETE ON albums ${log('album', 'OLD.id')}`],
-  ['changes_member_insert', `AFTER INSERT ON album_assets ${log('member', 'NEW.albumId', 'NEW.assetId')}`],
-  ['changes_member_delete', `AFTER DELETE ON album_assets ${log('member', 'OLD.albumId', 'OLD.assetId')}`],
+// [name, table, body]. The library row logs under id '1'.
+const TRIGGERS: Array<[string, string, string]> = [
+  ['changes_photo_insert', 'photos', `AFTER INSERT ON photos ${log('asset', 'NEW.id')}`],
+  ['changes_photo_delete', 'photos', `AFTER DELETE ON photos ${log('asset', 'OLD.id')}`],
+  ['changes_album_insert', 'albums', `AFTER INSERT ON albums ${log('album', 'NEW.id')}`],
+  ['changes_album_update', 'albums', `AFTER UPDATE ON albums ${log('album', 'NEW.id')}`],
+  ['changes_album_delete', 'albums', `AFTER DELETE ON albums ${log('album', 'OLD.id')}`],
+  ['changes_member_insert', 'album_assets', `AFTER INSERT ON album_assets ${log('member', 'NEW.albumId', 'NEW.assetId')}`],
+  ['changes_member_delete', 'album_assets', `AFTER DELETE ON album_assets ${log('member', 'OLD.albumId', 'OLD.assetId')}`],
+  ['changes_pack_insert', 'packs', `AFTER INSERT ON packs ${log('pack', 'NEW.id')}`],
+  ['changes_pack_update', 'packs', `AFTER UPDATE ON packs ${log('pack', 'NEW.id')}`],
+  ['changes_pack_delete', 'packs', `AFTER DELETE ON packs ${log('pack', 'OLD.id')}`],
+  ['changes_library_insert', 'library', `AFTER INSERT ON library ${log('library', "'1'")}`],
+  ['changes_library_update', 'library', `AFTER UPDATE ON library ${log('library', "'1'")}`],
 ];
+// Tables every library has had since the first schema.
+const ALWAYS = new Set(['photos', 'albums', 'album_assets']);
 
 // The asset columns to read, per database, once the log is known to be whole
 // (a test holding two databases never mixes them up).
@@ -94,33 +107,40 @@ async function ensureChangeLog(db: any): Promise<{ epoch: string; cols: string }
   await ensureAlbumSortOrder(db);
   const [cols, triggers, config] = (await db.batch([
     db.prepare("SELECT name FROM pragma_table_info('photos')"),
-    db.prepare("SELECT type, name, sql FROM sqlite_master WHERE name = 'changes' OR (type = 'trigger' AND name LIKE 'changes_%')"),
+    db.prepare("SELECT type, name, sql FROM sqlite_master WHERE (type = 'table' AND name IN ('changes', 'library', 'packs')) OR (type = 'trigger' AND name LIKE 'changes_%')"),
     db.prepare("SELECT key, value FROM config WHERE key IN ('changeLogEpoch', 'changeLogColumns')"),
   ])).map((r: any) => r.results || []);
   const present = new Set<string>(cols.map((r: any) => r.name));
   const cfg = new Map<string, string>(config.map((r: any) => [r.key, r.value]));
   const sql = new Map<string, string>(triggers.filter((r: any) => r.type === 'trigger').map((r: any) => [r.name, String(r.sql)]));
-  const logExisted = triggers.some((r: any) => r.type === 'table');
+  const tables = new Set<string>(triggers.filter((r: any) => r.type === 'table').map((r: any) => r.name));
+  const logExisted = tables.has('changes');
   // The list only grows: a column a later release logs keeps logging after a rollback.
   const stored = (cfg.get('changeLogColumns') || '').split(', ').filter(Boolean);
   const logged = [...new Set([...VISIBLE_PHOTO_COLUMNS, ...stored])].filter((c) => present.has(c)).join(', ');
   const update = `AFTER UPDATE OF ${logged} ON photos ${log('asset', 'NEW.id')}`;
-  // Broken: a trigger or the epoch is gone, so changes may have been missed.
-  // Only stale: a release added columns, so the update trigger is rebuilt.
-  const broken = !TRIGGERS.every(([name]) => sql.has(name)) || !sql.has('changes_photo_update') || !cfg.get('changeLogEpoch');
+  // Broken: a trigger on a table that existed, or the epoch, is gone, so
+  // changes may have been missed. Not broken: a release added columns (the
+  // update trigger is rebuilt) or tables (their triggers are new).
+  const missing = TRIGGERS.filter(([name]) => !sql.has(name));
+  const broken = !logExisted ? false
+    : missing.some(([, table]) => ALWAYS.has(table) || tables.has(table)) || !sql.has('changes_photo_update') || !cfg.get('changeLogEpoch');
   const stale = !(sql.get('changes_photo_update') || '').includes(`AFTER UPDATE OF ${logged} ON photos`);
-  if (broken || stale) {
+  if (broken || stale || missing.length > 0) {
     ready.delete(db);
     // One transaction. A log that existed but was broken may have missed
     // changes, so it gets a new epoch: every phone starts again rather than
     // carrying the gap. A first setup, or a rebuild for new columns, keeps the
     // epoch (and keeps any another isolate just made).
-    const epochSql = logExisted && broken
+    const epochSql = broken
       ? "INSERT INTO config (key, value) VALUES ('changeLogEpoch', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
       : "INSERT OR IGNORE INTO config (key, value) VALUES ('changeLogEpoch', ?)";
     await db.batch([
       db.prepare("CREATE TABLE IF NOT EXISTS changes (rev INTEGER PRIMARY KEY, kind TEXT NOT NULL, id TEXT NOT NULL, id2 TEXT NOT NULL DEFAULT '', tag INTEGER NOT NULL DEFAULT 0)"),
-      ...TRIGGERS.map(([name, body]) => db.prepare(`CREATE TRIGGER IF NOT EXISTS ${name} ${body}`)),
+      // Contract v2 (WORKER_V2 §3b): the wrapped master key, and the thumbnail packs.
+      db.prepare('CREATE TABLE IF NOT EXISTS library (id INTEGER PRIMARY KEY CHECK (id = 1), kdf TEXT, masterKeyWrap TEXT, version INTEGER NOT NULL DEFAULT 0, updatedAt TEXT)'),
+      db.prepare("CREATE TABLE IF NOT EXISTS packs (id TEXT PRIMARY KEY, fileId TEXT NOT NULL, messageId INTEGER NOT NULL, size INTEGER NOT NULL, entries TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'live', version INTEGER NOT NULL DEFAULT 0, createdAt TEXT NOT NULL, retiredAt TEXT)"),
+      ...TRIGGERS.map(([name, , body]) => db.prepare(`CREATE TRIGGER IF NOT EXISTS ${name} ${body}`)),
       db.prepare('DROP TRIGGER IF EXISTS changes_photo_update'),
       db.prepare(`CREATE TRIGGER changes_photo_update ${update}`),
       db.prepare(epochSql).bind(crypto.randomUUID()),
@@ -144,7 +164,7 @@ async function epochOf(db: any): Promise<string | null> {
 // so a database restored to an earlier point (Time Travel), which reuses
 // numbers and keeps the old epoch, is caught when that row no longer matches.
 // `a` is the phase-A position: [table, key1, key2] with tables 0 assets,
-// 1 albums, 2 members.
+// 1 albums, 2 members, 3 packs (last, so an R9 cursor keeps its meaning).
 interface Cursor { v: 1; e: string; r: number; k?: string; i?: string; j?: string; t?: number; a?: [number, string, string] }
 
 const encode = (c: Cursor) => btoa(JSON.stringify(c)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -162,7 +182,7 @@ function decode(raw: string): Cursor | null {
       Object.assign(out, { k: c.k, i: c.i, j: c.j, t: c.t });
     }
     if (c.a !== undefined) {
-      if (!(Array.isArray(c.a) && c.a.length === 3 && [0, 1, 2].includes(c.a[0]) && str(c.a[1]) && str(c.a[2]))) return null;
+      if (!(Array.isArray(c.a) && c.a.length === 3 && [0, 1, 2, 3].includes(c.a[0]) && str(c.a[1]) && str(c.a[2]))) return null;
       out.a = [c.a[0], c.a[1], c.a[2]];
     }
     return out;
@@ -211,6 +231,10 @@ export function assetRow(p: any): Record<string, unknown> {
   };
 }
 
+const packRow = (p: any) => ({
+  id: p.id, fileId: p.fileId, messageId: p.messageId, size: p.size, entries: p.entries, state: p.state, version: p.version,
+});
+
 const albumRow = (a: any) => ({
   id: a.id, name: a.albumName || '', description: a.description || null,
   createdAt: a.createdAt, updatedAt: a.updatedAt,
@@ -223,6 +247,7 @@ const utf8 = new TextEncoder();
 class Page {
   assets: unknown[] = []; deleted: string[] = []; albums: unknown[] = []; albumsDeleted: string[] = [];
   added: string[][] = []; removed: string[][] = [];
+  packs: unknown[] = []; packsDeleted: string[] = []; library: unknown = null;
   count = 0; bytes = 0;
   /** Adds an item unless the page is full; the first item always fits. */
   add(list: unknown[], item: unknown): boolean {
@@ -235,13 +260,14 @@ class Page {
     return {
       cursor: encode(cursor), hasMore, reset: false, assets: this.assets, deleted: this.deleted, albums: this.albums,
       albumsDeleted: this.albumsDeleted, albumAssets: { added: this.added, removed: this.removed },
+      packs: this.packs, packsDeleted: this.packsDeleted, library: this.library,
     };
   }
 }
 
 const RESET = {
   cursor: null, hasMore: false, reset: true, assets: [], deleted: [], albums: [], albumsDeleted: [],
-  albumAssets: { added: [], removed: [] },
+  albumAssets: { added: [], removed: [] }, packs: [], packsDeleted: [], library: null,
 };
 
 type Anchor = Pick<Cursor, 'r' | 'k' | 'i' | 'j' | 't'>;
@@ -276,17 +302,20 @@ async function changes(env: Env, uid: string, url: URL): Promise<Response> {
   if (c.a) {
     let [table, key1, key2] = c.a;
     let budget = limit;
-    while (table < 3) {
+    while (table < 4) {
       const rows = (table === 0
         ? await db.prepare(phaseAAssetsSql(cols)).bind(uid, key1, budget + 1).all()
         : table === 1
           ? await db.prepare(PHASE_A_ALBUMS_SQL).bind(key1, budget + 1).all()
-          : await db.prepare(PHASE_A_MEMBERS_SQL).bind(key1, key2, budget + 1).all()).results || [];
+          : table === 2
+            ? await db.prepare(PHASE_A_MEMBERS_SQL).bind(key1, key2, budget + 1).all()
+            : await db.prepare(PHASE_A_PACKS_SQL).bind(key1, budget + 1).all()).results || [];
       let taken = 0;
       for (const row of rows.slice(0, budget)) {
         const ok = table === 0
           ? (row.isTrashed ? page.add(page.deleted, row.id) : page.add(page.assets, assetRow(row)))
-          : table === 1 ? page.add(page.albums, albumRow(row)) : page.add(page.added, [row.albumId, row.assetId]);
+          : table === 1 ? page.add(page.albums, albumRow(row))
+            : table === 2 ? page.add(page.added, [row.albumId, row.assetId]) : page.add(page.packs, packRow(row));
         if (!ok) break;
         taken++;
         [key1, key2] = table === 2 ? [row.albumId, row.assetId] : [row.id, ''];
@@ -297,7 +326,7 @@ async function changes(env: Env, uid: string, url: URL): Promise<Response> {
       }
       table++; key1 = ''; key2 = '';
       budget -= taken;
-      if (budget === 0 && table < 3) return json(page.body({ ...c, a: [table, '', ''] }, true));
+      if (budget === 0 && table < 4) return json(page.body({ ...c, a: [table, '', ''] }, true));
     }
     // Phase A is done; phase B starts after R0.
     const { a: _done, ...b } = c;
@@ -313,11 +342,16 @@ async function changes(env: Env, uid: string, url: URL): Promise<Response> {
     const lo = c.r, hi = window[window.length - 1].rev;
     const kinds = new Set(window.map((r: any) => r.kind));
     // Only the tables this window touches.
-    const [assets, albums, members] = await Promise.all([
-      kinds.has('asset') ? db.prepare(logAssetsSql(cols)).bind(lo, hi).all() : { results: [] },
-      kinds.has('album') ? db.prepare(LOG_ALBUMS_SQL).bind(lo, hi).all() : { results: [] },
-      kinds.has('member') ? db.prepare(LOG_MEMBERS_SQL).bind(lo, hi).all() : { results: [] },
+    const none = { results: [] };
+    const [assets, albums, members, packs, library] = await Promise.all([
+      kinds.has('asset') ? db.prepare(logAssetsSql(cols)).bind(lo, hi).all() : none,
+      kinds.has('album') ? db.prepare(LOG_ALBUMS_SQL).bind(lo, hi).all() : none,
+      kinds.has('member') ? db.prepare(LOG_MEMBERS_SQL).bind(lo, hi).all() : none,
+      kinds.has('pack') ? db.prepare(LOG_PACKS_SQL).bind(lo, hi).all() : none,
+      kinds.has('library') ? db.prepare('SELECT kdf, masterKeyWrap, version FROM library WHERE id = 1').all() : none,
     ]);
+    const packById = new Map<string, any>((packs.results || []).map((p: any) => [p.id, p]));
+    const libraryNow: any = (library.results || [])[0] ?? null;
     const assetById = new Map<string, any>((assets.results || []).map((p: any) => [p.id, p]));
     const albumById = new Map<string, any>((albums.results || []).map((a: any) => [a.id, a]));
     const memberSet = new Set((members.results || []).map((m: any) => `${m.albumId}\n${m.assetId}`));
@@ -338,8 +372,15 @@ async function changes(env: Env, uid: string, url: URL): Promise<Response> {
         } else if (row.kind === 'album') {
           const a = albumById.get(row.id);
           ok = a ? page.add(page.albums, albumRow(a)) : page.add(page.albumsDeleted, row.id);
-        } else {
+        } else if (row.kind === 'member') {
           ok = page.add(memberSet.has(`${row.id}\n${row.id2}`) ? page.added : page.removed, [row.id, row.id2]);
+        } else if (row.kind === 'pack') {
+          const p = packById.get(row.id);
+          ok = p ? page.add(page.packs, packRow(p)) : page.add(page.packsDeleted, row.id);
+        } else if (libraryNow) {
+          const item = { kdf: libraryNow.kdf ?? null, masterKeyWrap: libraryNow.masterKeyWrap ?? null, version: libraryNow.version };
+          ok = page.add([], item);
+          if (ok) page.library = item;
         }
         if (!ok) { full = true; break; }
         sent.add(key);
@@ -354,11 +395,16 @@ async function changes(env: Env, uid: string, url: URL): Promise<Response> {
 
 export async function handleV2(request: Request, env: Env, path: string, url: URL): Promise<Response> {
   const session = await requireAuth(request, env);
-  if (request.method !== 'GET') return json({ message: 'Not found' }, 404);
-  if (path === '/api/v2/capabilities') return json({ changes: 1 });
-  if (path === '/api/v2/changes') {
-    if (!env.DB) return json({ message: 'Needs the worker database' }, 501);
-    return changes(env, session.uid, url);
-  }
-  return json({ message: 'Not found' }, 404);
+  const route = `${request.method} ${path}`;
+  if (route === 'GET /api/v2/capabilities') return json({ changes: 1, library: 1, assets: 1, packs: 1 });
+  const known = ['GET /api/v2/changes', 'GET /api/v2/library', 'PUT /api/v2/library', 'POST /api/v2/assets'];
+  if (!known.includes(route)) return json({ message: 'Not found' }, 404);
+  if (!env.DB) return json({ message: 'Needs the worker database' }, 501);
+  const db: any = env.DB;
+  // Every v2 route needs the log, its triggers and the v2 tables first.
+  await ensureChangeLog(db);
+  if (route === 'GET /api/v2/changes') return changes(env, session.uid, url);
+  if (route === 'GET /api/v2/library') return getLibrary(db);
+  if (route === 'PUT /api/v2/library') return putLibrary(request, db);
+  return postAssets(request, db, session.uid);
 }

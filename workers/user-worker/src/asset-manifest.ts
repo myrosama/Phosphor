@@ -22,6 +22,12 @@ export interface AssetManifest {
   mimeType: string;
   fileSize: number;
   isHeic: boolean;
+  encryptionVersion?: number;
+  keySource?: string | null;
+  objectKey?: string | null;
+  previewSize?: number | null;
+  moovOffset?: number | null;
+  moovLength?: number | null;
 }
 
 function parseChunks(raw: any): Array<{ index: number; file_id: string }> {
@@ -65,6 +71,15 @@ export function toAssetManifest(photo: any): AssetManifest {
     mimeType,
     fileSize: Number(photo?.fileSize) || 0,
     isHeic,
+    // A v2 photo (WORKER_V2 §3b) says how to read it; a v1 manifest stays as it was.
+    ...(photo?.encryptionVersion != null ? {
+      encryptionVersion: Number(photo.encryptionVersion),
+      keySource: photo.keySource ?? null,
+      objectKey: photo.objectKey ?? null, // null: shredded (D36)
+      previewSize: photo.previewSize ?? null,
+      moovOffset: photo.moovOffset ?? null,
+      moovLength: photo.moovLength ?? null,
+    } : {}),
   };
 }
 

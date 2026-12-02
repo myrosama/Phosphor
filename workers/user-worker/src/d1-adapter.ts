@@ -86,6 +86,8 @@ export const PHOTO_COLUMNS: ReadonlySet<string> = new Set([
   // Added by self-healing ALTERs rather than CREATE TABLE — just as real, and
   // omitting them here would silently drop video playback renditions.
   'telegramPlaybackChunks', 'purgedAt',
+  // Contract v2 (WORKER_V2 §3b).
+  'encryptionVersion', 'keySource', 'objectKey', 'previewSize', 'moovOffset', 'moovLength', 'ext',
 ]);
 
 export class D1Adapter {
@@ -505,7 +507,9 @@ export class D1Adapter {
       const batch = checksums.slice(i, i + BATCH);
       const placeholders = batch.map(() => '?').join(',');
       const rows = await this.db
-        .prepare(`SELECT id, checksum FROM photos WHERE ownerId = ? AND checksum IN (${placeholders}) AND isTrashed = 0`)
+        // `+isTrashed`: with several checksums SQLite otherwise walks the trash index
+        // (every photo not in the trash) instead of the checksum index.
+        .prepare(`SELECT id, checksum FROM photos WHERE ownerId = ? AND checksum IN (${placeholders}) AND +isTrashed = 0`)
         .bind(ownerId, ...batch)
         .all<Photo>();
       results.push(...(rows.results || []));

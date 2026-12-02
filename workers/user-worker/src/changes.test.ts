@@ -38,7 +38,8 @@ async function drain(DB: any, cursor?: string, limit = 500) {
     expect(status).toBe(200);
     expect(body.reset).toBe(false);
     const items = body.assets.length + body.deleted.length + body.albums.length + body.albumsDeleted.length
-      + body.albumAssets.added.length + body.albumAssets.removed.length;
+      + body.albumAssets.added.length + body.albumAssets.removed.length
+      + (body.packs?.length ?? 0) + (body.packsDeleted?.length ?? 0) + (body.library ? 1 : 0);
     if (body.hasMore) expect(items, 'a page that says more must carry rows').toBeGreaterThan(0);
     all.assets.push(...body.assets); all.deleted.push(...body.deleted);
     all.albums.push(...body.albums); all.albumsDeleted.push(...body.albumsDeleted);
@@ -351,7 +352,7 @@ describe('review findings (Gate 3)', () => {
   it('log rows of a kind a later release adds are skipped, not stalled on', async () => {
     const { DB, a } = await library(1);
     const s = await drain(DB);
-    for (let i = 0; i < 5; i++) DB.rows("INSERT INTO changes (kind, id, id2, tag) VALUES ('pack', ?, '', 1)", `k${i}`);
+    for (let i = 0; i < 5; i++) DB.rows("INSERT INTO changes (kind, id, id2, tag) VALUES ('device', ?, '', 1)", `k${i}`);
     await a.updatePhoto('p1', { isFavorite: 1 });
     const next = await drain(DB, s.cursor, 2);
     expect(next.assets.map((x: any) => x.id)).toEqual(['p1']);

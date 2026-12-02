@@ -85,7 +85,7 @@ function takenAtUpdate(v: unknown): { dateTimeOriginal: string; fileCreatedAt: s
 // already-parsed photos. v2: re-check photos that got camera EXIF but no GPS
 // (the old backfill skipped any row with `make` set, so HEIC photos whose GPS
 // was missed never recovered a location).
-const EXIF_PARSE_VERSION = 2;
+export const EXIF_PARSE_VERSION = 2;
 
 // Module-level file_path cache. Telegram file paths are valid for ~1 hour;
 // caching them avoids the getFile round-trip on every thumbnail request.
@@ -1063,6 +1063,15 @@ export async function ensureDeduplicationSchema(db: any): Promise<void> {
   // /video/playback so the browser can play it; the ORIGINAL is untouched and
   // still served for download. Mirrors the HEIC→JPEG preview idea, for video.
   await addColumn('ALTER TABLE photos ADD COLUMN telegramPlaybackChunks TEXT');
+  // Contract v2 (WORKER_V2 §3b): photos the core uploads in the v2 format.
+  // objectKey and ext are opaque to the worker; objectKey NULL = shredded (D36).
+  await addColumn('ALTER TABLE photos ADD COLUMN encryptionVersion INTEGER');
+  await addColumn('ALTER TABLE photos ADD COLUMN keySource TEXT');
+  await addColumn('ALTER TABLE photos ADD COLUMN objectKey TEXT');
+  await addColumn('ALTER TABLE photos ADD COLUMN previewSize INTEGER');
+  await addColumn('ALTER TABLE photos ADD COLUMN moovOffset INTEGER');
+  await addColumn('ALTER TABLE photos ADD COLUMN moovLength INTEGER');
+  await addColumn('ALTER TABLE photos ADD COLUMN ext TEXT');
   try {
     await db.prepare(
       'CREATE INDEX IF NOT EXISTS idx_photos_dedup ON photos(ownerId, deviceAssetId, deviceId)'

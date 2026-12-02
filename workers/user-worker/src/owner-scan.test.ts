@@ -37,6 +37,18 @@ describe('lookups by id use the primary key', () => {
     expect(plan('UPDATE photos SET isTrashed = 1 WHERE +ownerId = ? AND id IN (?, ?)')).toMatch(/sqlite_autoindex_photos_1 \(id=\?\)/);
   });
 
+  it('a checksum lookup uses the checksum index however many checksums it has (bulk create, bulk-upload-check)', async () => {
+    const DB = sqliteD1(MIGRATION_SQL);
+    DB.rows('CREATE INDEX idx_photos_checksum ON photos(ownerId, checksum)');
+    let seen = '';
+    const spy = { prepare: (sql: string) => { seen = sql; return DB.prepare(sql); } };
+    const ten = Array.from({ length: 10 }, (_, i) => `c${i}`);
+    await new D1Adapter(spy as any).getPhotosByChecksums('u1', ten);
+    const plan = DB.rows(`EXPLAIN QUERY PLAN ${seen}`, 'u1', ...ten).map((r: any) => r.detail).join(' | ');
+    expect(plan).toMatch(/idx_photos_checksum/);
+    expect(plan).not.toMatch(/idx_photos_trashed/);
+  });
+
   it('the timeline listing reads the library once, in date order, without a sort', async () => {
     const DB = sqliteD1(MIGRATION_SQL);
     DB.rows('CREATE INDEX idx_photos_dedup ON photos(ownerId, deviceAssetId, deviceId)');
