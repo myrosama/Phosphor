@@ -210,6 +210,15 @@ From [CORE_PLAN.md](CORE_PLAN.md) §5 and §9. It replaces §7's item 2, where
 8. **Server-mode libraries** (`encryptionMode: server`): what the worker
    holds within the key hierarchy.
 
+9. **Storage fields in bulk** (for K2, the index; before the v2 change
+   feed):
+   - either `POST /api/assets/dc-manifests {"ids": [...]}` → up to 500
+     manifests in one answer, or the manifest's file ids (`thumbId`,
+     `previewId`, `originalId`, `chunks`, `encryptionMode`, `fileSize`,
+     `mimeType`) as extra columns in `timeline/bucket`;
+   - **why:** one manifest call per tile spends a free worker's 100,000
+     requests a day at 50,000 items.
+
 **Live tests for Linux:**
 - **9:** D1 `meta.changes` on a CAS that matches no row inside a batch; does
   it abort the batch? Maximum row size; point-in-time retention.

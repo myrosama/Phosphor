@@ -266,6 +266,10 @@ impl Core {
             // Never a plaintext upload into a library meant to be encrypted.
             return Err(release(CoreError::NotProvisioned));
         }
+        if size == 0 && encryption.key.is_none() {
+            // Telegram refuses an empty document (measured 2026-11-30); encrypted, it is 28 bytes. v2 always has a header.
+            return Err(release(CoreError::Corrupt("the file is empty".to_owned())));
+        }
         let fingerprint = encryption.key.as_ref().map(|k| k.fingerprint());
         if journal.checksum != checksum || journal.key != fingerprint {
             // Another file or another key: what was sent cannot be used —
@@ -276,7 +280,7 @@ impl Core {
             }
             let _ = std::fs::remove_dir_all(&dir);
             let mut random = [0u8; 8];
-            getrandom::fill(&mut random)
+            crate::env::fill_random(&mut random)
                 .map_err(|_| release(CoreError::Internal("no random numbers".to_owned())))?;
             journal = Journal {
                 checksum,
@@ -637,7 +641,7 @@ fn job_id(request: &UploadRequest) -> String {
 fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     let failed = |e: std::io::Error| CoreError::Internal(format!("cannot keep the upload: {e}"));
     let mut random = [0u8; 8];
-    getrandom::fill(&mut random)
+    crate::env::fill_random(&mut random)
         .map_err(|_| CoreError::Internal("no random numbers".to_owned()))?;
     let tmp = path.with_extension(format!("{}.tmp", crate::disk_cache::hex(&random)));
     let written = std::fs::File::create(&tmp)

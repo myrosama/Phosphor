@@ -1,0 +1,22 @@
+[package]
+name = "dc-sim"
+description = "The core's simulation harness (CORE_PLAN §11, K1.4): fakes of Telegram and the worker that follow every measured rule, and seeded scenarios. Test-only; never shipped."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes = "=1.12.1"
+http-body-util = "=0.1.5"
+hyper = { version = "=1.12.0", features = ["server", "http1"] }
+hyper-util = { version = "=0.1.21", features = ["tokio"] }
+serde_json = "=1.0.154"
+tokio = { version = "=1.53.3", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+
+[dev-dependencies]
+# the simulation drives the real core (without `sim`: its IVs and keys stay OS-random; K1 Gate 3)
+dc-core = { path = "../dc-core" }
+tempfile = "=3.27.0"

@@ -90,7 +90,7 @@ pub fn derive_key(password: &str, salt_b64: &str) -> Result<Key, CryptoError> {
 /// Encrypts one part with a fresh random IV: `[IV][ciphertext][tag]`.
 pub fn encrypt_part(key: &Key, plaintext: &[u8]) -> Result<Vec<u8>, CryptoError> {
     let mut iv = [0u8; IV_LEN];
-    getrandom::fill(&mut iv).map_err(|_| CryptoError::Random)?;
+    crate::env::fill_random(&mut iv).map_err(|_| CryptoError::Random)?;
     encrypt_part_with_iv(key, &iv, plaintext)
 }
 

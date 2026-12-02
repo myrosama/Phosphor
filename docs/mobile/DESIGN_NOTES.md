@@ -800,3 +800,70 @@ Plan: [`plans/I5-media-from-core.md`](plans/I5-media-from-core.md); branch
   - the plan's "Gate 3" section lists everything;
   - `MediaURLTests` 8, unit tests 17/17, routes and identity clean, the
     motion test passes.
+
+## K1 — The core's foundations (format gates, seams, simulation)            2026-11-30
+
+Plan: [`plans/K1-foundations.md`](plans/K1-foundations.md); branch
+`core/k1-foundations`.
+
+- **K1.1 (`6d319e9`):**
+  - v1's fixtures (`compat/vectors.json`, made by the production
+    JavaScript) already existed;
+  - now `compat/FIXTURES.sha256` pins every fixture file;
+  - `tests/fixtures.rs` fails on any edit, removal or unlisted file (an edit
+    was shown to fail).
+- **K1.2 (`6d319e9`), `format.rs`:**
+  - feature sets compat / ro_compat / incompat, so an unknown incompat bit
+    refuses and an unknown ro_compat bit makes the library read-only;
+  - `minReader`;
+  - the manifest kept as JSON and changed by merging, so unknown fields
+    survive;
+  - `can_enable_incompat` over the devices seen within the window;
+  - 12 tests, written first and failing first.
+- **K1.3 (`468d36d`), `env.rs`:**
+  - one seam for the wall clock and randomness;
+  - a test-only `sim` feature can hold the clock and seed the generator;
+    it refuses to compile in a release build (shown);
+  - the media server's secrets keep using the OS generator directly;
+  - durations were already on tokio's clock, except the manifest cache
+    (moved).
+- **K1.4 (`5cc7e1c`), `core/dc-sim`:** one fake plays Telegram and the
+  worker.
+  - **Rules:** albums of 2–10 documents up to 45 MB, else 413; getFile over
+    20 MB refused; ranges 206/416; the 48-hour delete rule; files outliving
+    deleted messages; 429 with the true wait; the worker's manifest mapping;
+    a retried creation finds the same asset.
+  - **Seeded faults:** an answer lost after the server did the work; the
+    core killed mid-upload and restarted on the same folders; a tight send
+    budget.
+  - **Invariants:** everything committed reads back byte-identical (whole
+    and a random range); no device asset committed twice; no asset nobody
+    uploaded; no committed asset points at a deleted message.
+  - **Send pace is now policy** (`Limits::send_every`, `send_burst`; same
+    defaults, 3.5 s and 2), so the simulation runs fast.
+  - **Its first catch was in the fake:** unencrypted libraries send
+    thumbnails with `sendPhoto`, which the fake lacked.
+  - **12 fixed seeds green:** 6–10 uploads each, up to 5 crashes, up to 7
+    lost answers, 429 back-off on two seeds.
+- **Observed:** today's uploader sends every part with `sendDocument`, no
+  albums. The batch-and-album algorithm is K5 (CORE_PLAN §6b).
+- **Gate 2:**
+  - core tests 209/209 + sim; linter clean;
+  - advisories ok (the licence check has no allow-list in this repo and CI
+    does not run it: pre-existing);
+  - the shipped bridge never enables `sim` (`cargo tree`);
+  - against the real test account: sign-in; a photo downloaded through the
+    core is byte-identical to the worker's copy; a fresh upload read back
+    byte-identical, then deleted;
+  - a 40-seed random sweep is running.
+- **Gate 3 (2026-11-30):**
+  - security: nothing HIGH;
+  - spec: three MEDIUMs, all fixed: the manifest merge, the shared test
+    clock, the simulation's missing invariants;
+  - also fixed: an empty file in an unencrypted library (Telegram refuses
+    0-byte documents, measured), and send-limit validation;
+  - the new "no send inside a pause" invariant found a real bug: a restart
+    forgot Telegram's `retry_after`. The pause is now kept on disk;
+  - replay depth and unexercised fake rules are deferred in writing to
+    K5/K6;
+  - the full list is in the K1 plan's "Gate 3" section.

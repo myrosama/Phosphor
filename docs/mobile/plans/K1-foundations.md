@@ -129,3 +129,77 @@ changes.
 - The v2 codec and keys (K3).
 - The index (K2).
 - The overnight engine (K6). It reuses this harness.
+
+## Gate 3 (2026-11-30) — two reviews; findings fixed or deferred in writing
+
+**Security:** nothing HIGH; the `sim` feature cannot reach a shipped build.
+**Spec:** nothing breaks production behaviour; the harness claimed more than
+it checked.
+
+**Fixed:**
+- **`LibraryManifest::merge`:**
+  - merges nested objects;
+  - feature bits are only ever added and `minReader` never falls (a stale
+    core cannot unlock what a newer one locked);
+  - a patch leaving a known field of the wrong type is refused and changes
+    nothing.
+- **`can_enable_incompat`:**
+  - says no with nothing to check: no devices, a registry that failed to
+    load, a clock far ahead, no window;
+  - documented to take the worker's clock, not the phone's.
+- **Send pacing:**
+  - `send_every` and `send_burst` are validated at start (an infinite
+    burst looped forever; a zero or huge period panicked);
+  - one source for the defaults;
+  - `.paced()` keeps the "sent within the minute" state.
+- **The `sim` seam test** runs in its own process (`tests/sim_env.rs`, a CI
+  step with `--features sim`); in the unit tests it raced tests that read
+  the real clock. `dc-sim` no longer turns `sim` on, so the core's IVs and
+  keys stay OS-random in the simulation too.
+- **Empty files:** Telegram refuses a 0-byte document (`400 file must be
+  non-empty`, measured). The core now refuses an empty file in an
+  unencrypted library up front ("damaged: the file is empty") instead of
+  failing at Telegram. Encrypted, an empty file is 28 bytes; v2 always has a
+  header. The fake refuses empty documents too.
+- **Simulation invariants,** checked after every upload, not only at the
+  end:
+  - no file an asset points at is ever deleted (parts, original, thumbnail,
+    preview);
+  - no send arrives inside a `retry_after` the fake gave;
+  - no two assets share a checksum (the real worker has no unique
+    constraint);
+  - orphan messages ≤ lost answers + crashes, checked at the end; the
+    invariant now reads "only those orphans", since the sweep is K6.
+- **A real core bug the new invariant found (seed 6):**
+  - Telegram answered 429 "retry after 1 s", the app was killed, and the
+    restarted core sent at once, inside the pause. Telegram can lengthen
+    bans for clients that ignore its pauses.
+  - The core now saves the pause beside its "sent recently" mark and
+    respects it after a restart (`a_pause_telegram_asked_for_holds_after_a_restart`).
+- **Fixtures:** the first hash is pinned in the test, so editing a fixture
+  together with its list line still fails.
+- **The fake:** an incomplete request body is refused, never read as empty;
+  a reversed range (`bytes=5-2`) is served whole (RFC 9110).
+
+**Deferred, in writing:**
+- **Replay per seed** covers the scenario and its faults, not every thread
+  interleaving:
+  - crashes come from a real-time timeout;
+  - the 429 window runs on real time;
+  - the K1.3 seams are not used by the simulation yet.
+  - **Upgrade in K6:** an in-memory transport, a crash after the k-th
+    request, a seeded core generator, each seed run twice with a trace
+    digest compared.
+- **Fake rules not exercised yet:**
+  - albums, the 45 MB cap and 413 (today's uploader sends single documents:
+    K5);
+  - the 48-hour rule (needs `fake.advance`: K6's sweep and compaction);
+  - getFile over 20 MB (unreachable with 19 MiB parts).
+- **Fake features not built yet:** path expiry, `editMessageMedia`, slow
+  first bytes, connections dropped mid-body, the worker's delete route,
+  sign-out and sign-in. Each is added with the code it tests (K2 adds
+  sign-out for the index).
+- **New live test (CORE_PLAN §12):** `deleteMessages` with several ids, all
+  older than 48 h. What does it return?
+- **CI time:** the 12 fixed seeds take ~4 minutes locally (real 429 waits),
+  within CI's 20.

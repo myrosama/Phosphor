@@ -28,6 +28,7 @@ pub struct Telegram {
     channel_id: String,
     paths: Mutex<HashMap<String, (String, Instant)>>,
     pacer: SendPacer,
+    pacing: (Duration, f64),
     /// When this account last sent, kept across restarts.
     sent_mark: Option<std::path::PathBuf>,
 }
@@ -54,18 +55,43 @@ impl Telegram {
             channel_id,
             paths: Mutex::new(HashMap::new()),
             pacer: SendPacer::new(false),
+            pacing: (SEND_EVERY, SEND_BURST),
             sent_mark: None,
         })
     }
 
+    /// One send every `every`, bursts of `burst` (`Limits::send_every`, `send_burst`).
+    pub fn paced(mut self, every: Duration, burst: f64) -> Self {
+        self.pacing = (every, burst);
+        let recent = self.sent_mark.as_deref().is_some_and(sent_recently);
+        self.pacer = SendPacer::with(recent, every, burst);
+        self.restore_pause();
+        self
+    }
+
     /// Remembers sends in `mark`; one within the last minute (an earlier run
-    /// of the app) means starting without a burst.
+    /// of the app) means starting without a burst, and a pause Telegram asked
+    /// for still holds after a restart.
     pub fn remembering(mut self, mark: std::path::PathBuf) -> Self {
         if sent_recently(&mark) {
-            self.pacer = SendPacer::new(true);
+            self.pacer = SendPacer::with(true, self.pacing.0, self.pacing.1);
         }
         self.sent_mark = Some(mark);
+        self.restore_pause();
         self
+    }
+
+    fn restore_pause(&self) {
+        let Some(mark) = &self.sent_mark else { return };
+        let until = std::fs::read_to_string(mark.with_extension("pause"))
+            .ok()
+            .and_then(|t| t.trim().parse::<u64>().ok());
+        if let Some(left) = until
+            .map(|u| u.saturating_sub(unix_now()))
+            .filter(|s| *s > 0)
+        {
+            self.pacer.pause_for(Duration::from_secs(left));
+        }
     }
 
     fn method_url(&self, method: &str) -> String {
@@ -204,7 +230,7 @@ impl Telegram {
         bytes: &[u8],
     ) -> Result<(Vec<u8>, String), CoreError> {
         let mut random = [0u8; 16];
-        getrandom::fill(&mut random)
+        crate::env::fill_random(&mut random)
             .map_err(|_| CoreError::Internal("no random numbers".to_owned()))?;
         let boundary = format!("dc{}", crate::disk_cache::hex(&random));
         let name = clean_name(name);
@@ -269,6 +295,11 @@ impl Telegram {
         if let Err(CoreError::RateLimited { retry_after }) = result {
             log::warn!("rate limited: sends paused {retry_after} s");
             self.pacer.pause_for(Duration::from_secs(*retry_after));
+            // a restart inside the pause must not send either (the simulation caught it, K1 Gate 3)
+            if let Some(mark) = &self.sent_mark {
+                let until = unix_now().saturating_add((*retry_after).min(MAX_PAUSE_SECS));
+                let _ = std::fs::write(mark.with_extension("pause"), until.to_string());
+            }
         }
     }
 
@@ -323,9 +354,7 @@ impl Telegram {
 }
 
 fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+    crate::env::now_unix()
 }
 
 /// Whether `mark` says this account sent within the last minute.
@@ -470,6 +499,9 @@ fn judge<T: DeserializeOwned>(
 /// chat is a supergroup; 1 per 3 s drew a refusal after 40 sends, Task 1.8;
 /// 1 per 3.5 s ran 10 minutes clean, Task 1.9) — and a full stop after
 /// Telegram says `retry_after`.
+pub(crate) const SEND_EVERY: Duration = Duration::from_millis(3500);
+pub(crate) const SEND_BURST: f64 = 2.0;
+
 pub(crate) struct SendPacer {
     state: Mutex<(TokenBucket, Option<Instant>)>,
 }
@@ -478,8 +510,12 @@ impl SendPacer {
     /// `recent`: this account sent within the last minute, so the burst is
     /// already spent.
     pub(crate) fn new(recent: bool) -> Self {
+        Self::with(recent, SEND_EVERY, SEND_BURST)
+    }
+
+    pub(crate) fn with(recent: bool, every: Duration, burst: f64) -> Self {
         let now = Instant::now();
-        let mut bucket = TokenBucket::new(1.0 / 3.5, 2.0, now);
+        let mut bucket = TokenBucket::new(1.0 / every.as_secs_f64().max(1e-6), burst.max(1.0), now);
         while recent && bucket.try_take(now) {}
         Self {
             state: Mutex::new((bucket, None)),
@@ -694,6 +730,44 @@ mod tests {
         let start = tokio::time::Instant::now();
         tg.pacer.acquire().await;
         assert_eq!(start.elapsed(), std::time::Duration::from_millis(3500));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pause_telegram_asked_for_holds_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("sent");
+        std::fs::write(mark.with_extension("pause"), (unix_now() + 30).to_string()).unwrap();
+        let tg = Telegram::new(
+            crate::http::client().unwrap(),
+            "http://127.0.0.1:9".to_owned(),
+            Secret::new(TOKEN.to_owned()),
+            "-1".to_owned(),
+        )
+        .unwrap()
+        .remembering(mark.clone());
+        let start = tokio::time::Instant::now();
+        tg.pacer.acquire().await;
+        assert!(
+            start.elapsed() >= std::time::Duration::from_secs(29),
+            "{:?}",
+            start.elapsed()
+        );
+        std::fs::write(mark.with_extension("pause"), (unix_now() - 5).to_string()).unwrap();
+        let after = Telegram::new(
+            crate::http::client().unwrap(),
+            "http://127.0.0.1:9".to_owned(),
+            Secret::new(TOKEN.to_owned()),
+            "-1".to_owned(),
+        )
+        .unwrap()
+        .remembering(mark);
+        let start = tokio::time::Instant::now();
+        after.pacer.acquire().await;
+        assert_eq!(
+            start.elapsed(),
+            std::time::Duration::ZERO,
+            "a pause that ended holds nothing"
+        );
     }
 
     #[tokio::test]

@@ -34,7 +34,8 @@ pub enum Kind {
 /// second without a rate limit; a fling of 2,000 through the core ran at 22 a
 /// second with 12 at once and 40/s, 44 with 24 and 60/s (no rate limit), and
 /// no faster with 32 and 80/s — the default sits below that ceiling. Set in code, not by
-/// users: `reads_per_sec` > 0, `read_burst` ≥ 1, `max_running` > `reserved_high`.
+/// users: `reads_per_sec` > 0, `read_burst` ≥ 1, `max_running` > `reserved_high`,
+/// `send_every` > 0, `send_burst` ≥ 1.
 #[derive(Debug, Clone)]
 pub struct Limits {
     pub max_running: usize,
@@ -47,6 +48,10 @@ pub struct Limits {
     pub read_burst: f64,
     /// A job that takes longer fails (a slow trickle keeps resetting read timeouts).
     pub job_timeout: Duration,
+    /// Sends per bot: one every `send_every`, bursts of `send_burst` (see `telegram::SendPacer`).
+    /// Policy as data (CORE_PLAN §4.5): the apps keep the default; the simulation runs faster.
+    pub send_every: Duration,
+    pub send_burst: f64,
 }
 
 impl Default for Limits {
@@ -60,6 +65,8 @@ impl Default for Limits {
             reads_per_sec: 60.0,
             read_burst: 24.0,
             job_timeout: Duration::from_secs(300),
+            send_every: crate::telegram::SEND_EVERY,
+            send_burst: crate::telegram::SEND_BURST,
         }
     }
 }
