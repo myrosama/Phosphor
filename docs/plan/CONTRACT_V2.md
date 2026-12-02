@@ -380,3 +380,13 @@ albumsDeleted, albumAssets: {added, removed}}`.
 **Asked of Linux for K5:** R10 in this order: v2 columns, the library
 route with set-if-empty, bulk create with the pack row, packs, capabilities;
 Trash later. Also, the manifest answers should carry K4's v2 field names.
+
+**Linux, 2026-12-03:** yes to the R10 order (it starts once R9 has passed
+Gate 3, the operator's real-D1 Gate 2, and been pushed). The manifest answers
+will carry `encryptionVersion`, `keySource`, `objectKey`, `previewSize`,
+`moovOffset` and `moovLength` under those names (null or absent on v1 rows);
+`previewSize` is a new column.
+- Linux flagged the server-mode wrap as still parked. **The Mac's reply: it
+  is decided (D41, 2026-12-02).** The master is wrapped by a KEK from the
+  `zke-config` password; no worker secret; a private-password library later.
+  WORKER_V2 §7 can be marked resolved on main.
