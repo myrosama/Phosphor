@@ -268,7 +268,15 @@ impl Core {
             let _ = std::fs::remove_dir_all(self.config.data_dir.join("uploads"));
         }
         if let Some(old) = account.as_ref() {
-            old.alive.store(false, Ordering::Relaxed); // a sync still running for it stops before its next batch
+            old.alive.store(false, Ordering::SeqCst); // a sync still running for it stops before its next batch
+        }
+        // a master kept for another account never outlives it
+        if let Some(store) = self.key_store.get()
+            && store
+                .get(MASTER_SLOT)
+                .is_some_and(|kept| !kept.starts_with(&account_tag(&session)))
+        {
+            store.set(MASTER_SLOT, None);
         }
         let path = self.index_path(&session);
         // only this account's index stays: also one left by another account before this launch
@@ -308,10 +316,11 @@ impl Core {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         if let Some(gone) = gone {
-            gone.alive.store(false, Ordering::Relaxed);
-            if let Some(store) = self.key_store.get() {
-                store.set(&master_slot(gone.worker.session()), None);
-            }
+            gone.alive.store(false, Ordering::SeqCst);
+        }
+        // also with no account loaded (signed out before any restore): the one slot goes
+        if let Some(store) = self.key_store.get() {
+            store.set(MASTER_SLOT, None);
         }
         // every account's index, also with no account loaded (signed out before any restore)
         remove_indexes(&self.config.data_dir, None);
@@ -819,18 +828,20 @@ impl Core {
     /// read. Reads never create one (K4 plan): a v2 photo in a library with
     /// no stored master is damage. The KDF runs off the async threads.
     async fn master(&self) -> Result<Arc<MasterKey>, CoreError> {
-        let (worker, cell) = {
+        let (worker, cell, alive) = {
             let account = self.account.read().map_err(|_| poisoned())?;
             let a = account.as_ref().ok_or(CoreError::SignedOut)?;
-            (a.worker.clone(), a.master.clone())
+            (a.worker.clone(), a.master.clone(), a.alive.clone())
         };
-        let slot = master_slot(worker.session());
+        let tag = account_tag(worker.session());
         let store = self.key_store.get().cloned();
         let master = cell
             .get_or_try_init(|| async {
+                // kept for this account only: the tag in front names it
                 if let Some(kept) = store
                     .as_ref()
-                    .and_then(|s| s.get(&slot))
+                    .and_then(|s| s.get(MASTER_SLOT))
+                    .and_then(|bytes| bytes.strip_prefix(tag.as_slice()).map(<[u8]>::to_vec))
                     .and_then(|bytes| MasterKey::kept(&bytes))
                 {
                     return Ok(Arc::new(kept));
@@ -858,7 +869,13 @@ impl Core {
                     .await?
                     .map_err(|_| CoreError::Internal("key work stopped".to_owned()))??;
                 if let Some(store) = &store {
-                    store.set(&slot, Some(opened.0.bytes()));
+                    let mut value = tag.to_vec();
+                    value.extend_from_slice(opened.0.bytes());
+                    store.set(MASTER_SLOT, Some(&value));
+                    // a sign-out between the open and this store erased the slot first: erase what it missed
+                    if !alive.load(Ordering::SeqCst) {
+                        store.set(MASTER_SLOT, None);
+                    }
                 }
                 Ok(Arc::new(opened.0))
             })
@@ -892,8 +909,8 @@ impl Core {
             Ok(key) => Arc::new(key),
             Err(crate::keys::KeyError::OtherMaster) => {
                 // the library's master changed (a row reset or restored): the kept copy goes, the next launch reopens
-                if let (Some(store), Ok(worker)) = (self.key_store.get(), self.worker()) {
-                    store.set(&master_slot(worker.session()), None);
+                if let Some(store) = self.key_store.get() {
+                    store.set(MASTER_SLOT, None);
                 }
                 return Err(crate::keys::KeyError::OtherMaster.into());
             }
@@ -1257,16 +1274,20 @@ async fn read_v2(
     })
 }
 
-/// The key store's name for an account's master: one per worker and user.
-fn master_slot(session: &Session) -> String {
+/// The key store's one slot for a kept master: one account is signed in at a
+/// time, so a sign-out erases it whatever is loaded. Its value is the
+/// account's tag, then the key.
+const MASTER_SLOT: &str = "master";
+
+/// Names an account (worker and user) without saying which.
+fn account_tag(session: &Session) -> [u8; 8] {
     let id = <sha2::Sha256 as sha2::Digest>::digest(format!(
         "{}\n{}",
         session.worker_url, session.user_id
     ));
-    format!(
-        "master-{}",
-        crate::disk_cache::hex(id.get(..8).unwrap_or_default())
-    )
+    let mut tag = [0u8; 8];
+    tag.copy_from_slice(id.get(..8).unwrap_or(&[0; 8]));
+    tag
 }
 
 /// Where a v2 picture is kept on disk: its own namespace beside v1's.
@@ -2278,6 +2299,7 @@ pub(crate) mod tests {
         assert_eq!(lock(&kept.0).len(), 1, "kept after the KDF");
         // the next launch: no KDF, no library call (the mock expects one in all)
         let session = core.worker().unwrap().session().clone();
+        let session_again = session.clone();
         drop(core);
         let mut config = config_in(&dir);
         config.telegram_api = server.uri();
@@ -2288,6 +2310,16 @@ pub(crate) mod tests {
         assert_eq!(reopened.bytes(), master.bytes(), "the kept master");
         core.sign_out().unwrap();
         assert!(lock(&kept.0).is_empty(), "signing out erases it");
+        // also with no account loaded, and a key kept for another account is never used and goes
+        kept.set(MASTER_SLOT, Some(&[7u8; 40]));
+        core.sign_out().unwrap();
+        assert!(lock(&kept.0).is_empty(), "signed out with nothing loaded");
+        kept.set(MASTER_SLOT, Some(&[7u8; 40]));
+        core.restore(session_again).unwrap();
+        assert!(
+            lock(&kept.0).is_empty(),
+            "another account's key went at restore"
+        );
     }
 
     #[tokio::test]
