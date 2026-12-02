@@ -1,0 +1,37 @@
+# Fuzzing the parsers of untrusted bytes (CORE_PLAN §11, K3 plan K3.4). Not in the workspace:
+# it needs a nightly toolchain. Run: `cargo +nightly fuzz run v2_mutate -- -max_total_time=600`.
+[package]
+name = "dc-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "=0.4.10"
+dc-core = { path = "../dc-core" }
+
+[workspace]
+
+[[bin]]
+name = "v2_mutate"
+path = "fuzz_targets/v2_mutate.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "v2_parse"
+path = "fuzz_targets/v2_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "keys_parse"
+path = "fuzz_targets/keys_parse.rs"
+test = false
+doc = false
+bench = false

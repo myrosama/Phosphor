@@ -210,6 +210,7 @@ mod tests {
             can_enable_incompat(INCOMPAT_V2_OBJECTS, devices, now, MIN_READER_WINDOW_SECS)
         };
         assert!(gate(&[new(0), new(29)]));
+        assert!(!gate(&[new(0), old(30)]), "exactly 30 days still counts");
         assert!(
             !gate(&[new(0), old(29)]),
             "an old phone used this month holds it back"

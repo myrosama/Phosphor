@@ -96,9 +96,9 @@ pub fn block_count(len: u64) -> u64 {
     len.div_ceil(BLOCK).max(1)
 }
 
-/// The exact stored length of a part of `len` plaintext bytes.
-pub fn sealed_len(len: u64) -> u64 {
-    HEADER_LEN as u64 + len + TAG_LEN * block_count(len)
+/// The exact stored length of a part of `len` plaintext bytes; `None` over a part.
+pub fn sealed_len(len: u64) -> Option<u64> {
+    (len <= PART_SIZE).then(|| HEADER_LEN as u64 + len + TAG_LEN * block_count(len))
 }
 
 /// The blocks and stored bytes that serve plaintext bytes `start..=end_inclusive`
@@ -113,7 +113,7 @@ pub struct BlockSpan {
 }
 
 pub fn block_span(part_len: u64, start: u64, end_inclusive: u64) -> Option<BlockSpan> {
-    if start > end_inclusive || end_inclusive >= part_len {
+    if start > end_inclusive || end_inclusive >= part_len || part_len > PART_SIZE {
         return None;
     }
     let (first, last) = (start / BLOCK, end_inclusive / BLOCK);
@@ -127,9 +127,10 @@ pub fn block_span(part_len: u64, start: u64, end_inclusive: u64) -> Option<Block
 
 /// Stored bytes of block `i` (plaintext and tag) inside a part of `part_len` bytes.
 fn block_range(part_len: u64, i: u64) -> Range<u64> {
-    let start = HEADER_LEN as u64 + i * (BLOCK + TAG_LEN);
-    let plain = part_len.saturating_sub(i * BLOCK).min(BLOCK);
-    start..start + plain + TAG_LEN
+    // saturating: an index past the part (refused by callers) never wraps around
+    let start = (HEADER_LEN as u64).saturating_add(i.saturating_mul(BLOCK + TAG_LEN));
+    let plain = part_len.saturating_sub(i.saturating_mul(BLOCK)).min(BLOCK);
+    start..start.saturating_add(plain + TAG_LEN)
 }
 
 /// Seals one part with a fresh salt and nonce prefix (drawn through `env`, so
@@ -156,8 +157,11 @@ pub(crate) fn seal_with(
         return Err(V2Error::TooLarge);
     }
     let bits = |b: u64| u32::try_from(b).map_err(|_| V2Error::BadContext);
-    let mut out =
-        Vec::with_capacity(usize::try_from(sealed_len(len)).map_err(|_| V2Error::TooLarge)?);
+    let mut out = Vec::with_capacity(
+        sealed_len(len)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or(V2Error::TooLarge)?,
+    );
     out.extend_from_slice(MAGIC);
     out.push(HEADER_VERSION);
     out.extend_from_slice(&bits(features.compat)?.to_be_bytes());
@@ -233,6 +237,14 @@ impl Opened {
         if block_size != &[BLOCK_SIZE_CODE] {
             return Err(V2Error::Unsupported("block size"));
         }
+        if plaintext_len > PART_SIZE {
+            return Err(V2Error::TooLarge);
+        }
+        let (file_key, commit) = derive(key, salt, bound, &ctx.encode()?);
+        if !bool::from(commit.ct_eq(commit_found)) {
+            return Err(V2Error::Commitment);
+        }
+        // after the commitment, which covers them: a damaged header reads as damaged, not as newer
         let found = Features {
             compat: u64::from(u32::from_be_bytes(*compat)),
             ro_compat: u64::from(u32::from_be_bytes(*ro_compat)),
@@ -243,13 +255,6 @@ impl Opened {
             Access::ReadOnly => true,
             Access::ReadWrite => false,
         };
-        if plaintext_len > PART_SIZE {
-            return Err(V2Error::TooLarge);
-        }
-        let (file_key, commit) = derive(key, salt, bound, &ctx.encode()?);
-        if !bool::from(commit.ct_eq(commit_found)) {
-            return Err(V2Error::Commitment);
-        }
         Ok(Self {
             cipher: Aes256Gcm::new(&(*file_key).into()),
             prefix,
@@ -271,8 +276,11 @@ impl Opened {
     /// returns its plaintext length. Nothing is usable unless it verifies.
     pub fn block(&self, i: u64, stored: &mut [u8]) -> Result<usize, V2Error> {
         let n = self.blocks();
+        if i >= n {
+            return Err(V2Error::Block(i));
+        }
         let want = self.block_range(i);
-        if i >= n || stored.len() as u64 != want.end - want.start {
+        if stored.len() as u64 != want.end - want.start {
             return Err(V2Error::Length {
                 expected: want.end - want.start,
                 found: stored.len() as u64,
@@ -281,9 +289,16 @@ impl Opened {
         let plain = stored.len().saturating_sub(TAG_USIZE);
         let (body, tag) = stored.split_at_mut(plain);
         let tag = Tag::try_from(&*tag).map_err(|_| V2Error::Block(i))?;
-        self.cipher
-            .decrypt_inout_detached(&nonce(&self.prefix, i, i + 1 == n)?, &[], body.into(), &tag)
-            .map_err(|_| V2Error::Block(i))?;
+        let nonce = nonce(&self.prefix, i, i + 1 == n)?;
+        if self
+            .cipher
+            .decrypt_inout_detached(&nonce, &[], body.into(), &tag)
+            .is_err()
+        {
+            // whatever the library left in the buffer is never usable
+            stored.fill(0);
+            return Err(V2Error::Block(i));
+        }
         Ok(plain)
     }
 }
@@ -295,8 +310,8 @@ pub fn open_part(
     mut sealed: Vec<u8>,
     plaintext_len: u64,
 ) -> Result<Vec<u8>, V2Error> {
-    let expected = sealed_len(plaintext_len.min(PART_SIZE));
-    if plaintext_len > PART_SIZE || sealed.len() as u64 != expected {
+    let expected = sealed_len(plaintext_len).ok_or(V2Error::TooLarge)?;
+    if sealed.len() as u64 != expected {
         return Err(V2Error::Length {
             expected,
             found: sealed.len() as u64,
@@ -350,11 +365,10 @@ fn derive(
     ctx: &[u8],
 ) -> (Zeroizing<[u8; 32]>, Zeroizing<[u8; 32]>) {
     let prk = hkdf_extract(salt, key.bytes());
-    let mut file_key = Zeroizing::new([0u8; 32]);
-    let mut commit = Zeroizing::new([0u8; 32]);
-    hkdf_expand(&prk, &[b"dc2 key", head, ctx], &mut *file_key);
-    hkdf_expand(&prk, &[b"dc2 commit", head, ctx], &mut *commit);
-    (file_key, commit)
+    (
+        hkdf_expand32(&prk, &[b"dc2 key", head, ctx]),
+        hkdf_expand32(&prk, &[b"dc2 commit", head, ctx]),
+    )
 }
 
 fn hmac(key: &[u8]) -> HmacSha256 {
@@ -369,22 +383,14 @@ pub(crate) fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> Zeroizing<[u8; 32]> {
     Zeroizing::new(mac.finalize().into_bytes().into())
 }
 
-/// Up to 255 × 32 bytes (RFC 5869); callers ask for 32.
-pub(crate) fn hkdf_expand(prk: &[u8; 32], info: &[&[u8]], out: &mut [u8]) {
-    let mut previous: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::new());
-    for (n, chunk) in (1..=255u8).zip(out.chunks_mut(32)) {
-        let mut mac = hmac(prk);
-        mac.update(&previous);
-        for part in info {
-            mac.update(part);
-        }
-        mac.update(&[n]);
-        let t = mac.finalize().into_bytes();
-        for (o, b) in chunk.iter_mut().zip(t.iter()) {
-            *o = *b;
-        }
-        *previous = t.to_vec();
+/// HKDF-Expand for one 32-byte output (RFC 5869's T(1)): every key here is 32 bytes.
+pub(crate) fn hkdf_expand32(prk: &[u8; 32], info: &[&[u8]]) -> Zeroizing<[u8; 32]> {
+    let mut mac = hmac(prk);
+    for part in info {
+        mac.update(part);
     }
+    mac.update(&[1]);
+    Zeroizing::new(mac.finalize().into_bytes().into())
 }
 
 #[cfg(test)]
@@ -458,9 +464,9 @@ mod tests {
         for (salt, info, prk, okm) in cases {
             let got = hkdf_extract(&hex(salt), &[0x0b; 22]);
             assert_eq!(got.to_vec(), hex(prk));
-            let mut out = [0u8; 42];
-            hkdf_expand(&got, &[&hex(info)], &mut out);
-            assert_eq!(out.to_vec(), hex(okm));
+            // T(1), the first 32 bytes of the 42 the RFC derives
+            let out = hkdf_expand32(&got, &[&hex(info)]);
+            assert_eq!(out.to_vec(), hex(okm)[..32]);
         }
     }
 
@@ -471,7 +477,7 @@ mod tests {
         for len in [0, 1, b - 1, b, b + 1, 2 * b, 3 * b + 5] {
             let plain = data(len, 3);
             let sealed = seal(&k, &ctx("a"), &plain);
-            assert_eq!(sealed.len() as u64, sealed_len(len as u64), "{len}");
+            assert_eq!(Some(sealed.len() as u64), sealed_len(len as u64), "{len}");
             let opened = open_part(&k, &ctx("a"), sealed, len as u64).unwrap();
             assert_eq!(opened, plain, "{len}");
         }
@@ -649,6 +655,36 @@ mod tests {
     }
 
     #[test]
+    fn a_newer_header_asks_for_an_update_and_a_size_over_a_part_is_refused() {
+        let k = key(1);
+        let sealed = seal(&k, &ctx("a"), b"x");
+        for (at, what) in [(3, "header version"), (16, "algorithm"), (17, "block size")] {
+            let mut newer = sealed.clone();
+            newer[at] += 1;
+            assert_eq!(
+                Opened::open(&newer, &k, &ctx("a"), 1).err(),
+                Some(V2Error::Unsupported(what))
+            );
+        }
+        // a feature bit flipped in storage is damage (the commitment covers it), not a newer file
+        let mut damaged = sealed.clone();
+        damaged[15] ^= 1;
+        assert_eq!(
+            Opened::open(&damaged, &k, &ctx("a"), 1).err(),
+            Some(V2Error::Commitment)
+        );
+        assert_eq!(
+            Opened::open(&sealed, &k, &ctx("a"), PART_SIZE + 1).err(),
+            Some(V2Error::TooLarge)
+        );
+        assert_eq!(
+            open_part(&k, &ctx("a"), sealed, PART_SIZE + 1),
+            Err(V2Error::TooLarge)
+        );
+        assert_eq!(sealed_len(PART_SIZE + 1), None);
+    }
+
+    #[test]
     fn unknown_feature_bits_follow_their_class() {
         let k = key(1);
         let seal_bits = |f: Features| seal_with(&k, &ctx("a"), b"x", f, &[7; 32], &[9; 7]).unwrap();
@@ -696,8 +732,15 @@ mod tests {
             let opened = Opened::open(&sealed, &k, &ctx("a"), claimed as u64).unwrap();
             let last = opened.blocks() - 1;
             let r = opened.block_range(last);
+            // padded to the claimed length, so the block itself is what refuses
             let mut stored = sealed[r.start as usize..(r.end as usize).min(sealed.len())].to_vec();
-            assert!(opened.block(last, &mut stored).is_err(), "{claimed}");
+            stored.resize((r.end - r.start) as usize, 0);
+            assert_eq!(
+                opened.block(last, &mut stored),
+                Err(V2Error::Block(last)),
+                "{claimed}"
+            );
+            assert!(stored.iter().all(|b| *b == 0), "a refused block is wiped");
         }
     }
 
@@ -740,6 +783,10 @@ mod tests {
         for _ in 0..200 {
             let len = rng.below(3 * BLOCK + 2) as usize;
             let sealed = seal(&k, &ctx("p"), &data(len, 9));
+            assert_eq!(
+                open_part(&k, &ctx("p"), sealed.clone(), len as u64).unwrap(),
+                data(len, 9)
+            );
             let mut bad = sealed.clone();
             let at = rng.below(bad.len() as u64) as usize;
             bad[at] ^= 1 << rng.below(8);
@@ -776,5 +823,12 @@ mod tests {
         }
         assert_eq!(block_span(10, 5, 10), None);
         assert_eq!(block_span(10, 6, 5), None);
+        // a size from the worker past a part, and a block index past the end
+        assert_eq!(block_span(u64::MAX, u64::MAX - 2, u64::MAX - 1), None);
+        let opened = Opened::open(&seal(&k, &ctx("r"), b"x"), &k, &ctx("r"), 1).unwrap();
+        assert_eq!(
+            opened.block(u64::MAX, &mut [0u8; 17]),
+            Err(V2Error::Block(u64::MAX))
+        );
     }
 }
