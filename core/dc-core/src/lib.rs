@@ -10,6 +10,7 @@ mod error;
 pub mod format;
 pub mod http;
 pub mod index;
+pub mod keys;
 pub mod logging;
 pub mod media_server;
 pub mod reader;
@@ -19,6 +20,9 @@ pub mod session;
 pub mod telegram;
 pub mod timeline;
 pub mod upload;
+pub mod v2;
+#[cfg(test)]
+mod v2_vectors;
 pub mod worker;
 
 pub use crate::core::{Core, CoreConfig, TELEGRAM_API};

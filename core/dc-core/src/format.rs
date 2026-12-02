@@ -25,6 +25,14 @@ pub struct Features {
     pub incompat: u64,
 }
 
+/// The library holds v2 objects (K3's container and wrapped keys); older
+/// cores cannot read them. Numbered now so every implementation agrees; it
+/// joins `KNOWN`, and `READER_VERSION` becomes 2, when reads on v2 land (K4).
+pub const INCOMPAT_V2_OBJECTS: u64 = 1 << 0;
+/// How long a device may go unseen before it no longer holds back a new
+/// incompat feature (D40's working default).
+pub const MIN_READER_WINDOW_SECS: i64 = 30 * 24 * 3600;
+
 impl Features {
     /// What this core understands. Grows by adding bits, never by reusing one.
     pub const KNOWN: Features = Features {
@@ -185,6 +193,38 @@ pub fn can_enable_incompat(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn v2_objects_wait_for_every_device_seen_within_30_days() {
+        let now = 2_000_000_000;
+        let day = 24 * 3600;
+        let new = |days_ago: i64| DeviceSeen {
+            knows_incompat: INCOMPAT_V2_OBJECTS,
+            last_seen_unix: now - days_ago * day,
+        };
+        let old = |days_ago: i64| DeviceSeen {
+            knows_incompat: 0,
+            last_seen_unix: now - days_ago * day,
+        };
+        let gate = |devices: &[DeviceSeen]| {
+            can_enable_incompat(INCOMPAT_V2_OBJECTS, devices, now, MIN_READER_WINDOW_SECS)
+        };
+        assert!(gate(&[new(0), new(29)]));
+        assert!(
+            !gate(&[new(0), old(29)]),
+            "an old phone used this month holds it back"
+        );
+        assert!(
+            gate(&[new(0), old(31)]),
+            "one unseen for a month must update first"
+        );
+        assert!(!gate(&[]));
+        assert_eq!(
+            Features::KNOWN.incompat & INCOMPAT_V2_OBJECTS,
+            0,
+            "not before K4 reads v2"
+        );
+    }
 
     const A: u64 = 1 << 0;
     const B: u64 = 1 << 1;

@@ -60,6 +60,16 @@ impl Key {
         }
     }
 
+    /// The bytes, to wrap this key under a v2 master key (K3's legacy wrap).
+    pub(crate) fn raw(&self) -> &[u8; 32] {
+        &self.bytes
+    }
+
+    /// A v1 key unwrapped from a v2 master key.
+    pub(crate) fn from_secret(bytes: Zeroizing<[u8; 32]>) -> Self {
+        Self { bytes }
+    }
+
     fn cipher(&self) -> Aes256Gcm {
         Aes256Gcm::new(&(*self.bytes).into())
     }
