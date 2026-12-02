@@ -225,7 +225,9 @@ way (one delete, everywhere, with a 30-day Recently Deleted)?
 - **Also proposed:** show photos that are on the phone from the phone's own
   copy (instant), as videos already do.
 
-## What protects the master key when the worker holds the password (K3, 2026-12-02) — OPEN
+## What protects the master key when the worker holds the password (K3, 2026-12-02) — DECIDED (D41)
+
+**Decided by the operator 2026-12-02:** the recommendation below: (a) now, and (c) later as an opt-in private library. (b) is not built.
 
 **Today:** the phone gets the library's password from the worker
 (`zke-config`), and the worker keeps it in its database in the clear.
