@@ -20,7 +20,7 @@ use dc_core::sched::Class;
 use dc_core::session::{Deployment, HOSTED_API};
 use dc_core::v2::{Context, Role, seal_part};
 use dc_core::{Core, CoreConfig, CoreError};
-use wiremock::matchers::{method, path};
+use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 type Error = Box<dyn std::error::Error>;
@@ -183,6 +183,7 @@ async fn main() -> Result<(), Error> {
     let parts = u32::try_from(plain.len().div_ceil(usize::try_from(PART_SIZE)?))?;
     let telegram = real.telegram().await?;
     let mut sent = Vec::new();
+    let mut failed = None;
     for (i, chunk) in (0..parts).zip(plain.chunks(usize::try_from(PART_SIZE)?)) {
         let ctx = Context {
             object_id: &object_id,
@@ -193,10 +194,22 @@ async fn main() -> Result<(), Error> {
         };
         let sealed = seal_part(&key, &ctx, chunk)?;
         let (t, name) = (telegram.clone(), format!("{object_id}.part{:03}", i + 1));
-        let s = real
+        match real
             .run(async move { t.send_document(&name, sealed).await })
-            .await??;
-        sent.push(s);
+            .await
+        {
+            Ok(Ok(s)) => sent.push(s),
+            // what was sent so far is deleted below before the error is reported
+            other => {
+                failed = Some(
+                    format!("a send failed: {other:?}")
+                        .chars()
+                        .take(200)
+                        .collect::<String>(),
+                );
+                break;
+            }
+        }
     }
     println!("sent {} v2 parts", sent.len());
 
@@ -216,9 +229,12 @@ async fn main() -> Result<(), Error> {
         sha: <sha2::Sha256 as sha2::Digest>::digest(&plain).to_vec(),
     };
     // its own task: even a panic there cannot skip the clean-up below
-    let result = match tokio::spawn(play(run)).await {
-        Ok(result) => result.map_err(|e| e.to_string()),
-        Err(e) => Err(format!("the timing stopped: {e}")),
+    let result = match failed {
+        Some(e) => Err(e),
+        None => match tokio::spawn(play(run)).await {
+            Ok(result) => result.map_err(|e| e.to_string()),
+            Err(e) => Err(format!("the timing stopped: {e}")),
+        },
     };
 
     // 5. always delete the fresh messages
@@ -279,10 +295,12 @@ async fn play(run: Run) -> Result<(), SendError> {
         .mount(&fake)
         .await;
     Mock::given(path("/api/server/telegram-config"))
+        .and(header("authorization", "Bearer tok"))
         .respond_with(ResponseTemplate::new(200).set_body_json(telegram_config))
         .mount(&fake)
         .await;
     Mock::given(path("/api/server/zke-config"))
+        .and(header("authorization", "Bearer tok"))
         .respond_with(ResponseTemplate::new(200).set_body_json(
             serde_json::json!({"enabled": true, "password": TEST_PASSWORD, "salt": "c2FsdC1zYWx0LXNhbHQhIQ=="}),
         ))
@@ -295,6 +313,7 @@ async fn play(run: Run) -> Result<(), SendError> {
         .collect();
     Mock::given(method("GET"))
         .and(path(format!("/api/assets/{object_id}/dc-manifest")))
+        .and(header("authorization", "Bearer tok"))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "chunks": chunks, "fileSize": size, "mimeType": mime, "encryptionMode": "client",
             "encryptionVersion": 2, "keySource": "wrapped", "objectKey": object_key,
@@ -303,6 +322,7 @@ async fn play(run: Run) -> Result<(), SendError> {
         .mount(&fake)
         .await;
     Mock::given(path("/api/v2/library"))
+        .and(header("authorization", "Bearer tok"))
         .respond_with(
             ResponseTemplate::new(200)
                 .set_body_json(serde_json::json!({"kdf": kdf, "masterKeyWrap": blob})),

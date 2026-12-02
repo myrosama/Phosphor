@@ -12,6 +12,7 @@ use tokio::time::Instant;
 
 use bytes::Bytes;
 use tokio::sync::OnceCell;
+use zeroize::Zeroizing;
 
 use crate::chunk_plan::PartSlices;
 use crate::disk_cache::DiskCache;
@@ -106,11 +107,24 @@ struct Account {
     alive: Arc<AtomicBool>,
     ahead: Arc<Ahead>,
     /// The library's master key, opened on the first v2 read (K4.3): a v1 library never runs the KDF.
-    master: Arc<OnceCell<Arc<MasterKey>>>,
+    master: Arc<tokio::sync::Mutex<MasterState>>,
     /// v2 photos' keys, opened as they are read; dropped when a photo goes (D36).
     object_keys: Arc<Mutex<HashMap<String, Arc<ObjectKey>>>>,
     /// v2 parts' headers by file id, so a range costs one request, not two.
     headers: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    /// v2 videos whose start and `moov` were already fetched ahead.
+    warmed: Arc<Mutex<std::collections::HashSet<String>>>,
+}
+
+/// Videos remembered as fetched ahead; past it the set starts again.
+const WARMED_MAX: usize = 256;
+
+/// The account's master key once opened, and the last attempt that failed (so
+/// the same password, settings and wrap do not run the KDF again).
+#[derive(Default)]
+struct MasterState {
+    key: Option<Arc<MasterKey>>,
+    failed: Option<[u8; 32]>,
 }
 
 /// Opened photo keys kept per account; past it one is dropped (it is opened again when read).
@@ -126,6 +140,10 @@ struct Ahead {
     asked: Mutex<std::collections::HashSet<String>>,
     /// At most `PATHS_AT_ONCE` `getFile` calls at a time.
     slots: Arc<tokio::sync::Semaphore>,
+    /// The latest picture asked for on screen, its rendition and how far around it.
+    centre: Mutex<Option<(String, Rendition, usize)>>,
+    /// A pass is running (one per account).
+    running: AtomicBool,
 }
 
 /// Paths fetched ahead on each side of a thumbnail on screen, and of the photo opened.
@@ -274,6 +292,7 @@ impl Core {
         if let Some(store) = self.key_store.get()
             && store
                 .get(MASTER_SLOT)
+                .map(Zeroizing::new)
                 .is_some_and(|kept| !kept.starts_with(&account_tag(&session)))
         {
             store.set(MASTER_SLOT, None);
@@ -300,10 +319,13 @@ impl Core {
             ahead: Arc::new(Ahead {
                 asked: Mutex::default(),
                 slots: Arc::new(tokio::sync::Semaphore::new(PATHS_AT_ONCE)),
+                centre: Mutex::default(),
+                running: AtomicBool::new(false),
             }),
             master: Arc::default(),
             object_keys: Arc::default(),
             headers: Arc::default(),
+            warmed: Arc::default(),
         });
         Ok(())
     }
@@ -406,16 +428,31 @@ impl Core {
         let stored = index
             .manifest(asset_id, 0)?
             .and_then(|json| serde_json::from_str::<AssetManifest>(&json).ok());
-        let cached = {
+        let (cached, headers) = {
             let account = self.account.read().map_err(|_| poisoned())?;
             let a = account.as_ref().ok_or(CoreError::SignedOut)?;
             lock(&a.object_keys).remove(asset_id);
-            lock(&a.manifests).remove(asset_id).map(|(m, _)| m)
+            lock(&a.parts).remove_asset(asset_id);
+            (
+                lock(&a.manifests).remove(asset_id).map(|(m, _)| m),
+                a.headers.clone(),
+            )
         };
         if let Some(m) = stored.map(Arc::new).or(cached) {
+            let mut headers = lock(&headers);
+            for file_id in m
+                .chunks
+                .iter()
+                .map(|c| &c.file_id)
+                .chain([&m.preview_id, &m.original_id])
+            {
+                headers.remove(file_id);
+            }
+            drop(headers);
             let session = self.worker()?.session().clone();
             if m.is_v2() {
-                self.media.remove(&v2_cache_name(&session, &m.preview_id));
+                self.media
+                    .remove(&v2_cache_name(&session, asset_id, &m.preview_id));
             }
             for rendition in [Rendition::Thumbnail, Rendition::Preview] {
                 if let Ok((_, file_id, stored, true)) = image_file(&m, rendition) {
@@ -437,10 +474,10 @@ impl Core {
     /// route is a permanent fallback. From the phone's stored manifest only:
     /// an asset never seen is v1 until the index says otherwise.
     pub fn video_from_core(&self, asset_id: &str) -> bool {
-        let fresh = crate::env::now_unix().saturating_sub(crate::index::MANIFEST_KEEP_SECS);
+        // any stored manifest, however old: an asset written as v2 never becomes v1
         self.index()
             .ok()
-            .and_then(|index| index.manifest(asset_id, fresh).ok().flatten())
+            .and_then(|index| index.manifest(asset_id, 0).ok().flatten())
             .and_then(|json| serde_json::from_str::<AssetManifest>(&json).ok())
             .is_some_and(|m| m.is_v2())
     }
@@ -696,7 +733,11 @@ impl Core {
         if let Ok(account) = self.account.read()
             && let Some(a) = account.as_ref()
         {
-            lock(&a.ahead.asked).insert(file_id.clone());
+            let mut asked = lock(&a.ahead.asked);
+            if asked.len() > PATHS_ASKED_MAX {
+                asked.clear();
+            }
+            asked.insert(file_id.clone());
         }
         let name = cache_name(self.worker()?.session(), &file_id, stored);
         if keep {
@@ -738,7 +779,7 @@ impl Core {
             .filter(|_| !manifest.preview_id.is_empty())
             .ok_or(CoreError::NotFound)?;
         let file_id = manifest.preview_id.clone();
-        let name = v2_cache_name(self.worker()?.session(), &file_id);
+        let name = v2_cache_name(self.worker()?.session(), asset_id, &file_id);
         let image = |bytes| Image {
             bytes,
             mime: "image/jpeg".to_owned(),
@@ -828,61 +869,117 @@ impl Core {
     /// read. Reads never create one (K4 plan): a v2 photo in a library with
     /// no stored master is damage. The KDF runs off the async threads.
     async fn master(&self) -> Result<Arc<MasterKey>, CoreError> {
-        let (worker, cell, alive) = {
+        let (worker, state, alive) = {
             let account = self.account.read().map_err(|_| poisoned())?;
             let a = account.as_ref().ok_or(CoreError::SignedOut)?;
             (a.worker.clone(), a.master.clone(), a.alive.clone())
         };
+        // one open at a time: the tiles of a screen wait for it instead of each running the KDF
+        let mut st = state.lock().await;
+        if let Some(key) = &st.key {
+            return Ok(key.clone());
+        }
         let tag = account_tag(worker.session());
         let store = self.key_store.get().cloned();
-        let master = cell
-            .get_or_try_init(|| async {
-                // kept for this account only: the tag in front names it
-                if let Some(kept) = store
-                    .as_ref()
-                    .and_then(|s| s.get(MASTER_SLOT))
-                    .and_then(|bytes| bytes.strip_prefix(tag.as_slice()).map(<[u8]>::to_vec))
-                    .and_then(|bytes| MasterKey::kept(&bytes))
-                {
-                    return Ok(Arc::new(kept));
-                }
-                let password = self
-                    .encryption()
-                    .await?
-                    .password
-                    .ok_or(CoreError::NotProvisioned)?;
-                let keys = self
-                    .run(async move { worker.library_keys().await })
-                    .await??;
-                let (Some(kdf), Some(blob)) = (keys.kdf, keys.master_key_wrap) else {
-                    return Err(CoreError::Corrupt(
-                        "a v2 photo in a library with no master key".to_owned(),
-                    ));
-                };
-                let opened = self
-                    .run(async move {
-                        tokio::task::spawn_blocking(move || {
-                            crate::keys::open_master(password.expose(), &kdf, &blob)
-                        })
-                        .await
-                    })
-                    .await?
-                    .map_err(|_| CoreError::Internal("key work stopped".to_owned()))??;
-                if let Some(store) = &store {
-                    let mut value = tag.to_vec();
-                    value.extend_from_slice(opened.0.bytes());
-                    store.set(MASTER_SLOT, Some(&value));
-                    // a sign-out between the open and this store erased the slot first: erase what it missed
-                    if !alive.load(Ordering::SeqCst) {
-                        store.set(MASTER_SLOT, None);
-                    }
-                }
-                Ok(Arc::new(opened.0))
+        // kept for this account only: the tag in front names it
+        if let Some(kept) = store
+            .as_ref()
+            .and_then(|s| s.get(MASTER_SLOT))
+            .map(Zeroizing::new)
+            .and_then(|bytes| bytes.strip_prefix(tag.as_slice()).and_then(MasterKey::kept))
+        {
+            let key = Arc::new(kept);
+            st.key = Some(key.clone());
+            return Ok(key);
+        }
+        let password = self
+            .encryption()
+            .await?
+            .password
+            .ok_or(CoreError::NotProvisioned)?;
+        let keys = self
+            .run(async move { worker.library_keys().await })
+            .await??;
+        let (Some(kdf), Some(blob)) = (keys.kdf, keys.master_key_wrap) else {
+            return Err(CoreError::Corrupt(
+                "a v2 photo in a library with no master key".to_owned(),
+            ));
+        };
+        // the same password, settings and wrap that failed before fail again: not another KDF for it
+        let attempt: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(
+            [
+                password.expose().as_bytes(),
+                b"\0",
+                kdf.as_bytes(),
+                b"\0",
+                blob.as_bytes(),
+            ]
+            .concat(),
+        )
+        .into();
+        if st.failed == Some(attempt) {
+            return Err(CoreError::Corrupt(
+                "the library's password does not open its master key".to_owned(),
+            ));
+        }
+        let opened = self
+            .run(async move {
+                tokio::task::spawn_blocking(move || {
+                    crate::keys::open_master(password.expose(), &kdf, &blob)
+                })
+                .await
             })
             .await?
-            .clone();
-        self.still_signed_in(|a| Arc::ptr_eq(&a.master, &cell))?;
-        Ok(master)
+            .map_err(|_| CoreError::Internal("key work stopped".to_owned()))?;
+        let opened = match opened {
+            Ok(opened) => opened,
+            Err(e) => {
+                st.failed = Some(attempt);
+                return Err(e.into());
+            }
+        };
+        if let Some(store) = &store {
+            let mut value = Zeroizing::new(tag.to_vec());
+            value.extend_from_slice(opened.0.bytes());
+            store.set(MASTER_SLOT, Some(&value));
+            // a sign-out between the open and this store erased the slot first: erase what it missed
+            if !alive.load(Ordering::SeqCst) {
+                store.set(MASTER_SLOT, None);
+            }
+        }
+        let key = Arc::new(opened.0);
+        st.key = Some(key.clone());
+        drop(st);
+        self.still_signed_in(|a| Arc::ptr_eq(&a.master, &state))?;
+        Ok(key)
+    }
+
+    /// A photo's key names another master than the one in hand. Only if the
+    /// library row names another one too (one request, no KDF) was the kept
+    /// copy wrong: then it goes, and the next read opens the row's. A single
+    /// damaged photo key changes nothing.
+    async fn master_changed(&self, held: &MasterKey) -> Result<(), CoreError> {
+        let (worker, state) = {
+            let account = self.account.read().map_err(|_| poisoned())?;
+            let a = account.as_ref().ok_or(CoreError::SignedOut)?;
+            (a.worker.clone(), a.master.clone())
+        };
+        let keys = self
+            .run(async move { worker.library_keys().await })
+            .await??;
+        let row_id = keys
+            .master_key_wrap
+            .as_deref()
+            .and_then(crate::keys::blob_master_id);
+        if row_id.is_some_and(|id| id != held.id()) {
+            if let Some(store) = self.key_store.get() {
+                store.set(MASTER_SLOT, None);
+            }
+            let mut st = state.lock().await;
+            st.key = None;
+            st.failed = None;
+        }
+        Ok(())
     }
 
     /// A v2 photo's key, opened once and kept for the scheduler's reads.
@@ -908,20 +1005,20 @@ impl Core {
         let key = match crate::keys::open_object_key(&master, asset_id, source, wrapped) {
             Ok(key) => Arc::new(key),
             Err(crate::keys::KeyError::OtherMaster) => {
-                // the library's master changed (a row reset or restored): the kept copy goes, the next launch reopens
-                if let Some(store) = self.key_store.get() {
-                    store.set(MASTER_SLOT, None);
-                }
+                self.master_changed(&master).await?;
                 return Err(crate::keys::KeyError::OtherMaster.into());
             }
             Err(e) => return Err(e.into()),
         };
         let mut keys = lock(&keys);
         if keys.len() >= OBJECT_KEYS_MAX {
-            // shortcut: drops one arbitrary key; a read that needed it fails once and is asked again.
-            // Upgrade to an LRU if grids of thousands of v2 photos show it.
-            if let Some(any) = keys.keys().next().cloned() {
-                keys.remove(&any);
+            // one no read holds (a read under way holds its key); shortcut: any such one, not the least used
+            if let Some(unused) = keys
+                .iter()
+                .find(|(_, k)| Arc::strong_count(k) == 1)
+                .map(|(id, _)| id.clone())
+            {
+                keys.remove(&unused);
             }
         }
         keys.insert(asset_id.to_owned(), key);
@@ -970,60 +1067,107 @@ impl Core {
             return;
         };
         let Some(a) = account.as_ref() else { return };
+        {
+            let mut centre = lock(&a.ahead.centre);
+            if centre.as_ref().is_some_and(|(id, ..)| id == asset_id) {
+                return; // nothing moved
+            }
+            *centre = Some((asset_id.to_owned(), rendition, n));
+        }
+        // one pass at a time per account (Gate 3): a running pass takes the latest centre when it ends
+        if a.ahead.running.swap(true, Ordering::SeqCst) {
+            return;
+        }
         // the screen's own reads may not have made the Telegram client yet: whoever is first makes it
         let (cell, make) = (a.telegram.clone(), self.telegram_maker(a.worker.clone()));
         let (index, ahead, alive) = (a.index.clone(), a.ahead.clone(), a.alive.clone());
         let (session, media) = (a.worker.session().clone(), self.media.clone());
         drop(account);
-        let asset_id = asset_id.to_owned();
+        let mut make = Some(make);
         self.handle.spawn(async move {
             tokio::time::sleep(PATHS_SETTLE).await;
-            let wanted = tokio::task::spawn_blocking(move || {
-                let fresh = crate::env::now_unix().saturating_sub(crate::index::MANIFEST_KEEP_SECS);
-                let ids = index.neighbours(&asset_id, n).unwrap_or_default();
-                let wanted: Vec<String> = ids
-                    .iter()
-                    .filter_map(|id| index.manifest(id, fresh).ok().flatten())
-                    .filter_map(|json| serde_json::from_str::<AssetManifest>(&json).ok())
-                    .filter_map(|m| image_file(&m, rendition).ok())
-                    .filter(|(_, file_id, stored, keep)| {
-                        !(*keep && media.contains(&cache_name(&session, file_id, *stored)))
-                    })
-                    .map(|(_, file_id, ..)| file_id)
-                    .collect();
-                let mut asked = lock(&ahead.asked);
-                if asked.len() > PATHS_ASKED_MAX {
-                    asked.clear();
-                }
-                let wanted = wanted
-                    .into_iter()
-                    .filter(|f| asked.insert(f.clone()))
-                    .collect::<Vec<_>>();
-                drop(asked);
-                (wanted, ahead)
-            })
-            .await;
-            let Ok((wanted, ahead)) = wanted else { return };
-            if wanted.is_empty() {
-                return;
-            }
-            let Ok(telegram) = cell.get_or_try_init(|| make).await.cloned() else {
-                return;
-            };
-            for file_id in wanted {
-                let Ok(slot) = ahead.slots.clone().acquire_owned().await else {
-                    return;
+            loop {
+                let Some((centre, rendition, n)) = lock(&ahead.centre).clone() else {
+                    break;
                 };
-                if !alive.load(Ordering::Relaxed) {
-                    return;
+                if !alive.load(Ordering::SeqCst) {
+                    break;
                 }
-                let telegram = telegram.clone();
-                tokio::spawn(async move {
-                    // a failure costs nothing: the real read asks again
-                    let _ = telegram.get_file(&file_id).await;
-                    drop(slot);
-                });
+                let (index, ahead_b, session, media, from) = (
+                    index.clone(),
+                    ahead.clone(),
+                    session.clone(),
+                    media.clone(),
+                    centre.clone(),
+                );
+                let wanted = tokio::task::spawn_blocking(move || {
+                    let fresh =
+                        crate::env::now_unix().saturating_sub(crate::index::MANIFEST_KEEP_SECS);
+                    let wanted: Vec<String> = index
+                        .neighbours(&from, n)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|id| {
+                            let json = index.manifest(&id, fresh).ok().flatten()?;
+                            let m = serde_json::from_str::<AssetManifest>(&json).ok()?;
+                            if m.is_v2() {
+                                let on_disk =
+                                    media.contains(&v2_cache_name(&session, &id, &m.preview_id));
+                                return (!on_disk && !m.preview_id.is_empty())
+                                    .then(|| m.preview_id.clone());
+                            }
+                            let (_, file_id, stored, keep) = image_file(&m, rendition).ok()?;
+                            (!(keep && media.contains(&cache_name(&session, &file_id, stored))))
+                                .then_some(file_id)
+                        })
+                        .collect();
+                    let mut asked = lock(&ahead_b.asked);
+                    if asked.len() > PATHS_ASKED_MAX {
+                        asked.clear();
+                    }
+                    wanted
+                        .into_iter()
+                        .filter(|f| asked.insert(f.clone()))
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .unwrap_or_default();
+                // before any worker call (the Telegram settings): a signed-out account asks for nothing
+                if !wanted.is_empty() && alive.load(Ordering::SeqCst) {
+                    let telegram = match (cell.get(), make.take()) {
+                        (Some(t), _) => t.clone(),
+                        (None, Some(make)) => match cell.get_or_try_init(|| make).await {
+                            Ok(t) => t.clone(),
+                            Err(_) => break,
+                        },
+                        (None, None) => break,
+                    };
+                    let mut lookups = tokio::task::JoinSet::new();
+                    for file_id in wanted {
+                        let Ok(slot) = ahead.slots.clone().acquire_owned().await else {
+                            break;
+                        };
+                        if !alive.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let telegram = telegram.clone();
+                        lookups.spawn(async move {
+                            // a failure costs nothing: the real read asks again
+                            let _ = telegram.get_file(&file_id).await;
+                            drop(slot);
+                        });
+                    }
+                    while lookups.join_next().await.is_some() {}
+                }
+                // the centre moved while this pass ran: one more for the latest, else done
+                if lock(&ahead.centre)
+                    .as_ref()
+                    .is_some_and(|(c, ..)| *c == centre)
+                {
+                    break;
+                }
             }
+            ahead.running.store(false, Ordering::SeqCst);
         });
     }
 
@@ -1033,7 +1177,19 @@ impl Core {
         let selection = reader::select(&manifest, rendition)?;
         if manifest.is_v2() && selection.mime.starts_with("video/") {
             self.object_key(asset_id, &manifest).await?;
-            self.video_ahead(asset_id, &manifest, &selection).await?;
+            // once per video while it is open: the player asks for its layout on every request (Gate 3)
+            let first = {
+                let account = self.account.read().map_err(|_| poisoned())?;
+                let a = account.as_ref().ok_or(CoreError::SignedOut)?;
+                let mut warmed = lock(&a.warmed);
+                if warmed.len() >= WARMED_MAX {
+                    warmed.clear();
+                }
+                warmed.insert(asset_id.to_owned())
+            };
+            if first {
+                self.video_ahead(asset_id, &manifest, &selection).await?;
+            }
         }
         let mut size = selection.size;
         if size == 0 {
@@ -1291,8 +1447,13 @@ fn account_tag(session: &Session) -> [u8; 8] {
 }
 
 /// Where a v2 picture is kept on disk: its own namespace beside v1's.
-fn v2_cache_name(session: &Session, file_id: &str) -> String {
-    format!("{}\n{}\nv2:{file_id}", session.user_id, session.worker_url)
+/// Named by the photo too: a manifest for another photo naming the same file
+/// never gets this one's picture without its own key (Gate 3).
+fn v2_cache_name(session: &Session, asset_id: &str, file_id: &str) -> String {
+    format!(
+        "{}\n{}\nv2:{asset_id}:{file_id}",
+        session.user_id, session.worker_url
+    )
 }
 
 fn cache_name(session: &Session, file_id: &str, stored: Stored) -> String {
@@ -2214,9 +2375,9 @@ pub(crate) mod tests {
         // a v2 photo plays from the core; deleting it leaves nothing readable on the phone (D36)
         assert!(core.video_from_core("a1"));
         let session = core.worker().unwrap().session().clone();
-        assert!(core.media.contains(&v2_cache_name(&session, "pv")));
+        assert!(core.media.contains(&v2_cache_name(&session, "a1", "pv")));
         core.asset_removed("a1").unwrap();
-        assert!(!core.media.contains(&v2_cache_name(&session, "pv")));
+        assert!(!core.media.contains(&v2_cache_name(&session, "a1", "pv")));
         let keys = core
             .account
             .read()
@@ -2320,6 +2481,49 @@ pub(crate) mod tests {
             lock(&kept.0).is_empty(),
             "another account's key went at restore"
         );
+    }
+
+    #[tokio::test]
+    async fn one_photo_key_of_another_master_keeps_a_good_kept_master() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, ResponseTemplate};
+        let (master, kdf, blob) = crate::keys::test_library(PASSWORD);
+        let (other, ..) = crate::keys::test_library(PASSWORD);
+        // a photo key wrapped by another master (damage, or a worker's trick); the row still names ours
+        let (_, object_key) = crate::keys::new_object_key(&other, "a1").unwrap();
+        let manifest = photo(serde_json::json!({
+            "previewId": "pv", "previewSize": 3, "encryptionVersion": 2,
+            "keySource": "wrapped", "objectKey": object_key,
+        }));
+        let (server, core, _dir) = library(manifest, true, vec![("pv", vec![0; 108], 0)], 1).await;
+        Mock::given(path("/api/v2/library"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"kdf": kdf, "masterKeyWrap": blob})),
+            )
+            .expect(1) // only the check, no open: the master is kept
+            .mount(&server)
+            .await;
+        let kept = Arc::new(Kept::default());
+        let tag = account_tag(core.worker().unwrap().session());
+        kept.set(MASTER_SLOT, Some(&[&tag[..], master.bytes()].concat()));
+        core.set_key_store(kept.clone());
+        let err = core
+            .image("a1", Rendition::Preview, Class::Opened)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Corrupt(_)), "{err}");
+        assert_eq!(lock(&kept.0).len(), 1, "the kept master stays");
+        // and a v2 video keeps playing from the core however old its stored manifest
+        core.index()
+            .unwrap()
+            .set_manifest(
+                "v9",
+                &photo(serde_json::json!({"encryptionVersion": 2})).to_string(),
+                1,
+            )
+            .unwrap();
+        assert!(core.video_from_core("v9"));
     }
 
     #[tokio::test]

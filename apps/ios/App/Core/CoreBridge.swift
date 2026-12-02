@@ -39,8 +39,10 @@ enum CoreBridge {
     static func restore() -> Bool {
         // Unreadable before the first unlock after a reboot (like UserDefaults): then nothing is wiped.
         guard let core, let s = stored() else { return false }
-        // The Keychain outlives a deleted app, UserDefaults does not: a session from an earlier install is dropped.
-        guard UserDefaults.standard.bool(forKey: installKey) else { save(nil); return false }
+        // The Keychain outlives a deleted app, UserDefaults does not: a session from an earlier install is dropped,
+        // and the core signs out so the master key it kept goes too (K4 Gate 3). Not in the guard above: before the
+        // first unlock nothing may be wiped.
+        guard UserDefaults.standard.bool(forKey: installKey) else { save(nil); try? core.signOut(); return false }
         // a session the core refuses is dropped, and with it whatever the core kept for it (the library index)
         do { try core.restore(session: s) } catch { save(nil); try? core.signOut(); return false }
         adopt(s); sessionInCore = true

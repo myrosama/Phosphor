@@ -378,6 +378,11 @@ pub(crate) fn test_library(password: &str) -> (MasterKey, String, String) {
     (master, kdf.to_json(), serde_json::to_string(&blob).unwrap())
 }
 
+/// The master id a stored `masterKeyWrap` names, read without the KDF.
+pub fn blob_master_id(blob: &str) -> Option<String> {
+    parse_blob(blob).ok()?.id
+}
+
 /// Opens a library's master key (and its v1 key, kept for old files). A
 /// wrong password is an error, never a reason to make a new master. Slow
 /// (the KEK): off the async threads.

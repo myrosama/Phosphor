@@ -426,7 +426,8 @@ impl Index {
                 rows.push((*id, String::new(), missing_at));
                 continue;
             }
-            let life = if manifest.thumb_id.is_empty() {
+            // a v2 photo has no thumbnail file until packs (K5): its preview stands in, so it is not "thumbless"
+            let life = if manifest.thumb_id.is_empty() && !manifest.is_v2() {
                 THUMBLESS_KEEP_SECS
             } else if manifest.mime_type.starts_with("video/") {
                 VIDEO_KEEP_SECS

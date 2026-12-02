@@ -316,6 +316,18 @@ impl PartCache {
         }
     }
 
+    /// Drops a deleted photo's chunks (D36).
+    pub(crate) fn remove_asset(&mut self, asset_id: &str) {
+        let used = &mut self.used;
+        self.parts.retain(|(key, bytes)| {
+            let gone = V2Read::parse(key).is_some_and(|r| r.asset_id == asset_id);
+            if gone {
+                *used -= bytes.len();
+            }
+            !gone
+        });
+    }
+
     pub(crate) fn contains(&self, key: &str) -> bool {
         self.parts.iter().any(|(k, _)| k == key)
     }

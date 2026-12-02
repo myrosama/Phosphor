@@ -332,7 +332,8 @@ final class ImmichClient: NSObject, URLSessionDelegate, @unchecked Sendable {
     /// through the core its first bytes wait for a whole encrypted 19 MB part (10.9 s measured, against 1.3 s from
     /// the worker; docs/mobile/plans/I5-media-from-core.md). The core decides which.
     func videoURL(_ id: String) -> URL? {
-        if CoreBridge.videoFromCore(id), let core = mediaURL(grid: false, "assets/\(id)/video/playback") { return core }
+        // the worker cannot play a v2 video (it never holds its key): only the core's address, or none yet
+        if CoreBridge.videoFromCore(id) { return mediaURL(grid: false, "assets/\(id)/video/playback") }
         return videoLock.withLock { videoFallback[id] } ?? (try? url("assets/\(id)/video/playback"))
     }
 
