@@ -16,7 +16,7 @@ use tokio::sync::OnceCell;
 use crate::chunk_plan::PartSlices;
 use crate::disk_cache::DiskCache;
 use crate::index::{Index, Month, Row};
-use crate::keys::{MasterKey, ObjectKey};
+use crate::keys::{KeyStore, MasterKey, ObjectKey};
 use crate::media_server::{Listeners, MediaServer};
 use crate::reader::{self, Image, Layout, PartCache, RangeReader, Rendition, Stored};
 use crate::sched::{Class, Fetch, Limits, Scheduler};
@@ -84,6 +84,8 @@ pub struct Core {
     /// manifest pass at a time behind them.
     syncing: Arc<tokio::sync::Mutex<()>>,
     fetching: Arc<tokio::sync::Mutex<()>>,
+    /// Where opened master keys are kept between launches (set once by the app).
+    key_store: std::sync::OnceLock<Arc<dyn KeyStore>>,
 }
 
 /// One signed-in session and what is made for it on first use. All of it
@@ -200,6 +202,7 @@ impl Core {
             manifest_gate: Arc::new(tokio::sync::Semaphore::new(MANIFEST_GATE)),
             syncing: Arc::default(),
             fetching: Arc::default(),
+            key_store: std::sync::OnceLock::new(),
         })
     }
 
@@ -306,6 +309,9 @@ impl Core {
             .take();
         if let Some(gone) = gone {
             gone.alive.store(false, Ordering::Relaxed);
+            if let Some(store) = self.key_store.get() {
+                store.set(&master_slot(gone.worker.session()), None);
+            }
         }
         // every account's index, also with no account loaded (signed out before any restore)
         remove_indexes(&self.config.data_dir, None);
@@ -409,6 +415,12 @@ impl Core {
             }
         }
         index.remove_asset(asset_id)
+    }
+
+    /// Where opened master keys are kept between launches: the app's Keychain.
+    /// Set once, before the first v2 read; later calls change nothing.
+    pub fn set_key_store(&self, store: Arc<dyn KeyStore>) {
+        let _ = self.key_store.set(store);
     }
 
     /// Whether a video plays from the core (a v2 video, K4.4) or from the
@@ -812,8 +824,17 @@ impl Core {
             let a = account.as_ref().ok_or(CoreError::SignedOut)?;
             (a.worker.clone(), a.master.clone())
         };
+        let slot = master_slot(worker.session());
+        let store = self.key_store.get().cloned();
         let master = cell
             .get_or_try_init(|| async {
+                if let Some(kept) = store
+                    .as_ref()
+                    .and_then(|s| s.get(&slot))
+                    .and_then(|bytes| MasterKey::kept(&bytes))
+                {
+                    return Ok(Arc::new(kept));
+                }
                 let password = self
                     .encryption()
                     .await?
@@ -836,6 +857,9 @@ impl Core {
                     })
                     .await?
                     .map_err(|_| CoreError::Internal("key work stopped".to_owned()))??;
+                if let Some(store) = &store {
+                    store.set(&slot, Some(opened.0.bytes()));
+                }
                 Ok(Arc::new(opened.0))
             })
             .await?
@@ -864,9 +888,17 @@ impl Core {
             return Err(CoreError::Corrupt("a v2 photo without its key".to_owned()));
         };
         let master = self.master().await?;
-        let key = Arc::new(crate::keys::open_object_key(
-            &master, asset_id, source, wrapped,
-        )?);
+        let key = match crate::keys::open_object_key(&master, asset_id, source, wrapped) {
+            Ok(key) => Arc::new(key),
+            Err(crate::keys::KeyError::OtherMaster) => {
+                // the library's master changed (a row reset or restored): the kept copy goes, the next launch reopens
+                if let (Some(store), Ok(worker)) = (self.key_store.get(), self.worker()) {
+                    store.set(&master_slot(worker.session()), None);
+                }
+                return Err(crate::keys::KeyError::OtherMaster.into());
+            }
+            Err(e) => return Err(e.into()),
+        };
         let mut keys = lock(&keys);
         if keys.len() >= OBJECT_KEYS_MAX {
             // shortcut: drops one arbitrary key; a read that needed it fails once and is asked again.
@@ -1223,6 +1255,18 @@ async fn read_v2(
         headers.insert(file_id, header);
         Bytes::from(plain)
     })
+}
+
+/// The key store's name for an account's master: one per worker and user.
+fn master_slot(session: &Session) -> String {
+    let id = <sha2::Sha256 as sha2::Digest>::digest(format!(
+        "{}\n{}",
+        session.worker_url, session.user_id
+    ));
+    format!(
+        "master-{}",
+        crate::disk_cache::hex(id.get(..8).unwrap_or_default())
+    )
 }
 
 /// Where a v2 picture is kept on disk: its own namespace beside v1's.
@@ -2180,6 +2224,70 @@ pub(crate) mod tests {
         );
         core.asset_removed("a1").unwrap();
         assert!(!core.media.contains(&name));
+    }
+
+    /// The app's Keychain, in memory.
+    #[derive(Default)]
+    struct Kept(Mutex<HashMap<String, Vec<u8>>>);
+
+    impl KeyStore for Kept {
+        fn get(&self, name: &str) -> Option<Vec<u8>> {
+            lock(&self.0).get(name).cloned()
+        }
+        fn set(&self, name: &str, value: Option<&[u8]>) {
+            match value {
+                Some(v) => lock(&self.0).insert(name.to_owned(), v.to_vec()),
+                None => lock(&self.0).remove(name),
+            };
+        }
+    }
+
+    #[tokio::test]
+    async fn the_master_is_opened_once_per_device_and_kept_until_sign_out() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, ResponseTemplate};
+        let (master, kdf, blob) = crate::keys::test_library(PASSWORD);
+        let (key, object_key) = crate::keys::new_object_key(&master, "a1").unwrap();
+        let jpeg = b"\xff\xd8 kept".to_vec();
+        let ctx = crate::v2::Context {
+            object_id: "a1",
+            role: crate::v2::Role::Preview,
+            tier: 0,
+            part: 0,
+            parts: 1,
+        };
+        let sealed = crate::v2::seal_part(&key, &ctx, &jpeg).unwrap();
+        let manifest = photo(serde_json::json!({
+            "previewId": "pv", "previewSize": jpeg.len(), "encryptionVersion": 2,
+            "keySource": "wrapped", "objectKey": object_key,
+        }));
+        let (server, core, dir) = library(manifest, true, vec![("pv", sealed, 1)], 1).await;
+        Mock::given(path("/api/v2/library"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"kdf": kdf, "masterKeyWrap": blob})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let kept = Arc::new(Kept::default());
+        core.set_key_store(kept.clone());
+        core.image("a1", Rendition::Preview, Class::Opened)
+            .await
+            .unwrap();
+        assert_eq!(lock(&kept.0).len(), 1, "kept after the KDF");
+        // the next launch: no KDF, no library call (the mock expects one in all)
+        let session = core.worker().unwrap().session().clone();
+        drop(core);
+        let mut config = config_in(&dir);
+        config.telegram_api = server.uri();
+        let core = Core::start(config).unwrap();
+        core.set_key_store(kept.clone());
+        core.restore(session).unwrap();
+        let reopened = core.master().await.unwrap();
+        assert_eq!(reopened.bytes(), master.bytes(), "the kept master");
+        core.sign_out().unwrap();
+        assert!(lock(&kept.0).is_empty(), "signing out erases it");
     }
 
     #[tokio::test]

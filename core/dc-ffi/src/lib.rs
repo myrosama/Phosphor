@@ -110,6 +110,26 @@ pub trait LogSink: Send + Sync {
     fn line(&self, line: String);
 }
 
+/// Where the core keeps an opened master key between launches: the app's
+/// Keychain, this device only (K4). `None` erases.
+#[uniffi::export(with_foreign)]
+pub trait SecretStore: Send + Sync {
+    fn get(&self, name: String) -> Option<Vec<u8>>;
+    fn set(&self, name: String, value: Option<Vec<u8>>);
+}
+
+/// The core's side of `SecretStore`.
+struct Secrets(Arc<dyn SecretStore>);
+
+impl dc_core::keys::KeyStore for Secrets {
+    fn get(&self, name: &str) -> Option<Vec<u8>> {
+        self.0.get(name.to_owned())
+    }
+    fn set(&self, name: &str, value: Option<&[u8]>) {
+        self.0.set(name.to_owned(), value.map(<[u8]>::to_vec));
+    }
+}
+
 /// The core's version, shown in the app so a build can be traced.
 #[uniffi::export]
 pub fn core_version() -> String {
@@ -212,6 +232,12 @@ impl Core {
     /// before the next sync never shows it again.
     pub fn asset_removed(&self, asset_id: String) -> Result<(), CoreError> {
         Ok(self.inner.asset_removed(&asset_id)?)
+    }
+
+    /// Where opened master keys are kept between launches (the Keychain). Set
+    /// once, right after starting the core.
+    pub fn set_secret_store(&self, store: Arc<dyn SecretStore>) {
+        self.inner.set_key_store(Arc::new(Secrets(store)));
     }
 
     /// Whether a video plays from the core's media server (a v2 video, K4.4)

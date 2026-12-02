@@ -98,7 +98,25 @@ impl ObjectKey {
     }
 }
 
+/// Where the phone keeps an opened master key between launches (the iPhone's
+/// Keychain, this device only), so the KDF runs once per device, not per
+/// launch (K4 plan, the operator's heat concern).
+pub trait KeyStore: Send + Sync {
+    fn get(&self, name: &str) -> Option<Vec<u8>>;
+    /// `None` erases it.
+    fn set(&self, name: &str, value: Option<&[u8]>);
+}
+
 impl MasterKey {
+    /// A master this device opened from its stored blob before and kept
+    /// (`KeyStore`); a photo's key naming another master drops it.
+    pub(crate) fn kept(bytes: &[u8]) -> Option<Self> {
+        let raw: [u8; 32] = bytes.try_into().ok()?;
+        Some(Self {
+            bytes: Zeroizing::new(raw),
+        })
+    }
+
     fn fresh() -> Result<Self, KeyError> {
         Ok(Self {
             bytes: fresh_bytes()?,

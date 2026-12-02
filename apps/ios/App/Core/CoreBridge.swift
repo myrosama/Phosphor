@@ -15,6 +15,7 @@ enum CoreBridge {
         let cache = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("core")
         do {
             let core = try Core(dataDir: data.path, cacheDir: cache.path)
+            core.setSecretStore(store: KeychainSecrets())
             // the library index (dates, places, tiny previews) and the upload journal stay off iCloud and computer
             // backups, like the offline store: a backup must not keep them after sign-out
             var d = data; var v = URLResourceValues(); v.isExcludedFromBackup = true; try? d.setResourceValues(v)
@@ -173,4 +174,11 @@ private final class CoreLog: LogSink {
     #else
     func line(line: String) { log.info("\(line, privacy: .private)") }
     #endif
+}
+
+/// The core keeps an opened master key here between launches, so the slow key derivation runs once per device
+/// (K4; the operator's heat concern). The Keychain, this device only: never in iCloud or a computer backup.
+final class KeychainSecrets: SecretStore {
+    func get(name: String) -> Data? { Keychain.get("core." + name).flatMap { Data(base64Encoded: $0) } }
+    func set(name: String, value: Data?) { Keychain.set(value?.base64EncodedString(), for: "core." + name) }
 }
