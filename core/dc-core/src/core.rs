@@ -1429,6 +1429,122 @@ pub(crate) mod tests {
         assert_eq!(read_all(&mut reader).await.unwrap(), b"\x07\x07\x07012");
     }
 
+    /// A file server that answers `Range` as Telegram does (`206` with `Content-Range`).
+    struct Ranged(Vec<u8>);
+
+    impl wiremock::Respond for Ranged {
+        fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let len = self.0.len();
+            let spec = request
+                .headers
+                .get("range")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("bytes="));
+            let Some((a, b)) = spec.and_then(|s| s.split_once('-')) else {
+                return wiremock::ResponseTemplate::new(200).set_body_bytes(self.0.clone());
+            };
+            let (a, b): (usize, usize) = (a.parse().unwrap(), b.parse().unwrap());
+            wiremock::ResponseTemplate::new(206)
+                .insert_header("content-range", format!("bytes {a}-{b}/{len}"))
+                .set_body_bytes(self.0[a..=b].to_vec())
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::cast_possible_truncation)] // test sizes are small
+    async fn a_v2_original_is_read_in_chunks_across_blocks_and_parts() {
+        use wiremock::matchers::{path, query_param};
+        use wiremock::{Mock, ResponseTemplate};
+        let (master, kdf, blob) = crate::keys::test_library(PASSWORD);
+        let (key, object_key) = crate::keys::new_object_key(&master, "a1").unwrap();
+        let size = PART_SIZE + 1000;
+        let plain: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        let sealed: Vec<Vec<u8>> = plain
+            .chunks(PART_SIZE as usize)
+            .enumerate()
+            .map(|(i, chunk)| {
+                let ctx = crate::v2::Context {
+                    object_id: "a1",
+                    role: crate::v2::Role::Original,
+                    tier: 0,
+                    part: i as u32,
+                    parts: 2,
+                };
+                crate::v2::seal_part(&key, &ctx, chunk).unwrap()
+            })
+            .collect();
+        let manifest = photo(serde_json::json!({
+            "fileSize": size, "mimeType": "video/mp4",
+            "chunks": [{"index": 0, "file_id": "p0"}, {"index": 1, "file_id": "p1"}],
+            "encryptionVersion": 2, "keySource": "wrapped", "objectKey": object_key,
+        }));
+        let (server, core, _dir) = library(manifest, true, vec![], 1).await;
+        Mock::given(path("/api/v2/library"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"kdf": kdf, "masterKeyWrap": blob})),
+            )
+            .mount(&server)
+            .await;
+        for (id, bytes) in [("p0", &sealed[0]), ("p1", &sealed[1])] {
+            Mock::given(path("/bot1:A/getFile"))
+                .and(query_param("file_id", id))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"ok": true, "result": {"file_path": format!("p/{id}")}}),
+                ))
+                .mount(&server)
+                .await;
+            Mock::given(path(format!("/file/bot1:A/p/{id}")))
+                .respond_with(Ranged(bytes.clone()))
+                .mount(&server)
+                .await;
+        }
+        let layout = core.layout("a1", Rendition::Original).await.unwrap();
+        assert_eq!((layout.size, layout.parts), (size, 2));
+        let read = |start: u64, end: u64| {
+            let core = &core;
+            async move {
+                let RangePlan::Partial(slices) = plan_range(size, start, end) else {
+                    panic!("no range")
+                };
+                let mut reader = core
+                    .range("a1", Rendition::Original, size, slices, Class::Opened)
+                    .await
+                    .unwrap();
+                read_all(&mut reader).await.unwrap()
+            }
+        };
+        let mib = 1024 * 1024;
+        for (start, end) in [
+            (0, 1),
+            (mib - 10, mib + 10),           // across a chunk
+            (65_530, 65_545),               // across a block inside a chunk
+            (PART_SIZE - 5, PART_SIZE + 5), // across the parts
+            (size - 100, size - 1),         // the end
+            (0, size - 1),                  // the whole file
+        ] {
+            let got = read(start, end).await;
+            assert!(
+                got == plain[start as usize..=end as usize],
+                "{start}..={end}"
+            );
+        }
+        // a chunk already read is not downloaded again
+        async fn downloads(server: &wiremock::MockServer) -> usize {
+            let requests = server.received_requests().await.unwrap();
+            requests
+                .iter()
+                .filter(|r| r.url.path().starts_with("/file/"))
+                .count()
+        }
+        let before = downloads(&server).await;
+        assert_eq!(
+            read(size - 50, size - 1).await,
+            plain[(size - 50) as usize..]
+        );
+        assert_eq!(downloads(&server).await, before);
+    }
+
     #[tokio::test]
     async fn a_fling_cannot_hold_up_the_manifest_of_what_was_opened() {
         use wiremock::matchers::path_regex;
