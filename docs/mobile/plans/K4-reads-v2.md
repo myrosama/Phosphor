@@ -357,3 +357,29 @@ Both reviews checked these as sound:
   `WhenUnlocked` would be stricter.
 - **Accepted:** a read queued before its photo key was evicted fails once,
   then reopens the key.
+
+## Incident (2026-12-02): the live account's D1 read quota
+
+- **What happened:** the Mac's test runs used the operator's Cloudflare
+  account's whole free D1 quota for the day: 5.12M rows read, in bursts at
+  09h, 11h and 14h UTC.
+  - The runs: ~12 K2 phone launches, 13 `screens.rs` runs and 6
+    `v2_video.rs` runs.
+  - Every D1 query on the account then failed until 00:00 UTC (05:00
+    Tashkent), including the operator's own library and another project.
+  - Linux found it in Cloudflare's analytics.
+- **Why so many rows:** the worker's v1 routes read far more than they
+  return.
+  - A `timeline/bucket` call reads the whole library twice: ~5,200 rows at
+    2,123 items.
+  - A bulk-manifest slice scanned ~2,600 rows. That is the `+ownerId` index
+    trap, which Linux is fixing in R9.
+  - So one sync plus bulk manifests is ~100–150k rows.
+- **From now on** (memory `feedback_live_account_read_budget`):
+  - loops and benchmarks go against `dc-sim` or a local workerd;
+  - a live check runs once, with its rows estimated first;
+  - K5's Gate 2 and the 10k-photo library (D42) wait for R9's `/changes`,
+    and are budgeted against 5M reads a day.
+- **For the product:** until `/changes` ships, K2's month rule costs ~100k
+  rows per bucket call at 50,000 items. A few launches a day could use up a
+  user's free account, which makes R9 urgent.
