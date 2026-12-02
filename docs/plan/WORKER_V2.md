@@ -36,8 +36,8 @@ first use like the others:
 | `keySource` | `wrapped` or `derived` (CORE_PLAN §5.1) |
 | `objectKey` | the wrapped object key (opaque); `NULL` once shredded |
 | `moovOffset`, `moovLength` | for video (D37) |
+| `previewSize` | the preview's byte length (the MacBook's K4 reads it) |
 | `ext` | the client-encrypted extension field (opaque) |
-| `rev` | change number; **NULL** on old rows until something changes them, with a partial index `ON photos(rev, id) WHERE rev IS NOT NULL` (§3) |
 | `deletedAt`, `purgeAt` | the Trash states (CONTRACT_V2 5b, folded into v2) |
 
 `telegramChunks` and `telegramPreviewId` keep holding part and preview
@@ -92,47 +92,80 @@ pack of 12.5 KB thumbnails (~1,500 entries) is ~120 KB of base64, far under
 D1's 2 MB row limit. Its value goes in as a bound parameter, so the 100 KB
 statement limit does not apply.
 
-## 3. One change sequence
+## 3. One change sequence: a log filled by triggers (built in R9)
 
-My 2026-11-20 answer used `MAX(rev)+1` on `photos`. Packs, the library and
-devices feed `/changes` too, so **the counter is `library.rev`** **[agreed]**:
+**Agreed with the MacBook 2026-12-02, after test 18. It replaces the earlier
+plans** (`MAX(rev)+1` on `photos`, then a `library.rev` counter stamped by every
+write path, then a `rev` column with a partial index). The API is the same; only
+the storage under it changed.
 
-- each write batch starts with `UPDATE library SET rev = rev + 1`, and every
-  row it writes takes `rev = (SELECT rev FROM library)`;
-- cost: one extra row write per **batch**, not per row (a 10-item bulk create
-  is one batch, one rev);
-- a batch is one transaction, so two batches never share a rev; rows written
-  together share one, and the cursor stays `(rev, id)`;
-- **the cursor must be a row value:** `WHERE rev IS NOT NULL AND (rev, id) > (?, ?)
-  ORDER BY rev, id LIMIT ?` over the partial index above, **with exactly that
-  wording** (test 17: without `rev IS NOT NULL` the index isn't used, and with
-  `rev > 0` in its place SQLite may seek on that and read the whole index). The form in my 2026-11-20 answer,
-  `rev > ? OR (rev = ? AND id > ?)`, cannot seek the index: measured on 50,000
-  rows it reads 25,500 rows a page and 1,275,000 for one first sync (a quarter
-  of the free day), growing with the square of the library; the row value reads
-  1,000 a page, 50,049 in all (live test 15, below);
-- every v1 write path (uploads, favourites, edits, deletes) bumps it the same
-  way, so `/changes` sees the website's changes too.
+```sql
+CREATE TABLE changes (rev INTEGER PRIMARY KEY, kind TEXT NOT NULL, id TEXT NOT NULL, id2 TEXT NOT NULL DEFAULT '');
+-- triggers, each: INSERT INTO changes (kind, id, id2) VALUES (…)
+--   photos:       AFTER INSERT; AFTER DELETE; AFTER UPDATE OF <every client-visible column>
+--   albums:       AFTER INSERT / UPDATE / DELETE
+--   album_assets: AFTER INSERT / DELETE (an album's delete cascades, and each membership logs)
+```
 
-**The first sync** (proposed to the MacBook 2026-12-01, after test 17), in two
-phases:
+- **No write path can forget.** About 25 places write photos and albums today:
+  the triggers record them all, and they keep recording after a rollback to an
+  older release.
+- **Created on the first `/changes` call**, so a library whose app never asks
+  pays nothing. The column list in the update trigger is every photo column
+  except `id`, `ownerId` and the bookkeeping columns (`exifChecked`,
+  `checksumChecked`, `heicThumbChecked`, `purgedAt`); a new column logs by
+  default, and the trigger is recreated when the list changes.
+- **Cost (test 18):** a new photo writes 8 rows (7 before), an edit 2, a trash 3,
+  a bookkeeping update 1 (nothing logged); an album 3, a membership 3.
+- **The setup trusts the database, not a note about it:** every call to a fresh
+  isolate checks `sqlite_master` for all eight triggers and the update
+  trigger's column list, and repairs what is missing in one transaction. A
+  repair of a log that existed (a trigger or the epoch gone) also makes a new
+  epoch, so every phone starts again rather than carry a gap; a rebuild for
+  new columns keeps it. The logged column list only grows, so a rollback never
+  shrinks it.
+- **Every log row has a random `tag`;** the cursor records the rev, kind, id
+  and tag of the row it stopped at, so a database restored to an earlier point
+  (numbers reused, the old epoch back) answers `reset` even when the same photo
+  changes again at the same rev.
+- **Reads name their columns** (never `*`: a video's part lists are kilobytes a
+  row), fetch each changed row once per page by its primary key, and touch only
+  the tables the page needs. Log rows of kinds this release doesn't know are
+  skipped. Another owner's row is neither sent nor reported.
+- Pages end at 500 rows or 256 KB of UTF-8.
+- **Never pruned in R9** (about 60 bytes a change). Deleting the newest rows
+  would hand their numbers out again, so pruning waits for its own design.
+- `rev` is unique per change, so the order across tables is just `rev`.
+- Packs, the library row and devices log into the same table when they arrive,
+  and keep their own `version` column for the guards in §4.
 
-1. **A, every row once by id:** the first page reads `R0 = library.rev`; then
-   `WHERE id > ? ORDER BY id LIMIT ?` over the primary key, **with no filter on
-   `rev`**.
-2. **B, changes from `R0`:** the cursor above, starting at `(R0, '')` plus ids
-   after it. A row edited, deleted or added while A runs takes a `rev` above
-   `R0`, so B returns it; a row that didn't change was read in A. At worst a row
-   comes twice, and the client applies by id.
+**The first sync** has two phases:
 
-The earlier idea (A filtered to old rows, B from 0) reads the changed rows a
-second time, and its A page can scan 45,500 rows when most rows have a `rev`.
+1. **A, every row once by id.** Note `R0`, the log's end; then assets, albums
+   and memberships, each by its primary key. The assets query is
+   `WHERE +ownerId = ? AND id > ? ORDER BY id`: without the `+`, SQLite seeks the
+   owner index and a page reads the whole table (30,002 rows instead of 501).
+2. **B, the log after `R0`,** in `rev` order, each row joined to its current
+   state: an absent row, or one in the trash, goes in `deleted`. A row changed
+   during A was logged after `R0`, so B returns it again; the phone applies by
+   id.
 
-**The cursor is one opaque string** the client stores and sends back, because
-`/changes` covers several tables and a bare `(rev, id)` can't order across them
-(a pack and an asset can share a `rev`). Inside it: the phase, `R0`, the table
-and the last key. **Every page says `hasMore: true|false`** (the MacBook's ask);
-a page with `hasMore: true` and no rows is a bug.
+**The cursor is one opaque string** the phone stores and sends back. Inside it:
+the database's epoch (random, made with the log), the log position, the log row
+at that position, and the phase-A position. `reset: true` answers a cursor that
+is garbage, from another database, or anchored to a log row that no longer
+matches: a database restored to an earlier point reuses numbers and keeps its
+epoch, and the anchor is what catches it. **Every page says `hasMore`**; a page
+with `hasMore: true` and no rows would be a bug. A page ends at 500 rows or
+256 KB of JSON.
+
+**R10, in the MacBook's order (agreed 2026-12-02):** the v2 columns; `GET/PUT
+/api/v2/library` with set-if-empty for `masterKeyWrap` and `kdf`; `POST
+/api/v2/assets` (bulk create with its pack row); the `packs` table; capabilities.
+The Trash and restore follow. `dc-manifest` and the bulk `dc-manifests` carry
+`encryptionVersion`, `keySource`, `objectKey`, `previewSize`, `moovOffset` and
+`moovLength` under those names. The library route stores `masterKeyWrap` as an
+opaque value (D41, §7).
 
 ## 4. Fenced swaps (compare-and-swap plus the lease) (test 9 passed)
 
@@ -183,49 +216,25 @@ taken before the wipe. Whoever controls the Cloudflare account can do that
 inside the window, so the app must not promise that a purge is instant. Telegram messages under 48 hours old go to `garbage` and
 are deleted; older ones are kept and recorded as `kept`, never retried.
 
-## 7. Server mode
+## 7. Server mode — DECIDED (D41, the operator, 2026-12-02)
 
-> **PARKED (operator, 2026-11-30): do not build this section yet.** Where the
-> key lives is decided when K3 reaches the server-mode part, and before any v2
-> library goes live. Options: keep the key in the user's own D1 as today (Linux
-> recommends this), the worker secret below, or a password only the user has
-> (with a recovery phrase, as Ente does: docs/research/2026-12-01-ente.md).
+Recorded in `docs/plan/QUESTIONS.md` and SPEC D41 (the MacBook's `core/k3-keys`):
 
-Today a server-mode library's key sits in D1 in the clear (`zke_password`). In
-v2 the master key is random, and in server mode **the worker holds it wrapped by
-a key derived from a worker secret binding**, not from anything in D1, so a D1
-export alone decrypts nothing **[agreed, on the condition below]**. The worker unwraps it only to hand it
-to the owner's signed-in clients, as `zke-config` does now. Object keys are
-wrapped by the master key, so shredding works in both modes. In password mode
-the worker never sees the master key unwrapped.
+- **(a) now:** the v2 master key is wrapped by a key derived from the library
+  password the worker already holds (`zke-config`), as today. `kdf` and
+  `masterKeyWrap` live in the library row as opaque values; the worker only
+  does set-if-empty and never opens them.
+- **(b) is not built:** no worker-secret wrap, so nothing about the deployment
+  service's bindings matters here (test 16 is dropped).
+- **(c) later:** a password only the user knows, with a recovery phrase, as an
+  opt-in private library (Ente's shape, docs/research/2026-12-01-ente.md).
+- **Rule:** anything that ever changes `zke_password` on an existing library
+  must rewrap the same master key and keep the blob's `legacy` field unchanged
+  (the core's `keys::rewrap_master`; easiest done by a phone). Nothing does
+  today: the hosted service writes it only for a new database, the worker's
+  `setZkeConfig` has no callers, and the self-host tool is paused.
 
-**The secret must live as long as the library** (the MacBook's condition). Losing
-it makes a server-mode library unreadable, so before any such library goes v2:
-
-- **Every upload replaces the worker's binding list.** The hosted service
-  (`workers/deployment/src/cloudflare-api.ts`) and the self-host tool
-  (`selfhost/src/api/cloudflare.mjs`) both `PUT` the script with an explicit
-  list and no `keep_bindings` ("binding types to keep from previous_upload" in
-  Cloudflare's API). A secret missing from the list is expected to be dropped at
-  the next update, about 10 minutes after a release **[test]**. So the secret
-  goes on the list of every path that uploads (set-up, reconnect, fleet update,
-  force-update, self-host set-up and update), or `keep_bindings` is added to all
-  of them.
-- **Saved before it is used, and never minted twice.** Follow
-  `pendingSessionSecret`: store the new secret, then upload, then mark it live.
-  Set-up mints a session secret when it has none (`existingSecret ||
-  newSessionSecret()`), which only signs people out; the same line here would
-  destroy a library. An upload for a library that already has a `masterKeyWrap`
-  **refuses** when the stored secret is missing.
-- **A wrong secret is an error, never a new key.** A failed unwrap of
-  `masterKeyWrap` returns an error; no code path may write a fresh wrap over it.
-- **Rotation is a rewrap:** unwrap with the old, wrap with the new, swap on
-  `library.rev`, and only then drop the old.
-- **Recovery [operator]:** where the spare copy lives (a recovery key the owner
-  saves when switching to server mode, an encrypted copy the hosted service
-  keeps, or both). Deleting the worker or losing the Cloudflare account loses a
-  secret that exists nowhere else. If the hosted service keeps it, the service
-  holds one half and the D1 the other: that trade is the operator's to accept.
+Object keys are wrapped by the master key, so shredding (§6) works the same way.
 
 ## 8. Answers to CONTRACT_V2 §7's questions
 
@@ -243,7 +252,8 @@ it makes a server-mode library unreadable, so before any such library goes v2:
 | 9 | a scratch D1 database: a guard insert failing mid-batch rolls back what came before; `meta.changes` on a zero-match update; a 1.9 MB row; Time Travel shows a deleted row | **Done on the real D1 2026-11-30** (below) |
 | 14 | a benchmark page decrypting 64 KiB blocks with WebCrypto inside a service worker | **Done on Linux 2026-11-30** (below); Safari on the Mac |
 | 15 | 50,000 synthetic rows; time and rows read for the first-sync pages | **Done 2026-11-30:** 50,000 rows locally, 5,000 on the real D1 (below) |
-| 16 | does a `PUT` without `keep_bindings` drop a secret that is not on the list (§7) | a throwaway worker; before server mode is built |
+| 16 | ~~does a `PUT` without `keep_bindings` drop a secret not on the list~~ | **dropped:** D41 builds no worker-secret wrap (§7) |
+| 18 | the change log by triggers: write costs, ALTER with triggers in place, cascades, number reuse, query plans | **Done on local workerd 2026-12-02** (below); the real D1 is R9's Gate 2 |
 | 17 | **Done on the local simulator 2026-12-01** (below). Was: rows written by `CREATE INDEX … (rev, id)` on a library that already has rows (one a row is expected, so a library near 100,000 would use up a free day on its own); whether a partial index (`WHERE rev > 0`) avoids it while the cursor still seeks; and the plan for the old rows at `rev = 0`, which a partial index can't serve (probably `rev = 0 AND id > ? ORDER BY id` on the primary key) | the real D1 repeats it once R9 runs on the operator's own account |
 
 ### Live test 14 results (Linux, 2026-11-30)
@@ -390,3 +400,107 @@ Reading 45,000 changed rows out of 50,000:
 - A poll with nothing new reads **1 row**.
 - First-sync phase A: every row by id reads 50,001 in all, 500 a page; filtered
   to the old rows it reads the same in all but up to 45,500 in one page.
+
+### Live test 18 on local workerd (Linux, 2026-12-02)
+
+`wrangler dev --local`, made-up rows, today's `photos` indexes.
+
+| Statement | Rows written, no log | With the log |
+|---|---|---|
+| insert a photo | 7 | 8 |
+| edit a column with no index | 1 | 2 |
+| trash | 2 | 3 |
+| bookkeeping (`exifChecked`) | 1 | 1 (not logged) |
+| upsert an existing photo | | 2 |
+| insert an album | | 3 |
+| add a membership (`INSERT OR IGNORE`) | | 3; ignored repeat 0 |
+| delete a photo in an album (cascade) | | 4 |
+
+- A failing batch leaves no log row (the batch rolls back with it).
+- `ALTER TABLE … ADD COLUMN` works with the triggers in place; a column added
+  later doesn't log until the trigger is recreated.
+- **D1's `meta.changes` counts the rows the triggers write** (2 for one logged
+  update). Two log lines now over-count (`link-live-photos.ts`, the tombstone
+  purge in `assets.ts`); the only checks that act on it compare with 0, on the
+  `files` table, which has no trigger. The test database now counts the same
+  way.
+- Deleting the newest log rows hands their numbers out again (5 → 4): never
+  delete them; the cursor's anchor answers `reset` after a restore.
+- Reads: a log page of 501 rows reads 501; an idle check 1; a phase-A page with
+  `+ownerId` 501, without it 30,002; 500 memberships by row value 502; joining 500
+  log rows to their memberships 1,001.
+
+**R9's own run** (the release bundle under `wrangler dev --local`, a database
+built from `packages/schema`): the first sync delivered every photo; a favourite,
+a new album with two photos and a bulk archive made through today's routes came
+back as changes; an album delete came back with both memberships removed; a
+purged photo as deleted; a bookkeeping update and an idle check returned
+nothing; a simulated restore and a garbage cursor answered `reset`.
+
+### The account's daily read limit, hit on 2026-12-02 (Linux)
+
+The operator's account reached D1's free **5M rows read a day** (per account)
+at about 14h UTC, and every database in it failed until midnight UTC. One
+library of 2,599 photos read 5.12M rows in 2,040 queries (Cloudflare's D1
+analytics):
+
+| Query | Calls | Rows a call |
+|---|---|---|
+| `SELECT * FROM photos WHERE ownerId = ? AND id IN (…)` (`loadOwnedPhotos`: R8's bulk manifests, downloads) | 1,092 | 2,599 |
+| `SELECT * FROM photos WHERE 1=1 AND ownerId = ? ORDER BY fileCreatedAt DESC` (`queryPhotos`: the v1 timeline) | 409 | 5,198 |
+
+The calls were the MacBook's K2 tests against the live account (about 25 runs,
+each a full sync plus every bulk manifest). They stopped the same evening, and
+loops now run on dc-sim or a local worker (`workers/user-worker/README.md`).
+
+**The cause is the trap from test 18:** given an index that starts with
+`ownerId`, SQLite seeks it and reads the whole library instead of using the
+primary key or the date index. Fixed in R9 with `+ownerId`, measured on local
+workerd with a 2,599-photo copy:
+
+| Query | Rows read before | After |
+|---|---|---|
+| look up 80 photos by id | 2,599 | **160** |
+| the timeline listing | 5,198 | **2,599** |
+| the v1 sync-stream listing | 5,198 | 5,198 (left alone; the apps move to `/changes`) |
+
+The same fix covers `updateOwnRows` (every delete batch) and Drive's folder
+delete (`files … +ownerId = ? AND id IN`). A test fails on any
+`ownerId = ? AND id IN (` without the `+`, and pins the timeline's plan.
+
+**For users:** until the apps use `/changes`, every timeline call still reads
+the whole library once. At 50,000 photos that is 50,000 rows a call, so about
+100 calls a day exhaust a free account, which makes R9 urgent for users too.
+
+### R9's Gate 3 (two independent reviews, 2026-12-02)
+
+No HIGH from the security review. The spec review had one HIGH: a first sync
+ending exactly on a page boundary answered "more" with an empty page (a phone
+uploading during its first sync would hit it). Everything below was fixed,
+then each fix was checked by breaking it on purpose: all ten breakages fail a
+test.
+
+| Finding | Fix |
+|---|---|
+| empty "more" page after phase A (HIGH) | phase A that sent nothing carries straight on into phase B |
+| setup trusted the `changeLogColumns` row: a lost trigger meant silently missed changes | setup checks `sqlite_master`; a repair makes a new epoch |
+| `SELECT *` and one row per log row: a 2 GB video edited 500 times sent 15 MB from D1 for an 822-byte page | named columns, each row once (`id IN (SELECT …)`) |
+| a restore could regrow a matching anchor | a random tag per log row, in the cursor |
+| unknown cursor fields round-tripped | the cursor is rebuilt from validated fields |
+| another owner's rows reported as deleted | skipped |
+| `localDateTime` carried a `Z` | no zone, as CONTRACT_V2 §4 says; `timeZone` beside it |
+| tests that passed with the code broken (anchor, album update, limit, dedup) | new tests, each shown to fail on its breakage |
+| a photo column the worker doesn't list would never log | a test: every column of a real `photos` table is in `PHOTO_COLUMNS` |
+| a later release's log kinds could stall a page | skipped in the query |
+| page size counted characters | UTF-8 bytes |
+| three joins per page | only the tables the page needs |
+
+**Left as they are:**
+- A membership can arrive before its album, or for a photo sent as deleted.
+  Phones store memberships without foreign keys (told to the MacBook).
+- `forgetParts` and the thumbnail, preview and playback steps of an upload
+  each log one more row, so a v1 upload with all its steps logs more than the
+  measured 8 rows written.
+- Items are turned into JSON twice (once for the size, once for the reply);
+  measured CPU stays well under budget.
+

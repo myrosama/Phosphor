@@ -77,6 +77,56 @@ runtime. `importKey('spki')` with trailing bytes passes in Node and fails live â
 that shipped once. When you touch WebCrypto or streams, verify against a real
 deploy.
 
+## Running the release bundle locally (no account, no daily limit)
+
+Loops, benchmarks and app tests that hit the worker many times run here, never
+against a live account: D1's free plan allows 5M rows read a day **per
+account**, and one bad day stops every database in it (2026-12-02).
+
+1. Build the bundle: `npx wrangler deploy --dry-run --outdir <dir>/bundle`.
+2. In `<dir>`, a `wrapper.js` that exports only the handler (newer local
+   runtimes refuse the bundle's other named exports, which Cloudflare's upload
+   accepts):
+
+   ```js
+   import w from './bundle/index.js';
+   export default w;
+   ```
+
+3. A `wrangler.toml` beside it:
+
+   ```toml
+   name = "local"
+   main = "wrapper.js"
+   compatibility_date = "2024-09-23"
+   compatibility_flags = ["nodejs_compat"]
+
+   [vars]
+   APP_IDENTIFIER = "local"
+   FIREBASE_API_KEY = ""
+   FIREBASE_PROJECT_ID = "local"
+   ALLOWED_ORIGINS = "http://localhost"
+   SESSION_SECRET = "<any 32+ characters>"
+
+   [[d1_databases]]
+   binding = "DB"
+   database_name = "local"
+   database_id = "00000000-0000-0000-0000-000000000001"
+   ```
+
+4. Seed it: write `MIGRATION_SQL` from `packages/schema/schema.mjs` to
+   `seed.sql`, add `INSERT OR REPLACE INTO config (key, value) VALUES
+   ('owner_uid', 'u1');` and your test rows, then
+   `npx wrangler d1 execute DB --local --file seed.sql`.
+5. `npx wrangler dev --local --port 8793`.
+
+- A session is `base64(JSON {uid, email, idToken, refreshToken, exp})`, a `.`,
+  then the base64 HMAC-SHA256 of that string under the key
+  `session:<SESSION_SECRET>`. Give `idToken` a far-future `exp` so the worker
+  never calls Firebase; `src/test-session.ts` builds one.
+- `npx wrangler d1 execute DB --local --json --command "â€¦"` reports `rows_read`
+  and `rows_written`, so a change's cost can be measured before it ships.
+
 ## Deploying
 
 Four steps, and missing one ships nothing:

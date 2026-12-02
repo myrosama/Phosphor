@@ -194,6 +194,22 @@ in the store talks to servers of many ages.
 Never emitted, though mobile asks for them: `AlbumV1`, `PartnerV1`, `MemoryV1`,
 `StackV1`, `PersonV1`, `AssetFaceV1`, `UserMetadataV1`, `AssetExifV1`.
 
+### Sync for the native apps — `changes.ts` (requires `env.DB`)
+
+| Route | Does |
+|---|---|
+| `GET /api/v2/capabilities` | `{ changes: 1 }`; a worker without R9 answers 404 |
+| `GET /api/v2/changes?cursor=&limit=` | one page: `{ cursor, hasMore, reset, assets, deleted, albums, albumsDeleted, albumAssets: { added, removed } }` |
+
+No `cursor` starts a first sync. Store `cursor` as it comes and send it back;
+call again while `hasMore` is true. `reset: true` means start again with no
+cursor. Pages hold at most 500 rows (`limit` 1 to 500) or about 256 KB. An item
+can come more than once; apply by id. `assets` items are AssetRow (CONTRACT_V2
+§4, plus `description`, `city`, `country`; no per-row `rev`; `localDateTime`
+without a zone and `timeZone` beside it). Memberships may name an album or
+photo not received yet, or one sent as deleted. Design:
+`docs/plan/WORKER_V2.md` §3.
+
 ### Albums — `albums.ts`
 
 `GET`/`POST /api/albums`; `GET`/`PATCH`/`DELETE /api/albums/{id}`;
