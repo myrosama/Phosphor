@@ -8,7 +8,9 @@ use std::time::Instant;
 use dc_core::chunk_plan::{PART_SIZE, RangePlan, plan_range};
 use dc_core::keys::ObjectKey;
 use dc_core::session::{Deployment, HOSTED_API};
-use dc_core::v2::{Context, HEADER_LEN, Opened, Role, block_span, open_part, seal_part};
+use dc_core::v2::{
+    Context, HEADER_LEN, Opened, Role, block_span, open_part, seal_part, sealed_len,
+};
 use dc_core::{Core, CoreConfig};
 
 fn security(args: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
@@ -22,7 +24,7 @@ fn security(args: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> Result<(), Error> {
     let password = security(&["find-generic-password", "-s", "daemonclient-test", "-w"])?;
     let attributes = security(&["find-generic-password", "-s", "daemonclient-test"])?;
     let email = attributes
@@ -82,43 +84,48 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         sent.push(message);
     }
 
-    // Read back, then always delete the test messages before reporting.
-    let mut back = Vec::new();
-    for s in &sent {
-        let (t, file_id, started) = (telegram.clone(), s.file_id.clone(), Instant::now());
-        let bytes = core.run(async move { t.download(&file_id).await }).await;
-        println!("read a part back in {} ms", started.elapsed().as_millis());
-        back.push(bytes);
-    }
+    // Read back whole and by ranges, then always delete the test messages before reporting.
+    let file_ids: Vec<String> = sent.iter().map(|s| s.file_id.clone()).collect();
+    let reads = read_back(&core, &telegram, &file_ids, &key, &ctx, size, &plain).await;
     let ids: Vec<i64> = sent.iter().map(|s| s.message_id).collect();
     let t = telegram.clone();
     core.run(async move { t.delete_messages(&ids).await })
         .await??;
     println!("deleted the {} test messages", sent.len());
-    let back: Vec<Vec<u8>> = back
-        .into_iter()
-        .map(|b| {
-            b.map_err(|e| e.to_string())
-                .and_then(|b| b.map_err(|e| e.to_string()))
-        })
-        .collect::<Result<_, _>>()?;
+    reads
+}
 
+type Error = Box<dyn std::error::Error>;
+
+async fn read_back<'a>(
+    core: &Core,
+    telegram: &std::sync::Arc<dc_core::telegram::Telegram>,
+    file_ids: &[String],
+    key: &ObjectKey,
+    ctx: &dyn Fn(u32) -> Context<'a>,
+    size: u64,
+    plain: &[u8],
+) -> Result<(), Error> {
+    let part_len = |i: u64| PART_SIZE.min(size - i * PART_SIZE);
     let mut whole = Vec::new();
-    let started = Instant::now();
-    for (i, stored) in (0..parts).zip(&back) {
-        let part_len = PART_SIZE.min(size - u64::from(i) * PART_SIZE);
-        whole.extend(open_part(&key, &ctx(i), stored.clone(), part_len)?);
+    for (i, file_id) in (0..).zip(file_ids) {
+        let (t, id, started) = (telegram.clone(), file_id.clone(), Instant::now());
+        let stored = core.run(async move { t.download(&id).await }).await??;
+        let read_ms = started.elapsed().as_millis();
+        let started = Instant::now();
+        whole.extend(open_part(key, &ctx(i), stored, part_len(u64::from(i)))?);
+        println!(
+            "part {}: read in {read_ms} ms, opened in {} ms",
+            i + 1,
+            started.elapsed().as_millis()
+        );
     }
-    println!(
-        "opened all parts in {} ms; identical: {}",
-        started.elapsed().as_millis(),
-        whole == plain
-    );
+    println!("all parts identical: {}", whole == plain);
     if whole != plain {
         return Err("the bytes read back differ".into());
     }
 
-    // Ranges: across the first part boundary, across a block boundary, the last bytes.
+    // Ranges asked of Telegram itself: across the first part boundary, across a block boundary, the last bytes.
     let ranges = [
         (PART_SIZE - 100, PART_SIZE + 100),
         (65_536 - 10, 65_536 + 10),
@@ -128,27 +135,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let RangePlan::Partial(slices) = plan_range(size, start, end) else {
             return Err("a test range was refused".into());
         };
+        let started = Instant::now();
         let mut got = Vec::new();
         for slice in slices {
             let i = u32::try_from(slice.index)?;
-            let stored = back.get(usize::try_from(slice.index)?).ok_or("no part")?;
-            let part_len = PART_SIZE.min(size - slice.index * PART_SIZE);
-            let span = block_span(part_len, slice.start, slice.end_inclusive).ok_or("bad span")?;
-            let opened = Opened::open(
-                stored.get(..HEADER_LEN).ok_or("short")?,
-                &key,
-                &ctx(i),
-                part_len,
-            )?;
+            let len = part_len(slice.index);
+            let stored_len = sealed_len(len).ok_or("part too large")?;
+            let file_id = file_ids
+                .get(usize::try_from(slice.index)?)
+                .ok_or("no part")?;
+            let span = block_span(len, slice.start, slice.end_inclusive).ok_or("bad span")?;
+            // the header and the blocks, two ranged requests at once
+            let (t1, t2, id1, id2) = (
+                telegram.clone(),
+                telegram.clone(),
+                file_id.clone(),
+                file_id.clone(),
+            );
+            let (fetch_start, fetch_end) = (span.fetch.start, span.fetch.end - 1);
+            let header = core.run(async move {
+                t1.download_range(&id1, 0, HEADER_LEN as u64 - 1, stored_len)
+                    .await
+            });
+            let blocks = core.run(async move {
+                t2.download_range(&id2, fetch_start, fetch_end, stored_len)
+                    .await
+            });
+            let (header, blocks) = tokio::join!(header, blocks);
+            let (header, blocks) = (header??, blocks??);
+            let opened = Opened::open(&header, key, &ctx(i), len)?;
             let mut bytes = Vec::new();
+            let mut at = 0usize;
             for b in span.first..=span.last {
                 let r = opened.block_range(b);
-                let mut block = stored
-                    .get(usize::try_from(r.start)?..usize::try_from(r.end)?)
-                    .ok_or("short part")?
-                    .to_vec();
-                let n = opened.block(b, &mut block)?;
-                bytes.extend_from_slice(block.get(..n).ok_or("block")?);
+                let n = usize::try_from(r.end - r.start)?;
+                let mut block = blocks.get(at..at + n).ok_or("short range")?.to_vec();
+                at += n;
+                let plain_len = opened.block(b, &mut block)?;
+                bytes.extend_from_slice(block.get(..plain_len).ok_or("block")?);
             }
             let skip = usize::try_from(span.skip)?;
             let take = usize::try_from(slice.end_inclusive - slice.start + 1)?;
@@ -158,8 +182,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .get(usize::try_from(start)?..=usize::try_from(end)?)
             .ok_or("range")?;
         println!(
-            "range {start}..={end}: {} bytes, identical: {}",
+            "range {start}..={end}: {} bytes in {} ms (ranged requests), identical: {}",
             got.len(),
+            started.elapsed().as_millis(),
             got == want
         );
         if got != want {
