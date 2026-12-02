@@ -835,7 +835,7 @@ the worker's advertised capabilities).
 |---|---|---|
 | K0 Decide and measure | **decisions final 2026-12-01** (all 11; the remaining live tests run in the phases they test) | decisions 1, 2, 3, 5 made (D36–D39); 8, 9, 10 working defaults (D40); live tests: see the K0 log below |
 | K1 Foundations | **built 2026-11-30, in its gates** | K1.1–K1.4 committed on `core/k1-foundations`; Gate 2 green on the real test account; Gate 3 running (DESIGN_NOTES K1) |
-| K2 The index (+ I6) | **built 2026-12-01; Gate 2 on the phone and Gate 3 to do** | the index, the sync, bulk manifests, the iPhone grid from the index (K2 plan, "As built") |
+| K2 The index (+ I6) | **built; Gate 3 done 2026-12-02; Gate 2 on the phone to do** | the index, the sync, bulk manifests, the iPhone grid from the index (K2 plan, "As built") |
 | K3–K9 | not started | |
 
 ### K0 log

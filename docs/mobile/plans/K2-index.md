@@ -135,7 +135,7 @@ Branch `core/k2-index` (on `core/k1-foundations`).
   - signing in keeps only its own index;
   - signing out removes every index (security review);
   - two accounts never share a file (test).
-- **UniFFI:** `sync_library`, `months`, `month`, `month_changed`.
+- **UniFFI:** `sync_library`, `months`, `month`, `month_changed`, `asset_removed`.
 - **iPhone (I6):**
   - `TimelineStore` reads months and photos from the index, and the core's
     sync runs behind;
@@ -153,3 +153,52 @@ Branch `core/k2-index` (on `core/k1-foundations`).
     copy took ~1.0–1.3 s); loading every month 0.2–0.4 s (1.2 s from the
     worker).
   - **The phone (Gate 2) is still to do:** launch timings and airplane mode.
+
+## Gate 3 (2026-12-02) — two reviews; findings fixed or deferred in writing
+
+Neither review found anything HIGH.
+
+**Fixed (`56579b1`, with `c873044` and `5ffee91` from the commit reviews):**
+- **Security:**
+  - The index (dates, places, ThumbHashes, file ids) stays off iCloud and
+    computer backups (`core/` excluded, like the offline store).
+  - Ids the bulk route leaves out (a partner's, deleted ones) wait a day
+    instead of being asked for on every sync.
+  - Timeline answers are decoded straight into typed columns, so a hostile
+    answer never becomes a JSON tree.
+  - A stored manifest goes with its row.
+  - Timeline ids are checked like the single route's (1–64 of `0-9a-f-`); a
+    bad row is left out, the rest of the month shown.
+  - A sync stops before its next batch after a sign-out or another sign-in.
+  - A refused session restore signs the core out, so its index goes too.
+  - A hidden or deleted photo leaves the index at once.
+  - Bulk entries are capped one by one.
+- **Spec:**
+  - Video manifests are kept a day (the worker adds playable copies or
+    replaces files later). They are dropped when the media server finds a
+    file id refused (`layout`/`range`), not only for images.
+  - Bulk manifests run behind the sync and never fail it, so the grid does
+    not wait for them.
+  - One sync at a time (this also prevents rows no month owns).
+  - The full-sync mark is kept even when a month keeps being refused, as the
+    app did.
+  - The shown-row count matches the real worker: only `archive` is left out.
+  - The thumbnail watcher marks its months due, so they are fetched, not only
+    the newest two.
+  - A launch no longer counts every month as looked at.
+  - A sync cut short re-reads every month from the index.
+
+**Deferred, in writing:**
+- **Not built from the plan:** `asset(id)` (the grid needs none yet), sync
+  progress, and a "month changed" callback. The app re-reads the months a
+  sync reports, which is enough.
+- **The simulation:**
+  - it has no network faults, 429s or timeouts on the timeline routes;
+  - it has no Trash or Live Photo companions, and no `remove_asset` or
+    `month_changed` rounds;
+  - its model restates the month rule, so it proves the index's mechanics,
+    not the rule itself (the rule is the app's, kept on purpose);
+  - these come with K3/K5 and the v2 change feed.
+- **First launch:** "No photos yet" can show while `/users/me` answers.
+  That is unchanged from before K2, and the JSON copy is no longer read.
+  It goes with I8's launch work.

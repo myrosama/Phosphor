@@ -887,3 +887,11 @@ Plan and "As built": [`plans/K2-index.md`](plans/K2-index.md).
   - Both fixed.
 - **The model's own mistakes** were corrected in the test, not the core:
   rows move with their month, and the shown-row count comes from the index.
+- **Gate 3 (2026-12-02):**
+  - two reviews, nothing HIGH;
+  - security: two MEDIUMs (the index in backups; ids the bulk route leaves
+    out asked for on every sync) and four LOWs, all fixed;
+  - spec: three MEDIUMs (video manifests stale for 30 days and not dropped
+    on a refused file id; the thumbnail watcher blind to older months; a
+    sync failing part-way left the grid stale) and five LOWs, fixed or
+    deferred in writing (the K2 plan's "Gate 3" section).
