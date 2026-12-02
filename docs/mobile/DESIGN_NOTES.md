@@ -948,7 +948,7 @@ Plan and "As built": [`plans/K2-index.md`](plans/K2-index.md).
   - **Today:** one disk cache of 500 MB for thumbnails and previews together
     (`MEDIA_CACHE`), the least recently used dropped first. Originals are
     never kept.
-  - **Proposed for the iOS phase:**
+  - **Approved by the operator 2026-12-02 (SPEC D43):**
     - **Thumbnails and micros:** kept for the whole library by default
       (~275 MB at 10,000 items, ~1.4 GB at 50,000), so the grid is always
       instant and works offline.
