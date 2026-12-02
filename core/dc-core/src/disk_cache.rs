@@ -56,6 +56,11 @@ impl DiskCache {
         self.lock().generation
     }
 
+    /// Whether `key` is kept, without reading it or marking it used.
+    pub(crate) fn contains(&self, key: &str) -> bool {
+        self.path(key).exists()
+    }
+
     pub(crate) fn get(&self, key: &str) -> Option<Bytes> {
         let path = self.path(key);
         let bytes = std::fs::read(&path).ok()?;

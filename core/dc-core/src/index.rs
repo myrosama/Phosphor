@@ -227,6 +227,58 @@ impl Index {
         tx.commit().map_err(failed)
     }
 
+    /// Up to `n` shown assets on each side of `id` in the timeline's order
+    /// (newest month first, then the worker's position), nearest first,
+    /// alternating sides: what the grid shows next whichever way it moves (K4.2).
+    pub fn neighbours(&self, id: &str, n: usize) -> Result<Vec<String>, CoreError> {
+        let conn = self.conn();
+        let Some((month, pos)) = conn
+            .query_row("SELECT month, pos FROM assets WHERE id = ?1", [id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })
+            .optional()
+            .map_err(failed)?
+        else {
+            return Ok(Vec::new());
+        };
+        let n = i64::try_from(n).unwrap_or(i64::MAX);
+        let shown = "(visibility IS NULL OR visibility != 'archive')";
+        let ids = |sql: &str, p: &[&dyn rusqlite::ToSql]| -> Result<Vec<String>, CoreError> {
+            let mut q = conn.prepare(sql).map_err(failed)?;
+            q.query_map(p, |r| r.get(0))
+                .map_err(failed)?
+                .collect::<Result<_, _>>()
+                .map_err(failed)
+        };
+        // (condition, order) within the month, then beyond it
+        let side = |same: [&str; 2], beyond: [&str; 2]| -> Result<Vec<String>, CoreError> {
+            let [same_where, same_order] = same;
+            let [beyond_where, beyond_order] = beyond;
+            let mut out = ids(
+                &format!(
+                    "SELECT id FROM assets WHERE month = ?1 AND {same_where} AND {shown} ORDER BY {same_order} LIMIT ?3"
+                ),
+                &[&month, &pos, &n],
+            )?;
+            out.extend(ids(
+                &format!("SELECT id FROM assets WHERE {beyond_where} AND {shown} ORDER BY {beyond_order} LIMIT ?2"),
+                &[&month, &n],
+            )?);
+            out.truncate(usize::try_from(n).unwrap_or(usize::MAX));
+            Ok(out)
+        };
+        let after = side(["pos > ?2", "pos"], ["month < ?1", "month DESC, pos"])?;
+        let before = side(["pos < ?2", "pos DESC"], ["month > ?1", "month, pos DESC"])?;
+        let mut out = Vec::with_capacity(after.len() + before.len());
+        let (mut a, mut b) = (after.into_iter(), before.into_iter());
+        loop {
+            match (a.next(), b.next()) {
+                (None, None) => return Ok(out),
+                (x, y) => out.extend(x.into_iter().chain(y)),
+            }
+        }
+    }
+
     pub fn month(&self, bucket: &str) -> Result<Vec<Row>, CoreError> {
         let conn = self.conn();
         let mut q = conn
@@ -829,6 +881,52 @@ mod tests {
                 "an empty mark, never a manifest"
             );
         }
+    }
+
+    #[test]
+    fn neighbours_come_nearest_first_on_both_sides_across_months() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = open(&dir);
+        let sep = "2026-09-01T00:00:00.000Z";
+        index
+            .set_months(&[
+                Month {
+                    bucket: sep.into(),
+                    count: 2,
+                },
+                Month {
+                    bucket: AUG.into(),
+                    count: 4,
+                },
+                Month {
+                    bucket: JUL.into(),
+                    count: 2,
+                },
+            ])
+            .unwrap();
+        index
+            .replace_month(sep, &[row("s0", "x"), row("s1", "x")])
+            .unwrap();
+        let hidden = Row {
+            visibility: Some("archive".into()),
+            ..row("hide", "x")
+        };
+        index
+            .replace_month(
+                AUG,
+                &[row("a0", "x"), row("a1", "x"), hidden, row("a3", "x")],
+            )
+            .unwrap();
+        index
+            .replace_month(JUL, &[row("j0", "x"), row("j1", "x")])
+            .unwrap();
+        // the timeline shows s0 s1 | a0 a1 (hide) a3 | j0 j1
+        assert_eq!(
+            index.neighbours("a1", 3).unwrap(),
+            ["a3", "a0", "j0", "s1", "j1", "s0"]
+        );
+        assert_eq!(index.neighbours("s0", 2).unwrap(), ["s1", "a0"]);
+        assert!(index.neighbours("unknown", 3).unwrap().is_empty());
     }
 
     #[test]

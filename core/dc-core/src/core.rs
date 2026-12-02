@@ -101,7 +101,26 @@ struct Account {
     encryption: Arc<Mutex<Option<(String, Encryption)>>>,
     /// False once this account is signed out or replaced: work still running for it (a sync) stops.
     alive: Arc<AtomicBool>,
+    ahead: Arc<Ahead>,
 }
+
+/// Telegram file paths fetched ahead (K4.2): every cold read waits ~0.45 s for
+/// `getFile`, so the paths around what is on screen are asked for early, never
+/// their bytes.
+struct Ahead {
+    /// File ids already asked for (reset when large: the path cache keeps them 55 minutes anyway).
+    asked: Mutex<std::collections::HashSet<String>>,
+    /// At most `PATHS_AT_ONCE` `getFile` calls at a time.
+    slots: Arc<tokio::sync::Semaphore>,
+}
+
+/// Paths fetched ahead on each side of a thumbnail on screen, and of the photo opened.
+const PATHS_AHEAD_GRID: usize = 150;
+const PATHS_AHEAD_VIEWER: usize = 3;
+const PATHS_AT_ONCE: usize = 16;
+/// Lets the rest of a screen's reads mark their own pictures first, so the paths fetched ahead are beyond them.
+const PATHS_SETTLE: Duration = Duration::from_millis(200);
+const PATHS_ASKED_MAX: usize = 8192;
 
 /// Whether the library is encrypted, and its Photos key when it can be made
 /// (on without a key: unfinished settings — nothing may be uploaded).
@@ -253,6 +272,10 @@ impl Core {
             ))),
             encryption: Arc::default(),
             alive: Arc::new(AtomicBool::new(true)),
+            ahead: Arc::new(Ahead {
+                asked: Mutex::default(),
+                slots: Arc::new(tokio::sync::Semaphore::new(PATHS_AT_ONCE)),
+            }),
         });
         Ok(())
     }
@@ -370,33 +393,9 @@ impl Core {
             let account = account.as_ref().ok_or(CoreError::SignedOut)?;
             (account.worker.clone(), account.telegram.clone())
         };
-        // Per account: a restart within a minute of a send must not spend a
-        // fresh burst (Task 1.9).
-        let session = worker.session().clone();
+        let make = self.telegram_maker(worker);
         let telegram = cell
-            .get_or_try_init(|| async {
-                let config = self
-                    .run(async move { worker.telegram_config().await })
-                    .await??;
-                let account = <sha2::Sha256 as sha2::Digest>::digest(format!(
-                    "{}\n{}",
-                    session.worker_url, session.user_id
-                ));
-                let mark = self.config.data_dir.join(format!(
-                    "sent-{}",
-                    crate::disk_cache::hex(account.get(..8).unwrap_or_default())
-                ));
-                Ok::<_, CoreError>(Arc::new(
-                    Telegram::new(
-                        self.http.clone(),
-                        self.config.telegram_api.clone(),
-                        config.bot_token,
-                        config.channel_id,
-                    )?
-                    .paced(self.config.limits.send_every, self.config.limits.send_burst)
-                    .remembering(mark),
-                ))
-            })
+            .get_or_try_init(|| async { self.run(make).await? })
             .await?
             .clone();
         self.still_signed_in(|a| Arc::ptr_eq(&a.telegram, &cell))?;
@@ -585,6 +584,7 @@ impl Core {
         rendition: Rendition,
         class: Class,
     ) -> Result<Image, CoreError> {
+        self.paths_ahead(asset_id, rendition, class);
         let image = self.image_once(asset_id, rendition, class).await;
         // a file id the storage refuses: the stored manifest may be out of date (a damaged file is not: asking
         // the worker again would not mend it, only cost a call on every try)
@@ -603,26 +603,14 @@ impl Core {
         // Taken first: a sign-out or another account from here on drops the write.
         let generation = self.media.generation();
         let manifest = self.manifest(asset_id, class <= Class::Visible).await?;
-        let picture = |s: &reader::Selection| s.mime.starts_with("image/");
-        let selection = match reader::select(&manifest, rendition)? {
-            s if picture(&s) => s,
-            _ => reader::select(&manifest, Rendition::Thumbnail)?,
-        };
-        if !picture(&selection) {
-            return Err(CoreError::NotFound);
+        let (selection, file_id, stored, keep) = image_file(&manifest, rendition)?;
+        // this read fetches its own path: the paths fetched ahead skip it
+        if let Ok(account) = self.account.read()
+            && let Some(a) = account.as_ref()
+        {
+            lock(&a.ahead.asked).insert(file_id.clone());
         }
-        let [file_id] = selection.file_ids.as_slice() else {
-            return Err(CoreError::Internal(
-                "an image is one stored file".to_owned(),
-            ));
-        };
-        // Real thumbnails and previews only; originals are never kept (SPEC §4.7).
-        let keep = *file_id == manifest.thumb_id || *file_id == manifest.preview_id;
-        let stored = match Stored::of(&manifest) {
-            Stored::Encrypted if keep => Stored::Picture,
-            other => other,
-        };
-        let name = cache_name(self.worker()?.session(), file_id, stored);
+        let name = cache_name(self.worker()?.session(), &file_id, stored);
         if keep {
             let (media, name) = (self.media.clone(), name.clone());
             if let Ok(Some(bytes)) = self.handle.spawn_blocking(move || media.get(&name)).await {
@@ -646,6 +634,105 @@ impl Core {
             bytes,
             mime: selection.mime,
         })
+    }
+
+    /// What makes an account's Telegram client from its worker's settings
+    /// (`telegram`, and the paths fetched ahead before any read made it).
+    fn telegram_maker(
+        &self,
+        worker: Arc<Worker>,
+    ) -> impl Future<Output = Result<Arc<Telegram>, CoreError>> + Send + 'static {
+        let (http, api) = (self.http.clone(), self.config.telegram_api.clone());
+        let (every, burst) = (self.config.limits.send_every, self.config.limits.send_burst);
+        // Per account: a restart within a minute of a send must not spend a fresh burst (Task 1.9).
+        let session = worker.session().clone();
+        let account = <sha2::Sha256 as sha2::Digest>::digest(format!(
+            "{}\n{}",
+            session.worker_url, session.user_id
+        ));
+        let mark = self.config.data_dir.join(format!(
+            "sent-{}",
+            crate::disk_cache::hex(account.get(..8).unwrap_or_default())
+        ));
+        async move {
+            let config = worker.telegram_config().await?;
+            Ok(Arc::new(
+                Telegram::new(http, api, config.bot_token, config.channel_id)?
+                    .paced(every, burst)
+                    .remembering(mark),
+            ))
+        }
+    }
+
+    /// Asks Telegram for the file paths of the pictures around `asset_id`
+    /// (K4.2), in the background: from the phone's index and stored manifests
+    /// only (never a worker call), skipping pictures already on disk, a few at
+    /// a time. Only a thumbnail on screen or the photo opened starts it.
+    fn paths_ahead(&self, asset_id: &str, rendition: Rendition, class: Class) {
+        let n = match (rendition, class) {
+            (Rendition::Thumbnail, Class::Visible) => PATHS_AHEAD_GRID,
+            (Rendition::Preview, Class::Opened) => PATHS_AHEAD_VIEWER,
+            _ => return,
+        };
+        let Ok(account) = self.account.read() else {
+            return;
+        };
+        let Some(a) = account.as_ref() else { return };
+        // the screen's own reads may not have made the Telegram client yet: whoever is first makes it
+        let (cell, make) = (a.telegram.clone(), self.telegram_maker(a.worker.clone()));
+        let (index, ahead, alive) = (a.index.clone(), a.ahead.clone(), a.alive.clone());
+        let (session, media) = (a.worker.session().clone(), self.media.clone());
+        drop(account);
+        let asset_id = asset_id.to_owned();
+        self.handle.spawn(async move {
+            tokio::time::sleep(PATHS_SETTLE).await;
+            let wanted = tokio::task::spawn_blocking(move || {
+                let fresh = crate::env::now_unix().saturating_sub(crate::index::MANIFEST_KEEP_SECS);
+                let ids = index.neighbours(&asset_id, n).unwrap_or_default();
+                let wanted: Vec<String> = ids
+                    .iter()
+                    .filter_map(|id| index.manifest(id, fresh).ok().flatten())
+                    .filter_map(|json| serde_json::from_str::<AssetManifest>(&json).ok())
+                    .filter_map(|m| image_file(&m, rendition).ok())
+                    .filter(|(_, file_id, stored, keep)| {
+                        !(*keep && media.contains(&cache_name(&session, file_id, *stored)))
+                    })
+                    .map(|(_, file_id, ..)| file_id)
+                    .collect();
+                let mut asked = lock(&ahead.asked);
+                if asked.len() > PATHS_ASKED_MAX {
+                    asked.clear();
+                }
+                let wanted = wanted
+                    .into_iter()
+                    .filter(|f| asked.insert(f.clone()))
+                    .collect::<Vec<_>>();
+                drop(asked);
+                (wanted, ahead)
+            })
+            .await;
+            let Ok((wanted, ahead)) = wanted else { return };
+            if wanted.is_empty() {
+                return;
+            }
+            let Ok(telegram) = cell.get_or_try_init(|| make).await.cloned() else {
+                return;
+            };
+            for file_id in wanted {
+                let Ok(slot) = ahead.slots.clone().acquire_owned().await else {
+                    return;
+                };
+                if !alive.load(Ordering::Relaxed) {
+                    return;
+                }
+                let telegram = telegram.clone();
+                tokio::spawn(async move {
+                    // a failure costs nothing: the real read asks again
+                    let _ = telegram.get_file(&file_id).await;
+                    drop(slot);
+                });
+            }
+        });
     }
 
     /// The size, part count and type of an original or of a video's playback.
@@ -780,6 +867,35 @@ fn remove_index(path: &std::path::Path) {
 
 /// A cached picture's name: whose it is, and whether it was decrypted —
 /// so no other account, and no other reading of the same file, can get it.
+/// The stored file that answers an image request: its selection, its id, how
+/// it is read, and whether it is kept on disk (real thumbnails and previews
+/// only; originals never are, SPEC §4.7).
+fn image_file(
+    manifest: &AssetManifest,
+    rendition: Rendition,
+) -> Result<(reader::Selection, String, Stored, bool), CoreError> {
+    let picture = |s: &reader::Selection| s.mime.starts_with("image/");
+    let selection = match reader::select(manifest, rendition)? {
+        s if picture(&s) => s,
+        _ => reader::select(manifest, Rendition::Thumbnail)?,
+    };
+    if !picture(&selection) {
+        return Err(CoreError::NotFound);
+    }
+    let [file_id] = selection.file_ids.as_slice() else {
+        return Err(CoreError::Internal(
+            "an image is one stored file".to_owned(),
+        ));
+    };
+    let file_id = file_id.clone();
+    let keep = file_id == manifest.thumb_id || file_id == manifest.preview_id;
+    let stored = match Stored::of(manifest) {
+        Stored::Encrypted if keep => Stored::Picture,
+        other => other,
+    };
+    Ok((selection, file_id, stored, keep))
+}
+
 fn cache_name(session: &Session, file_id: &str, stored: Stored) -> String {
     format!(
         "{}\n{}\n{}",
@@ -1369,6 +1485,86 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, CoreError::NotProvisioned), "{err}");
+    }
+
+    #[tokio::test]
+    async fn the_paths_around_a_thumbnail_on_screen_are_fetched_ahead() {
+        use wiremock::matchers::{path, query_param};
+        use wiremock::{Mock, ResponseTemplate};
+        let thumb = photo(serde_json::json!({"thumbId": "t"}));
+        let (server, core, _dir) = library(thumb, true, vec![("t", sealed(b"jpeg"), 1)], 1).await;
+        // the timeline: a0 a1 a2 a3, plus a hidden one; each with a stored manifest
+        let index = core.index().unwrap();
+        let month = "2026-08-01T00:00:00.000Z";
+        index
+            .set_months(&[Month {
+                bucket: month.into(),
+                count: 5,
+            }])
+            .unwrap();
+        let row = |id: &str| Row {
+            id: id.into(),
+            is_image: true,
+            file_created_at: "x".into(),
+            ..Row::default()
+        };
+        let hidden = Row {
+            visibility: Some("archive".into()),
+            ..row("h")
+        };
+        index
+            .replace_month(month, &[row("a0"), row("a1"), row("a2"), row("a3"), hidden])
+            .unwrap();
+        let now = crate::env::now_unix();
+        for (id, thumb) in [("a0", "t0"), ("a2", "t2"), ("a3", "t3"), ("h", "th")] {
+            let m = photo(serde_json::json!({ "thumbId": thumb }));
+            index.set_manifest(id, &m.to_string(), now).unwrap();
+        }
+        // a3's thumbnail is already on the phone
+        let session = core.worker().unwrap().session().clone();
+        core.media.put(
+            &cache_name(&session, "t3", Stored::Picture),
+            b"kept",
+            core.media.generation(),
+        );
+        for (file_id, calls) in [("t0", 1), ("t2", 1), ("t3", 0), ("th", 0)] {
+            Mock::given(path("/bot1:A/getFile"))
+                .and(query_param("file_id", file_id))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"ok": true, "result": {"file_path": format!("p/{file_id}")}}),
+                ))
+                .expect(calls)
+                .mount(&server)
+                .await;
+        }
+        // the first read makes the Telegram client; the next ones warm what is around them
+        for _ in 0..3 {
+            core.image("a1", Rendition::Thumbnail, Class::Visible)
+                .await
+                .unwrap();
+        }
+        // a background read warms nothing
+        core.image("a1", Rendition::Thumbnail, Class::Background)
+            .await
+            .unwrap();
+        async fn asked(server: &wiremock::MockServer) -> usize {
+            let requests = server.received_requests().await.unwrap();
+            requests
+                .iter()
+                .filter(|r| r.url.path() == "/bot1:A/getFile" && r.url.query() != Some("file_id=t"))
+                .count()
+        }
+        for _ in 0..100 {
+            if asked(&server).await >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            asked(&server).await,
+            2,
+            "t0 and t2 once each; never t3 (on disk) or th (hidden)"
+        );
     }
 
     #[tokio::test]
