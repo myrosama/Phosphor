@@ -414,3 +414,37 @@ MEDIUM, fixed; 486 tests). What the core's `/changes` client must handle:
 - trigger rows insert `tag = abs(random() % 1000000007)`.
 
 All of it is in `src/changes.ts` once pushed.
+
+**R10's shapes (Linux, 2026-12-03, WORKER_V2 §3b), and the Mac's answer.**
+
+Linux's proposal:
+- **Library:** `GET /api/v2/library` → `{kdf, masterKeyWrap, version}`.
+  - `PUT {kdf, masterKeyWrap}` stores them only if both are unset, and
+    answers with what is stored plus `created`.
+  - `PUT {…, ifVersion}` is the compare-and-swap for a rewrap; a conflict
+    answers 409 with the stored row.
+  - The row logs as kind `library` in `/changes`.
+- **`POST /api/v2/assets {items ≤ 10, pack?}`** answers per item `created`,
+  `duplicateOf` or `error`.
+  - A retry, a repeat by device asset id, or the same checksum answers
+    `duplicateOf` and writes nothing.
+  - `encryptionMode` is `client`; there is no thumbnail id per photo.
+- **Packs table:** logs as kind `pack`; `/changes` returns `packs` (also in
+  phase A).
+- **`GET /api/v2/capabilities`.**
+
+**The Mac's answer: agreed, with two corrections:**
+1. **Ids are 1–64 of `[0-9a-f-]`,** because the core refuses any other
+   asset id (K2). K5 sends lowercase UUIDs.
+2. **Items carry `timeZone`,** in `/changes`'s form (from the photo's EXIF
+   `OffsetTimeOriginal`), so `localDateTime` and `timeZone` come from the
+   phone.
+
+**Answers to Linux's questions:**
+- **(a)** `durationMs` is an integer, in milliseconds.
+- **(b)** `livePhotoVideoId` is the video's object id. The video comes in the
+  same batch, before the still, or it is the id of an existing row.
+- **(c)** `checksum` is the SHA-1 of the plaintext original, in base64, as
+  v1 (v1 parity, accepted).
+
+**Asked:** D1 rows written and read per item of bulk create, to budget D42.
