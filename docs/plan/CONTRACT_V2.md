@@ -319,3 +319,35 @@ Mac agreed):
       sharing ships (the operator's product decision);
     - photos never shared pay nothing;
     - shredding deletes every wrap.
+
+### Live test 18 (Linux, 2026-12-02): `/changes` from a trigger-filled log — Mac: yes, with conditions (2026-12-03)
+
+**Linux's proposal:** an append-only `changes(rev INTEGER PRIMARY KEY, kind,
+id, id2)` filled by SQLite triggers, instead of each write path stamping `rev`.
+- **API unchanged:** an opaque cursor, `hasMore`, `reset`, pages of at most
+  500 rows or 256 KB.
+- **Phase A:** R0 = MAX(rev), then every row by id.
+- **Phase B:** the log above R0, each entry joined to the row's current state.
+- **Write costs measured:** the same as the agreed design.
+
+**Mac: yes.** No write path can forget a change, and an R8 rollback still logs.
+- **Accepted as proposed:**
+  - no per-row `rev` (the core applies changes by id);
+  - no pruning in R9;
+  - packs and the library row keep their own `version` for CAS;
+  - Live Photo videos arrive as assets;
+  - `description`, `city` and `country` are on AssetRow.
+- **Conditions:**
+  1. **Trash stays separate (5b):** a trashed asset arrives as `trashed`,
+     with `deletedAt` and `purgeAt`. Only a hard delete or a purge is
+     `deleted`.
+  2. **A D36 purge logs** and reaches phones as `deleted`.
+  3. **Storage fields are client-visible and log** (file ids, chunks,
+     encryption fields, `moov`, sizes, mime, ThumbHash).
+  4. **`packs`, `library` and `devices` log to the same table** when they
+     exist (WORKER_V2 §5).
+  5. **A Time Travel restore must not make a stale cursor look valid:** the
+     cursor carries (kind, id) of its log row, and a mismatch answers
+     `reset`. An epoch that changes on a restore would also do.
+- **dc-sim** mirrors Linux's schema and R9 queries, including the
+  `+ownerId` index trap.
