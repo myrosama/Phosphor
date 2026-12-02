@@ -196,3 +196,104 @@ only asks. Android then gets the same rule without new work.
     but that is not explained, so it is not claimed.
 - **Not yet measured on the phone.** The phone's thumbnails are mostly on
   disk already; a cold-cache run comes with K4's phone check.
+
+### K4.3 — v2 reads (2026-12-02)
+
+- **The manifest's v2 fields** (`encryptionVersion`, `keySource`, `objectKey`,
+  `previewSize`, `moovOffset`, `moovLength`) and **`GET /api/v2/library`**
+  (`kdf`, `masterKeyWrap`) are read as Linux will serve them. The names are
+  proposed in the "Asks".
+- **The master key** is opened on the first v2 read, never on launch, and
+  never created by a read: a v2 photo in a library without a master is
+  damage (test).
+- **Photo keys** are opened once and kept per account (at most 4,096; past
+  that one arbitrary key is dropped and reopened when read).
+- **The scheduler's v2 reads** (`V2Read` job keys):
+  - a whole part is one download, opened at once;
+  - a range is its header (kept per file) and its blocks, in two requests
+    at once;
+  - only verified plaintext leaves.
+- **Previews** are read through the scheduler and kept on disk in their own
+  namespace. Until packs exist (K5), a v2 thumbnail is its preview.
+- **Originals and videos** are read in fixed 1 MiB chunks (16 blocks):
+  - the next chunk is read while one is sent;
+  - chunks are kept in the account's memory cache, so a player's
+    overlapping ranges share them.
+  - Tested across a block, a chunk, the parts, the end and the whole file,
+    against a file server that answers ranges as Telegram does.
+- **Delete (D36):** `asset_removed` also forgets the photo's key and its
+  pictures on disk, for v1 and v2.
+- **The master in the Keychain** (moved here from K5, the operator's heat
+  concern):
+  - the app gives the core a key store (`SecretStore`, backed by the
+    Keychain helper: this device only, never in backups);
+  - the opened master is kept in one slot, tagged with its account, so the
+    KDF runs once per device.
+  - **Two automated security reviews of the commits:**
+    - every sign-out erases the slot, whether an account is loaded or not;
+    - restoring another account erases it, and a key tagged for another
+      account is never used;
+    - a master stored while a sign-out ran is erased again;
+    - a photo key naming another master drops the kept copy.
+    - The first version's per-account slot names were never on any device:
+      that build ran only in unit tests, so no old entry exists.
+
+### K4.4 — v2 video (2026-12-02)
+
+- **Opening a v2 video** (the player's first `layout`) fetches its first
+  chunk and the chunks holding `moov` at once, at the opened class, into
+  the memory cache (test: both are then read with no further download).
+- **The core decides where a video plays** (`video_from_core`, from the
+  phone's stored manifest only):
+  - a v2 video plays from the core's media server;
+  - every v1 video plays from the worker, for good (D38).
+
+  The iPhone's `videoURL` asks it.
+
+### K4.5 (2026-12-02)
+
+- `INCOMPAT_V2_OBJECTS` is in `Features::KNOWN`, and `READER_VERSION` is 2.
+
+## Gate 2 — v2 video on the Mac (2026-12-02)
+
+**Tool:** `examples/v2_video.rs`.
+- It takes a real video from the test account: 54 MB in 3 parts,
+  QuickTime, `moov` (26 KB) at the very end.
+- It seals the video as v2 under a master that exists only for that run,
+  and sends it to the test chat.
+- A second core plays it through a loopback fake worker, which serves only
+  that object's manifest, the library row and the account's Telegram
+  settings (relayed, never printed).
+- AVPlayer opens it (`avplayer_check.swift`), and the bytes the core serves
+  are hashed against the original.
+- The messages are always deleted, even if the timing panics.
+
+**Results**, on a slow network that afternoon (~0.5 MB/s; the same 54 MB took
+77–172 s to read):
+
+| | AVFoundation opened | a frame from the middle |
+|---|---|---|
+| **v2 through the core** | **4.46 s** | 8.14 s |
+| v1 through the core | timed out after 84 s (it needs a whole 19 MB part before its first byte) | — |
+
+- **The served v2 bytes were identical to the original** (SHA-256 of all
+  54,233,584).
+- **Not yet measured on a normal network.** At ~1.4 MB/s (the same morning)
+  the two 1 MiB chunks would take about 1.5–2 s. To re-measure.
+  - If the first frame must come sooner, a smaller first chunk is the lever
+    (chunk boundaries are fixed, so it is a format-free change).
+- **Mishaps, recorded:**
+  - **One run panicked before its clean-up:** the tool's own HTTP client had
+    no TLS provider. Three fresh test messages were left behind.
+    - They were found by sending one probe message: the three ids before
+      it existed and the ones before those were already gone. The library
+      count was unchanged at 2,123, so no other upload was in between.
+    - They were deleted and the deletion checked.
+    - The tool now installs the provider and runs its timing as its own
+      task, so a panic cannot skip the clean-up.
+  - **One run's v2 open failed with "Cannot Decode"** while the network
+    failed. The next run's byte check showed the served bytes are exact.
+- **Not done:**
+  - v2 on the phone: there is no v2 data in the live library until K5;
+  - sealing and opening speed on the iPhone;
+  - the phone's cold-screen check for K4.2.

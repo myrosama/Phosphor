@@ -842,7 +842,7 @@ the worker's advertised capabilities).
 | K1 Foundations | **built 2026-11-30, in its gates** | K1.1–K1.4 committed on `core/k1-foundations`; Gate 2 green on the real test account; Gate 3 running (DESIGN_NOTES K1) |
 | K2 The index (+ I6) | **done 2026-12-02: Gates 2 and 3** (Gate 2 found two slow paths; fixed, and their own Gate 3 found nothing above LOW) | the index, the sync, bulk manifests, the iPhone grid from the index (K2 plan, "As built") |
 | K3 Keys and the v2 container | **built; Gates 2 and 3 done 2026-12-02** (live round trip on the test chat; Safari reads the vectors; 64 KiB holds; fuzzing found one overflow, fixed; two reviews, one HIGH fixed) | `v2.rs`, `keys.rs`, the v2 vectors, fuzz targets (K3 plan, "As built") |
-| K4 Reads on v2 | **planned 2026-12-02** (K4 plan); branch `core/k4-reads` | |
+| K4 Reads on v2 | **built 2026-12-02; Gate 2 on the Mac done, Gate 3 running** (ranged reads; paths ahead: next cold screen ~1.67 → ~0.88 s; v2 reads and video: AVPlayer opened a v2 video in 4.5 s on a slow network where v1 timed out; master kept in the Keychain) | K4 plan, "As built" |
 | K5–K9 | not started | |
 
 ### K0 log
