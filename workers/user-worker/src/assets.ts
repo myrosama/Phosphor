@@ -803,7 +803,7 @@ async function updateOwnRows(db: any, uid: string, ids: string[], set: string, v
   const stmts = [];
   for (let i = 0; i < ids.length; i += ROWS_PER_STATEMENT) {
     const part = ids.slice(i, i + ROWS_PER_STATEMENT);
-    stmts.push(db.prepare(`UPDATE photos SET ${set} WHERE ownerId = ? AND id IN (${part.map(() => '?').join(', ')})`)
+    stmts.push(db.prepare(`UPDATE photos SET ${set} WHERE +ownerId = ? AND id IN (${part.map(() => '?').join(', ')})`)
       .bind(...values, uid, ...part));
   }
   if (stmts.length > 0) await db.batch(stmts);
@@ -1019,7 +1019,7 @@ async function fetchTelegramThumb(
 // ALTER and swallow the "duplicate column name" error silently.
 // ────────────────────────────────────────────────────────────────────────────
 let dedupSchemaReady = false;
-async function ensureDeduplicationSchema(db: any): Promise<void> {
+export async function ensureDeduplicationSchema(db: any): Promise<void> {
   if (dedupSchemaReady) return;
   const addColumn = async (sql: string) => {
     try { await db.prepare(sql).run(); } catch { /* column already exists */ }
@@ -2790,7 +2790,7 @@ async function loadOwnedPhotos(env: Env, uid: string, ids: string[]): Promise<an
     const slice = ids.slice(i, i + 80);
     const placeholders = slice.map(() => '?').join(',');
     const rows = await env.DB!.prepare(
-      `SELECT * FROM photos WHERE ownerId = ? AND id IN (${placeholders})`
+      `SELECT * FROM photos WHERE +ownerId = ? AND id IN (${placeholders})`
     ).bind(uid, ...slice).all();
     out.push(...(rows.results || []));
   }

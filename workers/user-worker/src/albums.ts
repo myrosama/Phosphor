@@ -8,7 +8,7 @@ import { D1Adapter } from './d1-adapter';
 // Albums gained a sort order after many workers were set up; add the column
 // once per isolate ("duplicate column name" means it is already there).
 let albumSortOrderReady = false;
-async function ensureAlbumSortOrder(db: any): Promise<void> {
+export async function ensureAlbumSortOrder(db: any): Promise<void> {
   if (albumSortOrderReady) return;
   try {
     await db.prepare('ALTER TABLE albums ADD COLUMN sortOrder TEXT').run();

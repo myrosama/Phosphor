@@ -188,7 +188,9 @@ export class D1Adapter {
     const bindings: any[] = [];
 
     if (filters.ownerId !== undefined) {
-      query += ' AND ownerId = ?';
+      // `+`: without it SQLite seeks an owner index, then sorts, and reads every row
+      // twice (5,198 for 2,599 photos); with it, the fileCreatedAt index gives the order.
+      query += ' AND +ownerId = ?';
       bindings.push(filters.ownerId);
     }
 
@@ -478,7 +480,7 @@ export class D1Adapter {
          SELECT f.id FROM files f JOIN sub ON f.parentId = sub.id WHERE f.ownerId = ? AND f.id <> 'root'
        )
        UPDATE files SET purgingAt = COALESCE(purgingAt, ?)
-       WHERE ownerId = ? AND id IN (SELECT id FROM sub)
+       WHERE +ownerId = ? AND id IN (SELECT id FROM sub)
        RETURNING *`
     ).bind(id, ownerId, ownerId, now, ownerId).all<any>();
     return (result.results || []).map(D1Adapter.normalizeFile);

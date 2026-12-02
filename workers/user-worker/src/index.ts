@@ -9,6 +9,7 @@ import { handleSyncStream } from './sync';
 import { handlePolicy } from './policy';
 import { handleFeatureFlags } from './feature-flags';
 import { handleSearch } from './search';
+import { handleV2 } from './changes';
 import { handleDrive } from './drive';
 import { handleWebDav } from './webdav';
 import { linkExistingLivePhotos } from './link-live-photos';
@@ -282,6 +283,8 @@ export default {
         response = await handlePolicy(request, env, path);
       } else if (path === '/api/sync/stream') {
         response = await handleSyncStream(request, env);
+      } else if (path.startsWith('/api/v2/')) {
+        response = await handleV2(request, env, path, url);
       } else if (path.startsWith('/api/search')) {
         response = await handleSearch(request, env, path);
       } else if (path.startsWith('/api/drive')) {
