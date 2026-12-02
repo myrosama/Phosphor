@@ -87,7 +87,12 @@ impl Worker {
     }
 
     /// The timeline as the app shows it: the month list (`bucket` none) or one month's columns.
-    pub async fn timeline(&self, bucket: Option<&str>) -> Result<serde_json::Value, CoreError> {
+    /// The timeline as the app shows it: the month list (`bucket` none) or one month's columns, decoded straight
+    /// into `T` (an answer that is not that shape is `Server`).
+    pub async fn timeline<T: DeserializeOwned>(
+        &self,
+        bucket: Option<&str>,
+    ) -> Result<T, CoreError> {
         let mut query = vec![
             ("visibility", "timeline"),
             ("withStacked", "true"),
@@ -115,11 +120,7 @@ impl Worker {
     }
 
     pub async fn manifest(&self, asset_id: &str) -> Result<AssetManifest, CoreError> {
-        let valid = (1..=64).contains(&asset_id.len())
-            && asset_id
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b'-');
-        if !valid {
+        if !valid_asset_id(asset_id) {
             return Err(CoreError::BadAddress);
         }
         self.get(&format!("/api/assets/{asset_id}/dc-manifest"), MANIFEST_CAP)
@@ -192,6 +193,14 @@ impl Worker {
         }
         Ok(out)
     }
+}
+
+/// An asset id as the worker makes them (UUID-like): 1–64 of `0-9 a-f -`. Anything else never reaches a URL or the index.
+pub(crate) fn valid_asset_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b'-')
 }
 
 /// What a library's encryption settings give: on or off, and the key —

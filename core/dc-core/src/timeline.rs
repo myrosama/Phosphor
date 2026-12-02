@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -26,13 +27,22 @@ pub struct Synced {
 
 /// The app's rule (TimelineStore.reload): a month is fetched again when it was never stored, its count changed,
 /// the rows it holds do not match its count, it is one of the two newest, or once a day for all of them.
+/// `alive` turns false at sign-out or another sign-in: the sync stops before its next batch.
 pub async fn sync(
     index: Arc<Index>,
     worker: Arc<Worker>,
     now_unix: u64,
+    alive: Arc<AtomicBool>,
 ) -> Result<Synced, CoreError> {
-    let months = parse_months(worker.timeline(None).await?)
-        .ok_or_else(|| CoreError::Server("the timeline's month list is unreadable".to_owned()))?;
+    let months: Vec<Month> = worker
+        .timeline::<Vec<Bucket>>(None)
+        .await?
+        .into_iter()
+        .map(|b| Month {
+            bucket: b.time_bucket,
+            count: b.count,
+        })
+        .collect();
     let before: HashMap<String, u32> = index
         .months()?
         .into_iter()
@@ -61,56 +71,100 @@ pub async fn sync(
     let mut synced = Synced::default();
     // six at a time, as the app's loadAll; newest first, so the top of the grid fills first
     for batch in due.chunks(6) {
+        if !alive.load(Ordering::Relaxed) {
+            return Err(CoreError::SignedOut);
+        }
         let mut set = tokio::task::JoinSet::new();
         for bucket in batch {
             let (worker, bucket) = (worker.clone(), bucket.clone());
-            set.spawn(async move { (worker.timeline(Some(&bucket)).await, bucket) });
+            set.spawn(async move { (worker.timeline::<Columns>(Some(&bucket)).await, bucket) });
         }
         while let Some(joined) = set.join_next().await {
             let (answer, bucket) =
                 joined.map_err(|e| CoreError::Internal(format!("a sync task stopped: {e}")))?;
-            match parse_month(answer?) {
-                Some(rows) => {
-                    index.replace_month(&bucket, &rows)?;
-                    synced.fetched.push(bucket);
-                }
-                None => synced.refused.push(bucket),
+            // an answer that is not that shape, or an error status, refuses the month; a network failure stops
+            match answer {
+                Ok(columns) => match rows(columns) {
+                    Some(rows) => {
+                        index.replace_month(&bucket, &rows)?;
+                        synced.fetched.push(bucket);
+                    }
+                    None => synced.refused.push(bucket),
+                },
+                Err(CoreError::Server(_) | CoreError::NotFound) => synced.refused.push(bucket),
+                Err(e) => return Err(e),
             }
         }
     }
-    if full && synced.refused.is_empty() {
+    // as the app did: a month the worker keeps answering badly does not make every sync a full one
+    if full {
         index.set_meta(FULL_SYNC, &now_unix.to_string())?;
     }
-    fetch_manifests(&index, &worker, now_unix).await?;
     Ok(synced)
 }
 
 /// The storage fields of every asset in the index this phone does not hold fresh, 500 a call, so opening them
 /// costs no worker call. Every asset, not only the months just fetched: a sync cut short heals on the next one.
-/// A worker without the bulk route (`NotFound`) leaves them to be fetched one by one when shown.
-async fn fetch_manifests(index: &Index, worker: &Worker, now_unix: u64) -> Result<(), CoreError> {
+/// Ids the worker does not return (a partner's, deleted) wait a day before they are asked for again. A worker
+/// without the bulk route (`NotFound`) leaves them to be fetched one by one when shown.
+pub async fn fetch_manifests(
+    index: &Index,
+    worker: &Worker,
+    now_unix: u64,
+    alive: &AtomicBool,
+) -> Result<(), CoreError> {
     let missing =
         index.without_manifest(now_unix.saturating_sub(crate::index::MANIFEST_KEEP_SECS))?;
     for ids in missing.chunks(500) {
+        if !alive.load(Ordering::Relaxed) {
+            return Err(CoreError::SignedOut);
+        }
         let manifests = match worker.manifests(ids).await {
             Err(CoreError::NotFound) => return Ok(()),
             other => other?,
         };
+        let mut returned = std::collections::HashSet::new();
         for (id, manifest) in manifests {
             index.keep_manifest(&id, &manifest, now_unix)?;
+            returned.insert(id);
+        }
+        for id in ids.iter().filter(|id| !returned.contains(*id)) {
+            index.keep_missing(id, now_unix)?;
         }
     }
     Ok(())
 }
 
-/// `GET /api/timeline/buckets`: the months and their counts. `None` when it is not that shape.
+/// `GET /api/timeline/buckets`, decoded straight into this (a hostile answer never becomes a JSON tree).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Bucket {
+    time_bucket: String,
+    count: u32,
+}
+
+/// `GET /api/timeline/bucket`: one month's columns, decoded straight into this.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Columns {
+    id: Vec<String>,
+    is_image: Vec<bool>,
+    is_favorite: Vec<bool>,
+    file_created_at: Vec<String>,
+    local_offset_hours: Option<Vec<Option<f64>>>,
+    ratio: Vec<Option<f64>>,
+    duration: Option<Vec<Value>>,
+    live_photo_video_id: Vec<Option<String>>,
+    city: Option<Vec<Option<String>>>,
+    country: Option<Vec<Option<String>>>,
+    thumbhash: Option<Vec<Option<String>>>,
+    created_at: Option<Vec<String>>,
+    owner_id: Option<Vec<String>>,
+    visibility: Option<Vec<Option<String>>>,
+}
+
+/// The month list. `None` when it is not that shape.
 pub fn parse_months(json: Value) -> Option<Vec<Month>> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Bucket {
-        time_bucket: String,
-        count: u32,
-    }
     let months: Vec<Bucket> = serde_json::from_value(json).ok()?;
     Some(
         months
@@ -123,27 +177,12 @@ pub fn parse_months(json: Value) -> Option<Vec<Month>> {
     )
 }
 
-/// `GET /api/timeline/bucket`: one month's columns as rows, in the order sent. `None` refuses the month.
+/// One month's columns as rows, in the order sent. `None` refuses the month.
 pub fn parse_month(json: Value) -> Option<Vec<Row>> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Columns {
-        id: Vec<String>,
-        is_image: Vec<bool>,
-        is_favorite: Vec<bool>,
-        file_created_at: Vec<String>,
-        local_offset_hours: Option<Vec<Option<f64>>>,
-        ratio: Vec<Option<f64>>,
-        duration: Option<Vec<Value>>,
-        live_photo_video_id: Vec<Option<String>>,
-        city: Option<Vec<Option<String>>>,
-        country: Option<Vec<Option<String>>>,
-        thumbhash: Option<Vec<Option<String>>>,
-        created_at: Option<Vec<String>>,
-        owner_id: Option<Vec<String>>,
-        visibility: Option<Vec<Option<String>>>,
-    }
-    let c: Columns = serde_json::from_value(json).ok()?;
+    rows(serde_json::from_value(json).ok()?)
+}
+
+fn rows(c: Columns) -> Option<Vec<Row>> {
     let n = c.id.len();
     let required = [
         c.is_image.len(),
@@ -170,6 +209,10 @@ pub fn parse_month(json: Value) -> Option<Vec<Row>> {
     };
     let mut rows = Vec::with_capacity(n);
     for (i, id) in c.id.iter().enumerate() {
+        // the single manifest route's rule; a row with another id is left out, the rest of the month shown
+        if !crate::worker::valid_asset_id(id) {
+            continue;
+        }
         rows.push(Row {
             id: id.clone(),
             is_image: *c.is_image.get(i)?,
@@ -239,7 +282,7 @@ mod tests {
 
     fn minimal(n: usize) -> Value {
         json!({
-            "id": (0..n).map(|i| format!("id{i}")).collect::<Vec<_>>(),
+            "id": (0..n).map(|i| format!("{i:08x}")).collect::<Vec<_>>(),
             "isImage": vec![true; n],
             "isFavorite": vec![false; n],
             "fileCreatedAt": vec!["2026-08-01T10:00:00.000"; n],
@@ -283,7 +326,7 @@ mod tests {
     fn optional_columns_may_be_missing_or_null() {
         let rows = month(minimal(2)).unwrap();
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[1].id, "id1");
+        assert_eq!(rows[1].id, "00000001");
         assert_eq!(rows[0].ratio, Some(1.5));
         assert_eq!(rows[0].duration_ms, None);
         let mut v = minimal(1);
@@ -324,6 +367,14 @@ mod tests {
         v.as_object_mut().unwrap().remove("ratio");
         assert_eq!(month(v), None, "a required column missing");
         assert_eq!(parse_month(json!("not an object")), None);
+    }
+
+    #[test]
+    fn a_row_whose_id_the_worker_would_refuse_is_left_out() {
+        let mut v = minimal(3);
+        v["id"] = json!(["0d1b70eb-f83c-452c-a69b-ea9c43bdc95c", "../etc", ""]);
+        let ids: Vec<String> = month(v).unwrap().into_iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec!["0d1b70eb-f83c-452c-a69b-ea9c43bdc95c"]);
     }
 
     #[test]

@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -78,6 +79,10 @@ pub struct Core {
     server: Mutex<Listeners>,
     uploading: Arc<Mutex<std::collections::HashSet<PathBuf>>>,
     manifest_gate: Arc<tokio::sync::Semaphore>,
+    /// One library sync at a time (launch, return to the app, the watcher and edits all start one), and one bulk
+    /// manifest pass at a time behind them.
+    syncing: Arc<tokio::sync::Mutex<()>>,
+    fetching: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// One signed-in session and what is made for it on first use. All of it
@@ -94,6 +99,8 @@ struct Account {
     parts: Arc<Mutex<PartCache>>,
     /// The encryption settings' digest and what they give.
     encryption: Arc<Mutex<Option<(String, Encryption)>>>,
+    /// False once this account is signed out or replaced: work still running for it (a sync) stops.
+    alive: Arc<AtomicBool>,
 }
 
 /// Whether the library is encrypted, and its Photos key when it can be made
@@ -158,6 +165,8 @@ impl Core {
             server: Mutex::default(),
             uploading: Arc::default(),
             manifest_gate: Arc::new(tokio::sync::Semaphore::new(MANIFEST_GATE)),
+            syncing: Arc::default(),
+            fetching: Arc::default(),
         })
     }
 
@@ -222,6 +231,9 @@ impl Core {
             // Uploads under way belong to the account that started them.
             let _ = std::fs::remove_dir_all(self.config.data_dir.join("uploads"));
         }
+        if let Some(old) = account.as_ref() {
+            old.alive.store(false, Ordering::Relaxed); // a sync still running for it stops before its next batch
+        }
         let path = self.index_path(&session);
         // only this account's index stays: also one left by another account before this launch
         remove_indexes(&self.config.data_dir, Some(&path));
@@ -240,6 +252,7 @@ impl Core {
                 usize::try_from(PART_CACHE).unwrap_or(usize::MAX),
             ))),
             encryption: Arc::default(),
+            alive: Arc::new(AtomicBool::new(true)),
         });
         Ok(())
     }
@@ -251,7 +264,9 @@ impl Core {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        drop(gone);
+        if let Some(gone) = gone {
+            gone.alive.store(false, Ordering::Relaxed);
+        }
         // every account's index, also with no account loaded (signed out before any restore)
         remove_indexes(&self.config.data_dir, None);
         self.media.clear();
@@ -278,9 +293,44 @@ impl Core {
     /// Brings the library index up to date with the worker (`timeline::sync`'s rule) and says which months it
     /// fetched again.
     pub async fn sync_library(&self) -> Result<Synced, CoreError> {
-        let (worker, index) = (self.worker()?, self.index()?);
-        self.run(crate::timeline::sync(index, worker, crate::env::now_unix()))
-            .await?
+        let (worker, index, alive) = self.library()?;
+        let syncing = self.syncing.clone();
+        let synced = self
+            .run(async move {
+                let _one = syncing.lock().await;
+                crate::timeline::sync(index, worker, crate::env::now_unix(), alive).await
+            })
+            .await??;
+        // the storage fields in bulk, behind: the grid does not wait for them; a failure waits for the next sync
+        if let Ok((worker, index, alive)) = self.library() {
+            let fetching = self.fetching.clone();
+            self.handle.spawn(async move {
+                let _one = fetching.lock().await;
+                let now = crate::env::now_unix();
+                if let Err(e) = crate::timeline::fetch_manifests(&index, &worker, now, &alive).await
+                {
+                    log::warn!("library manifests: {e}");
+                }
+            });
+        }
+        Ok(synced)
+    }
+
+    /// The bulk manifest pass `sync_library` starts behind itself, awaited (tests; a later "finish now").
+    pub async fn library_manifests(&self) -> Result<(), CoreError> {
+        let (worker, index, alive) = self.library()?;
+        let fetching = self.fetching.clone();
+        self.run(async move {
+            let _one = fetching.lock().await;
+            crate::timeline::fetch_manifests(&index, &worker, crate::env::now_unix(), &alive).await
+        })
+        .await?
+    }
+
+    fn library(&self) -> Result<Library, CoreError> {
+        let account = self.account.read().map_err(|_| poisoned())?;
+        let a = account.as_ref().ok_or(CoreError::SignedOut)?;
+        Ok((a.worker.clone(), a.index.clone(), a.alive.clone()))
     }
 
     /// The library's months, newest first, from the phone: no network.
@@ -517,7 +567,7 @@ impl Core {
     }
 
     /// A read with this asset's manifest found its files changed: ask the worker again next time.
-    fn forget_manifest(&self, asset_id: &str) {
+    pub(crate) fn forget_manifest(&self, asset_id: &str) {
         if let Ok(account) = self.account.read()
             && let Some(account) = account.as_ref()
         {
@@ -691,6 +741,9 @@ impl Core {
             .await?
     }
 }
+
+/// What library work needs of the signed-in account: its worker, its index, and whether it is still signed in.
+type Library = (Arc<Worker>, Arc<Index>, Arc<AtomicBool>);
 
 fn remember(manifests: &Mutex<Manifests>, asset_id: &str, manifest: &Arc<AssetManifest>) {
     let mut cached = lock(manifests);

@@ -407,7 +407,14 @@ async fn media(
     request: &Request<Incoming>,
     head: bool,
 ) -> Result<Reply, StatusCode> {
-    let layout = core.layout(id, rendition).await.map_err(|e| status(&e))?;
+    // a file id the storage refuses: the stored manifest may be out of date (a replaced video, say)
+    let failed = |e: &CoreError| {
+        if matches!(e, CoreError::TelegramRejected(_)) {
+            core.forget_manifest(id);
+        }
+        status(e)
+    };
+    let layout = core.layout(id, rendition).await.map_err(|e| failed(&e))?;
     let size = layout.size;
     let range = request.headers().get(RANGE).and_then(|v| v.to_str().ok());
     let (code, slices) = match range.and_then(|r| parse_range(r, size)) {
@@ -432,11 +439,11 @@ async fn media(
             let mut reader = core
                 .range(id, rendition, size, slices, class)
                 .await
-                .map_err(|e| status(&e))?;
+                .map_err(|e| failed(&e))?;
             // The first part decides the status; later failures can only cut the stream.
             let first = match reader.next().await {
                 Some(Ok(bytes)) => bytes,
-                Some(Err(e)) => return Err(status(&e)),
+                Some(Err(e)) => return Err(failed(&e)),
                 None => Bytes::new(),
             };
             Parts {

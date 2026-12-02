@@ -18,6 +18,10 @@ use crate::worker::AssetManifest;
 pub const MANIFEST_KEEP_SECS: u64 = 30 * 24 * 3600;
 /// A manifest without its thumbnail is asked for again this soon: the worker makes some thumbnails later.
 pub const THUMBLESS_KEEP_SECS: u64 = 10 * 60;
+/// A video's manifest is asked for again after a day: the worker adds a playable copy or replaces the file later.
+pub const VIDEO_KEEP_SECS: u64 = 24 * 3600;
+/// An id the bulk route did not return (a partner's, deleted) is asked for again after a day.
+pub const MISSING_KEEP_SECS: u64 = 24 * 3600;
 
 /// The schema this core writes; `PRAGMA user_version`. Forward-only migrations.
 const SCHEMA: i64 = 1;
@@ -136,6 +140,12 @@ impl Index {
                 .map_err(failed)?
         };
         for gone in stored.iter().filter(|b| !keep.contains(b.as_str())) {
+            // an asset's stored manifest goes with its row: a deleted asset never opens from old file ids
+            tx.execute(
+                "DELETE FROM manifests WHERE id IN (SELECT id FROM assets WHERE month = ?1)",
+                [gone],
+            )
+            .map_err(failed)?;
             tx.execute("DELETE FROM assets WHERE month = ?1", [gone])
                 .map_err(failed)?;
             tx.execute("DELETE FROM months WHERE bucket = ?1", [gone])
@@ -185,6 +195,8 @@ impl Index {
                 .map_err(failed)?
         };
         for gone in stored.iter().filter(|id| !listed.contains(id.as_str())) {
+            tx.execute("DELETE FROM manifests WHERE id = ?1", [gone])
+                .map_err(failed)?;
             tx.execute("DELETE FROM assets WHERE id = ?1", [gone])
                 .map_err(failed)?;
         }
@@ -262,7 +274,7 @@ impl Index {
             .unwrap_or(false);
         let shown: u32 = conn
             .query_row(
-                "SELECT COUNT(*) FROM assets WHERE month = ?1 AND (visibility IS NULL OR visibility = 'timeline')",
+                "SELECT COUNT(*) FROM assets WHERE month = ?1 AND (visibility IS NULL OR visibility != 'archive')",
                 [bucket],
                 |r| r.get(0),
             )
@@ -290,6 +302,8 @@ impl Index {
             [id],
         )
         .map_err(failed)?;
+        tx.execute("DELETE FROM manifests WHERE id = ?1", [id])
+            .map_err(failed)?;
         tx.execute("DELETE FROM assets WHERE id = ?1", [id])
             .map_err(failed)?;
         tx.commit().map_err(failed)
@@ -324,9 +338,8 @@ impl Index {
             .map_err(failed)
     }
 
-    /// Keeps an asset's manifest for `MANIFEST_KEEP_SECS`, or only `THUMBLESS_KEEP_SECS` while it has no
+    /// Keeps an asset's manifest for `MANIFEST_KEEP_SECS` (a video's for `VIDEO_KEEP_SECS`), or only `THUMBLESS_KEEP_SECS` while it has no
     /// thumbnail (stored as if fetched earlier, so it falls out of date sooner).
-    // shortcut: manifests of deleted assets stay in the table; prune them if it ever grows past the assets.
     pub fn keep_manifest(
         &self,
         id: &str,
@@ -338,11 +351,28 @@ impl Index {
         if json.len() > crate::worker::MANIFEST_CAP {
             return Ok(()); // never kept: asked for again when shown, under the single route's cap
         }
-        let at = match manifest.thumb_id.is_empty() {
-            true => now_unix.saturating_sub(MANIFEST_KEEP_SECS - THUMBLESS_KEEP_SECS),
-            false => now_unix,
+        let life = if manifest.thumb_id.is_empty() {
+            THUMBLESS_KEEP_SECS
+        } else if manifest.mime_type.starts_with("video/") {
+            VIDEO_KEEP_SECS
+        } else {
+            MANIFEST_KEEP_SECS
         };
-        self.set_manifest(id, &json, at)
+        self.set_manifest(
+            id,
+            &json,
+            now_unix.saturating_sub(MANIFEST_KEEP_SECS - life),
+        )
+    }
+
+    /// The bulk route did not return this id: an empty mark for `MISSING_KEEP_SECS`, so it is not asked for on every
+    /// sync (opening it still asks the single route: an empty mark is no manifest).
+    pub fn keep_missing(&self, id: &str, now_unix: u64) -> Result<(), CoreError> {
+        self.set_manifest(
+            id,
+            "",
+            now_unix.saturating_sub(MANIFEST_KEEP_SECS - MISSING_KEEP_SECS),
+        )
     }
 
     /// The assets with no manifest fetched at or after `fresh_since`, newest month first.
@@ -724,6 +754,78 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn videos_and_ids_the_worker_left_out_are_kept_a_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = open(&dir);
+        let now = 2_000_000_000;
+        let video: AssetManifest =
+            serde_json::from_str(r#"{"thumbId":"t","mimeType":"video/quicktime"}"#).unwrap();
+        index.keep_manifest("v", &video, now).unwrap();
+        index.keep_missing("m", now).unwrap();
+        let fresh_at = |t: u64| t.saturating_sub(MANIFEST_KEEP_SECS);
+        for id in ["v", "m"] {
+            assert!(
+                index
+                    .manifest(id, fresh_at(now + 23 * 3600))
+                    .unwrap()
+                    .is_some(),
+                "{id}"
+            );
+            assert!(
+                index
+                    .manifest(id, fresh_at(now + 25 * 3600))
+                    .unwrap()
+                    .is_none(),
+                "{id}"
+            );
+        }
+        assert_eq!(
+            index.manifest("m", 0).unwrap().as_deref(),
+            Some(""),
+            "an empty mark, never a manifest"
+        );
+    }
+
+    #[test]
+    fn a_stored_manifest_goes_with_its_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = open(&dir);
+        index
+            .set_months(&[
+                Month {
+                    bucket: AUG.into(),
+                    count: 3,
+                },
+                Month {
+                    bucket: JUL.into(),
+                    count: 1,
+                },
+            ])
+            .unwrap();
+        index
+            .replace_month(AUG, &[row("a", "1"), row("b", "2"), row("c", "3")])
+            .unwrap();
+        index.replace_month(JUL, &[row("j", "1")]).unwrap();
+        for id in ["a", "b", "c", "j"] {
+            index.set_manifest(id, "{}", 1).unwrap();
+        }
+        index
+            .replace_month(AUG, &[row("b", "2"), row("c", "3")])
+            .unwrap(); // a: deleted elsewhere
+        index.remove_asset("b").unwrap(); // b: hidden here
+        index
+            .set_months(&[Month {
+                bucket: AUG.into(),
+                count: 1,
+            }])
+            .unwrap(); // July gone
+        assert_eq!(index.manifest("a", 0).unwrap(), None);
+        assert_eq!(index.manifest("b", 0).unwrap(), None);
+        assert_eq!(index.manifest("j", 0).unwrap(), None);
+        assert_eq!(index.manifest("c", 0).unwrap().as_deref(), Some("{}"));
     }
 
     #[test]

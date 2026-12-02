@@ -662,8 +662,9 @@ fn field<'a>(a: &'a Asset, key: &str) -> &'a str {
     a.fields.get(key).map_or("", String::as_str)
 }
 
+/// The real worker's count leaves out only `archive` (timeline.ts).
 fn shown(a: &Asset) -> bool {
-    a.fields.get("visibility").is_none_or(|v| v == "timeline")
+    a.fields.get("visibility").is_none_or(|v| v != "archive")
 }
 
 /// The month an asset is listed under, as the worker names it.

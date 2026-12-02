@@ -179,7 +179,7 @@ fn shown(core: &Core) -> BTreeMap<String, u32> {
             let rows = core.month(&m.bucket).unwrap();
             let n = rows
                 .iter()
-                .filter(|r| r.visibility.as_deref().is_none_or(|v| v == "timeline"))
+                .filter(|r| r.visibility.as_deref().is_none_or(|v| v != "archive"))
                 .count();
             (m.bucket, n as u32)
         })
@@ -227,6 +227,10 @@ async fn scenario(seed: u64) -> Result<String, String> {
     }
     // opening any synced asset needs no worker call: its manifest came in bulk (a worker without the bulk
     // route: one call per asset, as before)
+    // the bulk pass runs behind the sync: wait for it
+    core.library_manifests()
+        .await
+        .map_err(|e| format!("manifests: {e}"))?;
     let before_calls = fake.snapshot().stats.manifest_calls;
     for id in ids.iter().take(10) {
         core.layout(id, dc_core::reader::Rendition::Original)

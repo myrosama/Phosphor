@@ -13,8 +13,13 @@ enum CoreBridge {
         let fm = FileManager.default
         let data = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("core")
         let cache = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("core")
-        do { return try Core(dataDir: data.path, cacheDir: cache.path) }
-        catch { startError = message(error); return nil }
+        do {
+            let core = try Core(dataDir: data.path, cacheDir: cache.path)
+            // the library index (dates, places, tiny previews) and the upload journal stay off iCloud and computer
+            // backups, like the offline store: a backup must not keep them after sign-out
+            var d = data; var v = URLResourceValues(); v.isExcludedFromBackup = true; try? d.setResourceValues(v)
+            return core
+        } catch { startError = message(error); return nil }
     }
 
     /// Signs in through the core and hands the worker's address and token to HomeRoll's client.
@@ -35,7 +40,8 @@ enum CoreBridge {
         guard let core, let s = stored() else { return false }
         // The Keychain outlives a deleted app, UserDefaults does not: a session from an earlier install is dropped.
         guard UserDefaults.standard.bool(forKey: installKey) else { save(nil); return false }
-        do { try core.restore(session: s) } catch { save(nil); return false }
+        // a session the core refuses is dropped, and with it whatever the core kept for it (the library index)
+        do { try core.restore(session: s) } catch { save(nil); try? core.signOut(); return false }
         adopt(s); sessionInCore = true
         return true
     }
