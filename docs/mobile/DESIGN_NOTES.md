@@ -959,6 +959,13 @@ Plan and "As built": [`plans/K2-index.md`](plans/K2-index.md).
     - **In the iPhone's Caches folder,** so iOS can empty it itself when the
       phone runs out of space.
     - **Delete removes a photo's cached files too** (D36, K4 plan).
+    - **The viewer fetches the original by itself (SPEC D44, operator
+      2026-12-03):**
+      - after ~1 s on a photo, on Wi-Fi; on mobile data only when
+        zooming, unless the setting "Download originals on mobile data"
+        is on (off by default);
+      - zooming always fetches it;
+      - originals stay in memory only.
     - **Smaller previews for new uploads (K5, to measure):** a ~1,600 px
-      preview at JPEG quality ~75 is roughly 300–400 KB, a third of today's.
+      preview at JPEG quality ~75 is roughly 300–400 KB, a third of today's. *(D44: too small for a tall photo on a big iPhone; 2,048 px and 2,560 px are measured on the phone before K5.)*
       That keeps several times more previews in the same space.
