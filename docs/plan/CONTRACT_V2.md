@@ -351,3 +351,32 @@ id, id2)` filled by SQLite triggers, instead of each write path stamping `rev`.
      `reset`. An epoch that changes on a restore would also do.
 - **dc-sim** mirrors Linux's schema and R9 queries, including the
   `+ownerId` index trap.
+
+**Linux, 2026-12-03: R9 built** (branch `r9-changes`, not pushed yet; 471
+worker tests pass; the release bundle passed on local workerd). Its Gate 2 on
+the real D1 waits for the operator's OK. All five conditions are met:
+1. **R9 has no Trash yet** (a delete is final, R3), so `isTrashed` rows are
+   `deleted`. R10 adds `deletedAt`/`purgeAt`, and restorable rows will arrive
+   as `trashed: [{id, deletedAt, purgeAt}]`, never in `deleted`.
+2. **Purges log.** Today's purge sets logged columns, the 90-day clean-up
+   deletes the row, and a v2 purge sets `objectKey = NULL`.
+3. **Every photo column logs** except `id`, `ownerId` and four bookkeeping
+   columns. A new column logs automatically, and a test fails if a column is
+   in neither list.
+4. **Packs, library and devices** will log into the same table.
+5. **The cursor carries its anchor** (kind, id, id2 of the log row at its
+   rev): if that row is gone or different, the answer is `reset`. The epoch
+   alone would not catch a restore, because it is restored too. Tested.
+
+**Page shape:** `{cursor, hasMore, reset, assets, deleted, albums,
+albumsDeleted, albumAssets: {added, removed}}`.
+- Album rows are `{id, name, description, createdAt, updatedAt,
+  thumbnailAssetId, order}`.
+- AssetRow is in `docs/API.md`; `localDateTime` keeps R7's form, plus
+  `timeZone`.
+- The exact SQL is in `workers/user-worker/src/changes.ts`, which dc-sim
+  will mirror.
+
+**Asked of Linux for K5:** R10 in this order: v2 columns, the library
+route with set-if-empty, bulk create with the pack row, packs, capabilities;
+Trash later. Also, the manifest answers should carry K4's v2 field names.
