@@ -316,7 +316,11 @@ impl PartCache {
         }
     }
 
-    fn get(&mut self, key: &str) -> Option<Bytes> {
+    pub(crate) fn contains(&self, key: &str) -> bool {
+        self.parts.iter().any(|(k, _)| k == key)
+    }
+
+    pub(crate) fn get(&mut self, key: &str) -> Option<Bytes> {
         let at = self.parts.iter().position(|(k, _)| k == key)?;
         let entry = self.parts.remove(at)?;
         let bytes = entry.1.clone();
@@ -324,7 +328,7 @@ impl PartCache {
         Some(bytes)
     }
 
-    fn put(&mut self, key: String, bytes: Bytes) {
+    pub(crate) fn put(&mut self, key: String, bytes: Bytes) {
         if bytes.len() > self.budget || self.get(&key).is_some() {
             return;
         }

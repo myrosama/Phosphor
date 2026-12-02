@@ -714,6 +714,59 @@ impl Core {
         Ok(image(bytes))
     }
 
+    /// A v2 video's first chunk and the chunks holding its `moov` box, asked
+    /// for at once when a player opens it (K4.4): a player reads both before
+    /// its first frame, and `moov` is usually at the end (RESEARCH R-4). They
+    /// land in the account's memory cache, where the player's ranges find them.
+    async fn video_ahead(
+        &self,
+        asset_id: &str,
+        manifest: &AssetManifest,
+        selection: &reader::Selection,
+    ) -> Result<(), CoreError> {
+        let mut wanted = vec![(0usize, 0u64)];
+        if let (Some(offset), Some(len)) = (manifest.moov_offset, manifest.moov_length)
+            && len > 0
+            && offset < selection.size
+        {
+            let last = offset.saturating_add(len - 1).min(selection.size - 1);
+            // shortcut: a `moov` over 4 chunks is read when asked for; recordings keep it far smaller (6–87 KB measured)
+            for at in [offset, last] {
+                let part = at / crate::chunk_plan::PART_SIZE;
+                let chunk = reader::v2_chunk_of(at % crate::chunk_plan::PART_SIZE);
+                if let Ok(part) = usize::try_from(part)
+                    && !wanted.contains(&(part, chunk))
+                {
+                    wanted.push((part, chunk));
+                }
+            }
+        }
+        let scheduler = self.scheduler().await?;
+        let parts = {
+            let account = self.account.read().map_err(|_| poisoned())?;
+            account.as_ref().ok_or(CoreError::SignedOut)?.parts.clone()
+        };
+        for (part, chunk) in wanted {
+            let Ok(read) = reader::v2_chunk(selection, asset_id, part, chunk) else {
+                continue;
+            };
+            let key = read.key();
+            if lock(&parts).contains(&key) {
+                continue;
+            }
+            // what the tapped video needs before its first frame: the opened class, like the playhead
+            let ticket = scheduler.read(key.clone(), Class::Opened);
+            let parts = Arc::downgrade(&parts);
+            // the ticket is held until the chunk is in, or the read would be dropped
+            self.handle.spawn(async move {
+                if let (Ok(bytes), Some(parts)) = (ticket.wait().await, parts.upgrade()) {
+                    lock(&parts).put(key, bytes);
+                }
+            });
+        }
+        Ok(())
+    }
+
     /// The library's master key, opened once per account on the first v2
     /// read. Reads never create one (K4 plan): a v2 photo in a library with
     /// no stored master is damage. The KDF runs off the async threads.
@@ -893,6 +946,10 @@ impl Core {
     pub async fn layout(&self, asset_id: &str, rendition: Rendition) -> Result<Layout, CoreError> {
         let manifest = self.manifest(asset_id, false).await?;
         let selection = reader::select(&manifest, rendition)?;
+        if manifest.is_v2() && selection.mime.starts_with("video/") {
+            self.object_key(asset_id, &manifest).await?;
+            self.video_ahead(asset_id, &manifest, &selection).await?;
+        }
         let mut size = selection.size;
         if size == 0 {
             // An older upload whose size was never stored: one file, measured.
@@ -1543,6 +1600,90 @@ pub(crate) mod tests {
             plain[(size - 50) as usize..]
         );
         assert_eq!(downloads(&server).await, before);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::cast_possible_truncation)] // test sizes are small
+    async fn opening_a_v2_video_fetches_its_start_and_its_moov_at_once() {
+        use wiremock::matchers::{path, query_param};
+        use wiremock::{Mock, ResponseTemplate};
+        let (master, kdf, blob) = crate::keys::test_library(PASSWORD);
+        let (key, object_key) = crate::keys::new_object_key(&master, "a1").unwrap();
+        let size: u64 = 3 * 1024 * 1024 + 200;
+        let plain: Vec<u8> = (0..size).map(|i| (i % 249) as u8).collect();
+        let ctx = crate::v2::Context {
+            object_id: "a1",
+            role: crate::v2::Role::Original,
+            tier: 0,
+            part: 0,
+            parts: 1,
+        };
+        let sealed = crate::v2::seal_part(&key, &ctx, &plain).unwrap();
+        let moov = (size - 50_000, 50_000);
+        let manifest = photo(serde_json::json!({
+            "fileSize": size, "mimeType": "video/mp4", "originalId": "v0",
+            "chunks": [{"index": 0, "file_id": "v0"}],
+            "encryptionVersion": 2, "keySource": "wrapped", "objectKey": object_key,
+            "moovOffset": moov.0, "moovLength": moov.1,
+        }));
+        let (server, core, _dir) = library(manifest, true, vec![], 1).await;
+        Mock::given(path("/api/v2/library"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"kdf": kdf, "masterKeyWrap": blob})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(path("/bot1:A/getFile"))
+            .and(query_param("file_id", "v0"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"ok": true, "result": {"file_path": "p/v0"}}),
+                ),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(path("/file/bot1:A/p/v0"))
+            .respond_with(Ranged(sealed))
+            .mount(&server)
+            .await;
+        async fn downloads(server: &wiremock::MockServer) -> usize {
+            let requests = server.received_requests().await.unwrap();
+            requests
+                .iter()
+                .filter(|r| r.url.path().starts_with("/file/"))
+                .count()
+        }
+        core.layout("a1", Rendition::Original).await.unwrap();
+        // the first chunk and moov's two (it spans the 3 MiB line): wait until they are all in
+        // (the scheduler queues some of them behind the others: settled means unchanged for 0.5 s)
+        let (mut fetched, mut still) = (0, 0);
+        for _ in 0..200 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let now = downloads(&server).await;
+            still = if now == fetched { still + 1 } else { 0 };
+            fetched = now;
+            if still >= 10 && now >= 3 {
+                break;
+            }
+        }
+        assert!(fetched >= 3, "{fetched}");
+        for (start, end) in [(0, 1), (moov.0, size - 1)] {
+            let RangePlan::Partial(slices) = plan_range(size, start, end) else {
+                panic!("no range")
+            };
+            let mut reader = core
+                .range("a1", Rendition::Original, size, slices, Class::Opened)
+                .await
+                .unwrap();
+            let got = read_all(&mut reader).await.unwrap();
+            assert!(got == plain[start as usize..=end as usize]);
+        }
+        assert_eq!(
+            downloads(&server).await,
+            fetched,
+            "both came from what was fetched ahead"
+        );
     }
 
     #[tokio::test]
