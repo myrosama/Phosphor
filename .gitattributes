@@ -1,0 +1,2 @@
+# Fixtures are hashed byte for byte (core/dc-core/tests/fixtures.rs): no line-ending conversion.
+core/compat/** -text

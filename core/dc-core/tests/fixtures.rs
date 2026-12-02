@@ -27,8 +27,10 @@ fn committed_fixtures_are_never_changed() {
 }
 
 /// The hashes as first committed: changing a fixture and its line in the list together still fails here.
-const PINNED: &[&str] =
-    &["d46d6f40ea8d2daa7bbc3bc48c81cbdbec2a40eb370a88d8c85921551baa81c7  vectors.json"];
+const PINNED: &[&str] = &[
+    "d46d6f40ea8d2daa7bbc3bc48c81cbdbec2a40eb370a88d8c85921551baa81c7  vectors.json",
+    "16d55cc705af39f8d8d5afa91cc408e9f61a1a4c28e3e60d5d87b445da9e3dbf  v2-vectors.json",
+];
 
 #[test]
 fn pinned_fixture_lines_never_change() {

@@ -224,3 +224,35 @@ way (one delete, everywhere, with a 30-day Recently Deleted)?
   space.
 - **Also proposed:** show photos that are on the phone from the phone's own
   copy (instant), as videos already do.
+
+## What protects the master key when the worker holds the password (K3, 2026-12-02) — DECIDED (D41)
+
+**Decided by the operator 2026-12-02:** the recommendation below: (a) now, and (c) later as an opt-in private library. (b) is not built.
+
+**Today:** the phone gets the library's password from the worker
+(`zke-config`), and the worker keeps it in its database in the clear.
+Whoever can read that database, or export it, can derive the key to every
+photo.
+
+**What K3 changes either way:**
+- every new photo gets its own random key, wrapped by a random master key;
+- deleting a photo destroys its key, so the delete is final (D36) whatever
+  happens below.
+
+**Open: what wraps the master key** (WORKER_V2 §7, parked by the operator
+until K3). It decides who can read photos that are *not* deleted:
+
+| Option | Who can read the library | Risk |
+|---|---|---|
+| **(a) As today:** the password in the user's own database (Linux recommends) | anyone with the password or the database | none new; nothing gained either |
+| **(b) A secret on the worker:** the master wrapped by a key from a Cloudflare secret binding, not stored in the database | the owner's signed-in devices; a database export alone reads nothing | losing the secret loses the library: every deploy path must keep it (WORKER_V2 §7 lists them), and a spare copy must live somewhere |
+| **(c) A password only the user knows,** with a recovery phrase (as Ente does, `docs/research/2026-12-01-ente.md`) | only the user | a forgotten password and a lost phrase lose everything; a typed password on every new device |
+
+- **K3 is not blocked:** the master can be wrapped one way now and rewrapped
+  later, which touches one key, not the photos.
+- **Needed before any v2 library goes live (K5).**
+- **The Mac's recommendation:** start with (a) so nothing can be lost, and
+  offer (c) later as an opt-in "private library" for people who want it.
+  (b) protects against a database leak, but the secret becomes a single
+  point of loss across every deploy path. It can come later if Linux can
+  make that path safe.

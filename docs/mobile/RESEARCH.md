@@ -842,3 +842,16 @@ documents) → ok:
   downloads (`200`, 1,024 bytes, the size sent). Its hash is kept privately
   for the 1-week re-check (due ~2026-12-06). The 1-day re-check was missed;
   this one is later than it.
+
+**Live test 14, the Mac's part (Safari), 2026-12-02 (K3 Gate 2):**
+- **What ran:** a local page and its service worker read the committed v2
+  vectors (`core/compat/v2-vectors.json`) with WebCrypto only: HKDF and
+  AES-GCM per block, and PBKDF2 plus AES-GCM with AAD for the key wraps.
+- **Result:** every part opened, a damaged block was refused, and every key
+  unwrapped, in Safari 27 on the Mac and in iOS Safari on the Simulator.
+- **Speed per 64 KiB block, in the service worker:**
+  - Mac Safari 25–29 µs; iOS Safari on the Simulator 23 µs;
+  - Linux measured Chrome at 68 µs and Firefox at 199 µs;
+  - PBKDF2 with 600,000 rounds took 88–101 ms.
+- **So the 64 KiB block holds on every browser** (CORE_PLAN §5.2). The real
+  iPhone's Safari was not run: WebCrypto needs HTTPS there.

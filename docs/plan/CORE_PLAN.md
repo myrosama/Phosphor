@@ -786,7 +786,7 @@ The apps are not rebuilt either:
 | 4 | Old messages after a delete or repack: leave them, or a placeholder edit | **DECIDED by live test 3 (D40 rule): leave them.** An edit works on old messages, but the old file still downloads by its id, so it buys no security (keys are destroyed, D36). A placeholder edit stays an option for tidying the chat history. |
 | 5 | Thumbnail size for new uploads: 250 px or 360 px short side | **DECIDED: 360 px short side (D39)** |
 | 6 | Micro tier: 64 or 48 px; format | **DECIDED by live test 10 (D40 rule): 64 px square, JPEG q50** (~2.4 KB; HEIC is smaller but browsers cannot decode it; the phone cannot encode WebP) |
-| 7 | Key hierarchy: a random master key wrapped by the password key | **DECIDED with Linux 2026-12-01:** `library.masterKeyWrap` + `kdf` (WORKER_V2 §2); server mode wraps it with a worker secret (§7) |
+| 7 | Key hierarchy: a random master key wrapped by the password key | **DECIDED with Linux 2026-12-01:** `library.masterKeyWrap` + `kdf` (WORKER_V2 §2); server mode: the master is wrapped by the password `zke-config` hands out, as today; a private-password library later, opt-in (**D41**, operator 2026-12-02); no worker secret |
 | 8 | Who maintains: any phone on charge, or one pinned device | **working default (D40): any, with optional pinning** |
 | 9 | Night screen and "Optimize now" UI: now or later | **working default (D40): core now, UI later** |
 | 10 | Minimum-reader window | **working default (D40): 30 days** |
@@ -840,7 +840,8 @@ the worker's advertised capabilities).
 | K0 Decide and measure | **decisions final 2026-12-01** (all 11; the remaining live tests run in the phases they test) | decisions 1, 2, 3, 5 made (D36–D39); 8, 9, 10 working defaults (D40); live tests: see the K0 log below |
 | K1 Foundations | **built 2026-11-30, in its gates** | K1.1–K1.4 committed on `core/k1-foundations`; Gate 2 green on the real test account; Gate 3 running (DESIGN_NOTES K1) |
 | K2 The index (+ I6) | **done 2026-12-02: Gates 2 and 3** (Gate 2 found two slow paths; fixed, and their own Gate 3 found nothing above LOW) | the index, the sync, bulk manifests, the iPhone grid from the index (K2 plan, "As built") |
-| K3–K9 | not started | |
+| K3 Keys and the v2 container | **built; Gates 2 and 3 done 2026-12-02** (live round trip on the test chat; Safari reads the vectors; 64 KiB holds; fuzzing found one overflow, fixed; two reviews, one HIGH fixed) | `v2.rs`, `keys.rs`, the v2 vectors, fuzz targets (K3 plan, "As built") |
+| K4–K9 | not started | |
 
 ### K0 log
 
