@@ -56,6 +56,17 @@ impl DiskCache {
         self.lock().generation
     }
 
+    /// Forgets `key` (a deleted photo's pictures, D36).
+    pub(crate) fn remove(&self, key: &str) {
+        let path = self.path(key);
+        if let Ok(meta) = std::fs::metadata(&path)
+            && std::fs::remove_file(&path).is_ok()
+        {
+            let mut state = self.lock();
+            state.used = state.used.saturating_sub(meta.len());
+        }
+    }
+
     /// Whether `key` is kept, without reading it or marking it used.
     pub(crate) fn contains(&self, key: &str) -> bool {
         self.path(key).exists()

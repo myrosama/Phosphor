@@ -115,6 +115,13 @@ enum CoreBridge {
         do { try core.assetRemoved(assetId: id) } catch { PerfLog.mark("Index: Objekt nicht entfernt: \(message(error))") }
     }
 
+    /// Whether this video plays from the core's media server (a v2 video, K4.4); every v1 video stays on the worker
+    /// for good (D38). The core decides, from the phone only.
+    static func videoFromCore(_ id: String) -> Bool {
+        guard let core, sessionInCore else { return false }
+        return core.videoFromCore(assetId: id)
+    }
+
     /// In the user's language by kind; otherwise the core's own words (the generated `errorDescription` shows the
     /// type name).
     static func message(_ error: Error) -> String {

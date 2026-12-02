@@ -384,8 +384,44 @@ impl Core {
     }
 
     /// The app took an asset out of the timeline (hidden, deleted): see `Index::remove_asset`.
+    /// Also forgets what the phone holds of it: its key and its pictures on
+    /// disk, so a deleted photo leaves nothing readable behind (D36).
     pub fn asset_removed(&self, asset_id: &str) -> Result<(), CoreError> {
-        self.index()?.remove_asset(asset_id)
+        let index = self.index()?;
+        let stored = index
+            .manifest(asset_id, 0)?
+            .and_then(|json| serde_json::from_str::<AssetManifest>(&json).ok());
+        let cached = {
+            let account = self.account.read().map_err(|_| poisoned())?;
+            let a = account.as_ref().ok_or(CoreError::SignedOut)?;
+            lock(&a.object_keys).remove(asset_id);
+            lock(&a.manifests).remove(asset_id).map(|(m, _)| m)
+        };
+        if let Some(m) = stored.map(Arc::new).or(cached) {
+            let session = self.worker()?.session().clone();
+            if m.is_v2() {
+                self.media.remove(&v2_cache_name(&session, &m.preview_id));
+            }
+            for rendition in [Rendition::Thumbnail, Rendition::Preview] {
+                if let Ok((_, file_id, stored, true)) = image_file(&m, rendition) {
+                    self.media.remove(&cache_name(&session, &file_id, stored));
+                }
+            }
+        }
+        index.remove_asset(asset_id)
+    }
+
+    /// Whether a video plays from the core (a v2 video, K4.4) or from the
+    /// worker: v1 videos stay on the worker for good (D38), so the worker
+    /// route is a permanent fallback. From the phone's stored manifest only:
+    /// an asset never seen is v1 until the index says otherwise.
+    pub fn video_from_core(&self, asset_id: &str) -> bool {
+        let fresh = crate::env::now_unix().saturating_sub(crate::index::MANIFEST_KEEP_SECS);
+        self.index()
+            .ok()
+            .and_then(|index| index.manifest(asset_id, fresh).ok().flatten())
+            .and_then(|json| serde_json::from_str::<AssetManifest>(&json).ok())
+            .is_some_and(|m| m.is_v2())
     }
 
     /// One month's assets, in the order the worker sent them: no network.
@@ -2110,6 +2146,40 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(&thumb.bytes[..], &jpeg[..]);
+        // a v2 photo plays from the core; deleting it leaves nothing readable on the phone (D36)
+        assert!(core.video_from_core("a1"));
+        let session = core.worker().unwrap().session().clone();
+        assert!(core.media.contains(&v2_cache_name(&session, "pv")));
+        core.asset_removed("a1").unwrap();
+        assert!(!core.media.contains(&v2_cache_name(&session, "pv")));
+        let keys = core
+            .account
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .object_keys
+            .clone();
+        assert!(!lock(&keys).contains_key("a1"));
+        assert!(!core.video_from_core("a1"));
+    }
+
+    #[tokio::test]
+    async fn a_deleted_v1_photo_leaves_no_picture_on_disk_and_its_video_stays_on_the_worker() {
+        let thumb = photo(serde_json::json!({"thumbId": "t"}));
+        let (_server, core, _dir) = library(thumb, true, vec![("t", sealed(b"jpeg"), 1)], 1).await;
+        core.image("a1", Rendition::Thumbnail, Class::Visible)
+            .await
+            .unwrap();
+        let session = core.worker().unwrap().session().clone();
+        let name = cache_name(&session, "t", Stored::Picture);
+        assert!(core.media.contains(&name));
+        assert!(
+            !core.video_from_core("a1"),
+            "v1 video stays on the worker (D38)"
+        );
+        core.asset_removed("a1").unwrap();
+        assert!(!core.media.contains(&name));
     }
 
     #[tokio::test]

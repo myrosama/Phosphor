@@ -328,10 +328,12 @@ final class ImmichClient: NSObject, URLSessionDelegate, @unchecked Sendable {
         if next { q["next"] = "1" }
         return mediaURL(grid: size == .thumbnail, "assets/\(id)/thumbnail", q) ?? (try? url("assets/\(id)/thumbnail", query: q))
     }
-    /// Video stays on the worker for now: through the core a player's first bytes wait for a whole encrypted 19 MB part
-    /// on the phone's own link (10.9 s measured, against 1.3 s from the worker; docs/mobile/plans/I5-media-from-core.md).
+    /// A v2 video plays from the core, in 1 MiB checked chunks (K4.4). A v1 video stays on the worker for good (D38):
+    /// through the core its first bytes wait for a whole encrypted 19 MB part (10.9 s measured, against 1.3 s from
+    /// the worker; docs/mobile/plans/I5-media-from-core.md). The core decides which.
     func videoURL(_ id: String) -> URL? {
-        videoLock.withLock { videoFallback[id] } ?? (try? url("assets/\(id)/video/playback"))
+        if CoreBridge.videoFromCore(id), let core = mediaURL(grid: false, "assets/\(id)/video/playback") { return core }
+        return videoLock.withLock { videoFallback[id] } ?? (try? url("assets/\(id)/video/playback"))
     }
 
     // MARK: The core's media server (I5)

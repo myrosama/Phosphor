@@ -214,6 +214,12 @@ impl Core {
         Ok(self.inner.asset_removed(&asset_id)?)
     }
 
+    /// Whether a video plays from the core's media server (a v2 video, K4.4)
+    /// or from the worker (every v1 video, for good: D38). From the phone only.
+    pub fn video_from_core(&self, asset_id: String) -> bool {
+        self.inner.video_from_core(&asset_id)
+    }
+
     /// One month's assets in the order the worker sent them, from the phone: no network.
     pub fn month(&self, bucket: String) -> Result<Vec<LibraryAsset>, CoreError> {
         Ok(self
