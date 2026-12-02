@@ -929,3 +929,36 @@ Plan and "As built": [`plans/K2-index.md`](plans/K2-index.md).
     media server would replace `GridCollectionView`/`GridZoom` and the
     viewer.
   - Not started; nothing in the app changed.
+
+## iOS phase — what the operator asked for along the way (collected 2026-12-02)
+
+- **Heat and battery:** K3 plan, "Heat and battery" (SPEC D41).
+- **Cache controls, as Immich's app has** (operator 2026-12-02: *"how much
+  space would it take to store previews and thumbnails for 10k photos … they
+  can clear out the caches and choose to set the max amount"*):
+  - **Sizes measured on the test library** (RESEARCH R-3), per 10,000
+    photos:
+    - micro (64 px) ~2.4 KB each, **~24 MB**;
+    - thumbnail at 360 px (D39) ~25 KB, **~250 MB**;
+    - thumbnail at today's 250 px 12.5 KB, ~125 MB;
+    - preview: today's uploads 1.1 MB median, 4.8 MB p95, **~11–15 GB if
+      every one were kept**.
+  - A decrypted file is the same size as the stored one (AES-GCM adds 28
+    bytes).
+  - **Today:** one disk cache of 500 MB for thumbnails and previews together
+    (`MEDIA_CACHE`), the least recently used dropped first. Originals are
+    never kept.
+  - **Proposed for the iOS phase:**
+    - **Thumbnails and micros:** kept for the whole library by default
+      (~275 MB at 10,000 items, ~1.4 GB at 50,000), so the grid is always
+      instant and works offline.
+    - **Previews:** only the ones viewed, under a cap the user sets, e.g.
+      250 MB / 500 MB / 1 GB (default) / 2 GB / 5 GB.
+    - **Settings:** the space each kind uses, "Clear previews" and "Clear
+      all", as Immich has.
+    - **In the iPhone's Caches folder,** so iOS can empty it itself when the
+      phone runs out of space.
+    - **Delete removes a photo's cached files too** (D36, K4 plan).
+    - **Smaller previews for new uploads (K5, to measure):** a ~1,600 px
+      preview at JPEG quality ~75 is roughly 300–400 KB, a third of today's.
+      That keeps several times more previews in the same space.

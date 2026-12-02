@@ -148,3 +148,51 @@ only asks. Android then gets the same rule without new work.
 - Packs and their thumbnails, micro records: K5.
 - Writing v2 (uploads, the first master): K5.
 - The website's v2 reader: K7 (Linux), against `core/compat/v2-vectors.json`.
+
+## As built
+
+### K4.1 — ranged reads (2026-12-02)
+
+- **`Telegram::download_range`**, as planned:
+  - the answer must be a `206` with exactly the asked range and the index's
+    total, and the body length is checked;
+  - a `200` is cut only when it is exactly the recorded length;
+  - a `416` means damage;
+  - a stale path is retried once.
+- **Tests:** 7 answer shapes against a mock file server.
+- **Live, test chat:** the v2 round trip now asks Telegram for real ranges.
+  - The part's header and its blocks are fetched together.
+  - Times: 0.44 s at the end of the file; 1.3 s across a block boundary;
+    2.4 s across a part boundary (4 requests over 2 parts).
+  - Telegram's `Content-Range` always matched exactly; every byte was
+    identical.
+
+### K4.2 — file paths fetched ahead (2026-12-02)
+
+- **What it does:** when a thumbnail is on screen (or a photo is opened),
+  the core asks Telegram for the file paths of up to 150 shown photos on
+  each side of it (3 for the viewer), in timeline order, nearest first.
+  - It uses only the index and stored manifests, never a worker call.
+  - It skips pictures already on disk and the screen's own tiles: a read
+    marks its own picture, and the fetch-ahead waits 200 ms for the screen's
+    reads to mark theirs.
+  - 16 lookups at a time.
+- **Found while measuring:** the first version warmed nothing during the
+  first screen. Every read of that screen started before the Telegram client
+  existed, and the fetch-ahead waited for one. Now whichever comes first
+  makes the client (`telegram_maker`).
+- **Measured (Mac, the real test account, an empty cache each run):**
+  `examples/screens.rs` shows 60 thumbnails, waits 3 s as a person would,
+  then times the next 60. It ran on this build and on the one before
+  (`ae4515b`, a separate worktree), 6 pairs in alternating order on fresh
+  parts of the library.
+
+  | next screen | before | after |
+  |---|---|---|
+  | range | 1.18–2.50 s | 0.78–1.08 s |
+  | median | ~1.67 s | **~0.88 s** (about 47 % less) |
+
+  - The first screens were also lower after (2.3–2.9 s against 2.4–4.9 s),
+    but that is not explained, so it is not claimed.
+- **Not yet measured on the phone.** The phone's thumbnails are mostly on
+  disk already; a cold-cache run comes with K4's phone check.
