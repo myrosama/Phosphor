@@ -297,3 +297,63 @@ only asks. Android then gets the same rule without new work.
   - v2 on the phone: there is no v2 data in the live library until K5;
   - sealing and opening speed on the iPhone;
   - the phone's cold-screen check for K4.2.
+
+## Gate 3 (2026-12-02) — two reviews, nothing HIGH
+
+Both reviews checked these as sound:
+- nothing unverified reaches a player;
+- hostile sizes, offsets and ids do not panic or overflow;
+- a v1 library never calls `/api/v2/library` or runs the KDF;
+- the chunk, part and pending-slice arithmetic never skips or repeats bytes;
+- reads are shared as intended;
+- a header is cached only after it verifies;
+- the Keychain item is this device only and never synced.
+
+**Fixed (`50bef91`):**
+- **(A) The paths fetched ahead had no bound.** Every visible tile, cached
+  or not, ran up to 300 manifest reads.
+  - Now there is one pass per account: it follows the latest centre, skips
+    when nothing moved, and makes no worker call after a sign-out.
+  - v2 previews already on disk are skipped.
+- **(A) A v2 video could go to the worker** once its stored manifest aged.
+  - A v2 manifest has no thumbnail file until K5, so it was kept as
+    "thumbless" (10 minutes).
+  - Now it is kept like any photo's, and the routing check ignores
+    freshness: a v2 asset never becomes v1.
+  - The app never gives the worker's URL for a v2 video.
+- **(A and B) The KDF could run again and again:**
+  - one damaged photo key erased a good kept master;
+  - a failed open was retried by every waiting tile.
+
+  Now the master is opened one at a time, and a failed attempt is
+  remembered for the same password, settings and wrap. The kept copy is
+  reset only when the library row names another master (one request, no
+  KDF).
+- **(A) A video's start and `moov` were fetched again** on every player
+  request. Now it happens once per open.
+- **(B) A reinstall left the master in the Keychain**, which outlives a
+  deleted app. The earlier-install path now signs the core out too.
+- **(B) A deleted photo's preview could be written back** by a read still
+  running. The disk cache now refuses a key removed for a delete.
+- **LOW, fixed:**
+  - v2 cache names carry the photo id;
+  - a delete drops the photo's chunks and headers from memory;
+  - only unused photo keys are evicted;
+  - key copies are wiped;
+  - the "asked" set is capped where it grows;
+  - the Gate 2 tool deletes what it sent when a send fails, and its fake
+    worker answers only the core's token.
+
+**Deferred, in writing:**
+- **iOS phase:** video poster frames (`RemoteImage.videoFrame`) of a deleted
+  video stay on disk until sign-out. This is an existing app gap, now also
+  for v2.
+- **Measure before changing:**
+  - read-ahead keeps one 1 MiB chunk in flight, which is enough at ~1 MB/s
+    but untested at 4K bitrates;
+  - a smaller first chunk would cut the time to the first frame.
+- **Keychain:** `AfterFirstUnlockThisDeviceOnly` stays, because K5's
+  background uploads need the key while the phone is locked.
+  `WhenUnlocked` would be stricter.
+- **Accepted:** a read queued before its photo key was evicted fails once,
+  then reopens the key.
