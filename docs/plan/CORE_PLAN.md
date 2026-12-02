@@ -720,6 +720,7 @@ The core reserves these so adding them never changes the core:
 | 14 | WebCrypto per 64 KiB block in Chrome, Safari, Firefox (Linux, R-5) | the website's v2 path |
 | 15 | worker CPU per first-sync page; D1 rows read for 50,000 items | first sync within the free plan |
 | 16 | long-run growth of the chat's bytes | undeletable copies |
+| 18 | **the operator's library (D42):** after K5, the test account emptied and the operator's ~10,000 iPhone photos backed up into it with v2 | uploads, packs, reads, maintenance and the iOS phase at real size |
 
 **Added 2026-11-30 (K1 Gate 3):** `deleteMessages` with several ids, all
 older than 48 h — does it answer `true` while deleting nothing? (Our
@@ -841,7 +842,8 @@ the worker's advertised capabilities).
 | K1 Foundations | **built 2026-11-30, in its gates** | K1.1–K1.4 committed on `core/k1-foundations`; Gate 2 green on the real test account; Gate 3 running (DESIGN_NOTES K1) |
 | K2 The index (+ I6) | **done 2026-12-02: Gates 2 and 3** (Gate 2 found two slow paths; fixed, and their own Gate 3 found nothing above LOW) | the index, the sync, bulk manifests, the iPhone grid from the index (K2 plan, "As built") |
 | K3 Keys and the v2 container | **built; Gates 2 and 3 done 2026-12-02** (live round trip on the test chat; Safari reads the vectors; 64 KiB holds; fuzzing found one overflow, fixed; two reviews, one HIGH fixed) | `v2.rs`, `keys.rs`, the v2 vectors, fuzz targets (K3 plan, "As built") |
-| K4–K9 | not started | |
+| K4 Reads on v2 | **planned 2026-12-02** (K4 plan); branch `core/k4-reads` | |
+| K5–K9 | not started | |
 
 ### K0 log
 
