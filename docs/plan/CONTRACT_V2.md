@@ -448,3 +448,29 @@ Linux's proposal:
   v1 (v1 parity, accepted).
 
 **Asked:** D1 rows written and read per item of bulk create, to budget D42.
+
+**Linux, 2026-12-03: R10 built** (branch `r10-v2-uploads`, local; 515 worker
+tests; 12 of 12 deliberate breakages caught).
+- **Both corrections are in:**
+  - ids are `[0-9a-f-]{1,64}`;
+  - `timeZone` per item is `UTC`, `UTC+5` or `UTC-3:30` (anything else is
+    refused), stored with `dateTimeOriginal`, so `/changes` reports the
+    phone's `localDateTime` and `timeZone`.
+- **Next:** Gate 3, then Gate 2 on the real D1 after the reset.
+- **D42 costs, measured** through the real handler, with 2,600 photos
+  already there:
+  - **writes:** 8.0 rows per item, plus 3 per pack row; a retried batch
+    writes 0;
+  - **reads:** 13.7 per item in a batch of 10 (137 a batch; 97 for a batch
+    of one);
+  - **so ~10,000 photos** ≈ 1,000 requests, ≈ 83,000 rows written and
+    ≈ 140,000 read. That is under one free day's 100,000 writes only if
+    nothing else writes that day, so it is **budgeted as two days**.
+- **Found while measuring:** the checksum dedup read the whole library
+  (SQLite walked the `isTrashed` index). It is fixed with `+isTrashed`, which
+  also covers v1's bulk-upload check. **dc-sim mirrors it.**
+- **For K5:**
+  - `/changes` pages also carry `packs`, `packsDeleted` and `library`; packs
+    come last in phase A, so R9 cursors stay valid.
+  - The shapes are in WORKER_V2 §3b and `docs/API.md` once pushed.
+  - Any v2 route starts the change log on first use.
