@@ -13,7 +13,7 @@ use crate::CoreError;
 
 /// The newest manifest layout this core reads. A manifest asking for a newer
 /// reader (`minReader`) is refused.
-pub const READER_VERSION: u32 = 1;
+pub const READER_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Features {
@@ -26,8 +26,8 @@ pub struct Features {
 }
 
 /// The library holds v2 objects (K3's container and wrapped keys); older
-/// cores cannot read them. Numbered now so every implementation agrees; it
-/// joins `KNOWN`, and `READER_VERSION` becomes 2, when reads on v2 land (K4).
+/// cores cannot read them. This core reads them (K4), so it is in `KNOWN` and
+/// `READER_VERSION` is 2.
 pub const INCOMPAT_V2_OBJECTS: u64 = 1 << 0;
 /// How long a device may go unseen before it no longer holds back a new
 /// incompat feature (D40's working default).
@@ -38,7 +38,7 @@ impl Features {
     pub const KNOWN: Features = Features {
         compat: 0,
         ro_compat: 0,
-        incompat: 0,
+        incompat: INCOMPAT_V2_OBJECTS,
     };
 }
 
@@ -222,8 +222,8 @@ mod tests {
         assert!(!gate(&[]));
         assert_eq!(
             Features::KNOWN.incompat & INCOMPAT_V2_OBJECTS,
-            0,
-            "not before K4 reads v2"
+            INCOMPAT_V2_OBJECTS,
+            "this core reads v2 (K4)"
         );
     }
 
