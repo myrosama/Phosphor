@@ -335,6 +335,31 @@ fn parse_blob(blob: &str) -> Result<MasterBlob, KeyError> {
     Ok(parsed)
 }
 
+/// A library's master and its stored `kdf` and `masterKeyWrap`, with the
+/// lowest round count `Kdf::parse` accepts (tests elsewhere in the core).
+#[cfg(test)]
+pub(crate) fn test_library(password: &str) -> (MasterKey, String, String) {
+    #![allow(clippy::unwrap_used)]
+    let kdf = Kdf::with(100_000, &[9; 32]);
+    let master = MasterKey::fresh().unwrap();
+    let kek = kdf.derive(password).unwrap();
+    let blob = MasterBlob {
+        v: 1,
+        id: Some(master.id()),
+        master: wrap(
+            kek.bytes(),
+            Purpose::MasterByKek,
+            MASTER_KEY_ID,
+            "",
+            master.bytes(),
+        )
+        .unwrap(),
+        legacy: None,
+        extra: Map::new(),
+    };
+    (master, kdf.to_json(), serde_json::to_string(&blob).unwrap())
+}
+
 /// Opens a library's master key (and its v1 key, kept for old files). A
 /// wrong password is an error, never a reason to make a new master. Slow
 /// (the KEK): off the async threads.
@@ -543,12 +568,7 @@ async fn blocking<T: Send + 'static>(
 }
 
 fn core_error(e: KeyError) -> crate::CoreError {
-    match e {
-        KeyError::WrongPassword | KeyError::Corrupt | KeyError::BadKdf | KeyError::OtherMaster => {
-            crate::CoreError::Corrupt(e.to_string())
-        }
-        KeyError::Unsupported(_) | KeyError::Random => crate::CoreError::Internal(e.to_string()),
-    }
+    crate::CoreError::from(e)
 }
 
 #[cfg(test)]

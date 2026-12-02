@@ -37,6 +37,28 @@ pub enum CoreError {
     TelegramRejected(String),
 }
 
+impl From<crate::keys::KeyError> for CoreError {
+    fn from(e: crate::keys::KeyError) -> Self {
+        use crate::keys::KeyError::{
+            BadKdf, Corrupt, OtherMaster, Random, Unsupported, WrongPassword,
+        };
+        match e {
+            WrongPassword | Corrupt | BadKdf | OtherMaster => CoreError::Corrupt(e.to_string()),
+            Unsupported(_) | Random => CoreError::Internal(e.to_string()),
+        }
+    }
+}
+
+impl From<crate::v2::V2Error> for CoreError {
+    fn from(e: crate::v2::V2Error) -> Self {
+        use crate::v2::V2Error::{Random, Unsupported};
+        match e {
+            Unsupported(_) | Random => CoreError::Internal(e.to_string()),
+            _ => CoreError::Corrupt(e.to_string()),
+        }
+    }
+}
+
 impl From<crate::crypto::CryptoError> for CoreError {
     fn from(e: crate::crypto::CryptoError) -> Self {
         use crate::crypto::CryptoError::{Authentication, Truncated};

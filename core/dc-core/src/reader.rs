@@ -179,6 +179,80 @@ pub(crate) fn parse_job_key(key: &str) -> Option<(&str, Stored)> {
     }
 }
 
+/// One read of a v2 part (K4.3): its place (bound into its keys), its
+/// plaintext length from the index, and the blocks wanted. The scheduler
+/// shares a read by this key, so two requests for the same blocks download
+/// them once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct V2Read {
+    pub(crate) file_id: String,
+    pub(crate) asset_id: String,
+    pub(crate) role: crate::v2::Role,
+    pub(crate) tier: u8,
+    pub(crate) part: u32,
+    pub(crate) parts: u32,
+    pub(crate) len: u64,
+    pub(crate) first: u64,
+    pub(crate) last: u64,
+}
+
+impl V2Read {
+    pub(crate) fn key(&self) -> String {
+        format!(
+            "v2:{}:{}:{}:{}:{}:{}:{}:{}:{}",
+            self.file_id,
+            self.asset_id,
+            self.role as u8,
+            self.tier,
+            self.part,
+            self.parts,
+            self.len,
+            self.first,
+            self.last
+        )
+    }
+
+    /// Ids are Telegram's and the worker's (no `:` in either); anything else is refused.
+    pub(crate) fn parse(key: &str) -> Option<Self> {
+        let mut f = key.strip_prefix("v2:")?.split(':');
+        let mut next = || f.next();
+        let read = Self {
+            file_id: next()?.to_owned(),
+            asset_id: next()?.to_owned(),
+            role: match next()?.parse::<u8>().ok()? {
+                1 => crate::v2::Role::Original,
+                2 => crate::v2::Role::Preview,
+                3 => crate::v2::Role::Thumbnail,
+                4 => crate::v2::Role::Micro,
+                _ => return None,
+            },
+            tier: next()?.parse().ok()?,
+            part: next()?.parse().ok()?,
+            parts: next()?.parse().ok()?,
+            len: next()?.parse().ok()?,
+            first: next()?.parse().ok()?,
+            last: next()?.parse().ok()?,
+        };
+        let whole = !read.file_id.is_empty() && !read.asset_id.is_empty();
+        (whole && next().is_none() && read.first <= read.last).then_some(read)
+    }
+
+    pub(crate) fn context(&self) -> crate::v2::Context<'_> {
+        crate::v2::Context {
+            object_id: &self.asset_id,
+            role: self.role,
+            tier: self.tier,
+            part: self.part,
+            parts: self.parts,
+        }
+    }
+
+    /// The whole part: one plain download instead of ranges.
+    pub(crate) fn is_whole(&self) -> bool {
+        self.first == 0 && self.last + 1 == crate::v2::block_count(self.len)
+    }
+}
+
 /// JPEG or PNG, by the same magic bytes the worker checks.
 pub(crate) fn is_picture(bytes: &[u8]) -> bool {
     bytes.starts_with(&[0xff, 0xd8]) || bytes.starts_with(&[0x89, b'P', b'N', b'G'])
@@ -276,13 +350,140 @@ pub struct RangeReader {
     /// The next part, downloading while this one is sent (C6).
     pub(crate) ahead: Option<(usize, Ticket)>,
     pub(crate) parts: Weak<Mutex<PartCache>>,
+    /// v2 (K4.3): the asset whose key opens the parts; `None` for v1.
+    pub(crate) v2: Option<String>,
+    /// v2 sends a part slice chunk by chunk: what is left of it.
+    pub(crate) pending: Option<PartSlice>,
+    /// v2: the next chunk, downloading while this one is sent.
+    pub(crate) ahead_v2: Option<(String, Ticket)>,
+}
+
+/// v2 reads a part in fixed 1 MiB chunks (16 blocks): a player gets its first
+/// bytes after one chunk, not a whole 19 MiB part, and overlapping requests
+/// share chunks (their boundaries never move).
+pub const V2_CHUNK_BLOCKS: u64 = 16;
+const V2_CHUNK: u64 = V2_CHUNK_BLOCKS * crate::v2::BLOCK;
+
+/// The read of chunk `chunk` of part `index` of a v2 original.
+pub(crate) fn v2_chunk(
+    selection: &Selection,
+    asset_id: &str,
+    index: usize,
+    chunk: u64,
+) -> Result<V2Read, CoreError> {
+    let len = selection
+        .part_len(index)
+        .ok_or_else(|| CoreError::Corrupt("a v2 part without a size".to_owned()))?;
+    let file_id = selection
+        .file_ids
+        .get(index)
+        .ok_or_else(|| CoreError::Corrupt("a part is missing".to_owned()))?;
+    let blocks = crate::v2::block_count(len);
+    let first = chunk.saturating_mul(V2_CHUNK_BLOCKS);
+    if first >= blocks {
+        return Err(CoreError::Corrupt("a range past a v2 part".to_owned()));
+    }
+    let bad = || CoreError::Corrupt("too many parts".to_owned());
+    Ok(V2Read {
+        file_id: file_id.clone(),
+        asset_id: asset_id.to_owned(),
+        role: crate::v2::Role::Original,
+        tier: 0,
+        part: u32::try_from(index).map_err(|_| bad())?,
+        parts: u32::try_from(selection.file_ids.len()).map_err(|_| bad())?,
+        len,
+        first,
+        last: (first + V2_CHUNK_BLOCKS - 1).min(blocks - 1),
+    })
+}
+
+/// The chunk holding byte `at` of a part.
+pub(crate) fn v2_chunk_of(at: u64) -> u64 {
+    at / V2_CHUNK
 }
 
 impl RangeReader {
     /// The next piece of the range, `None` when it is all read.
     pub async fn next(&mut self) -> Option<Result<Bytes, CoreError>> {
-        let slice = self.slices.next()?;
+        let slice = match self.pending.take() {
+            Some(rest) => rest,
+            None => self.slices.next()?,
+        };
+        if self.v2.is_some() {
+            return Some(self.piece_v2(slice).await);
+        }
         Some(self.piece(slice).await)
+    }
+
+    /// One chunk's worth of a v2 slice; the rest of the slice waits in `pending`.
+    async fn piece_v2(&mut self, slice: PartSlice) -> Result<Bytes, CoreError> {
+        let asset_id = self.v2.clone().unwrap_or_default();
+        let short = || CoreError::Corrupt("a v2 chunk is shorter than the range".to_owned());
+        let index = usize::try_from(slice.index).map_err(|_| short())?;
+        let chunk = v2_chunk_of(slice.start);
+        let read = v2_chunk(&self.selection, &asset_id, index, chunk)?;
+        let chunk_start = chunk * V2_CHUNK;
+        let chunk_end = chunk_start + (read.last - read.first + 1) * crate::v2::BLOCK - 1;
+        let end = slice.end_inclusive.min(chunk_end);
+        if end < slice.end_inclusive {
+            self.pending = Some(PartSlice {
+                index: slice.index,
+                start: end + 1,
+                end_inclusive: slice.end_inclusive,
+            });
+        }
+        let key = read.key();
+        let bytes = match self.cached_key(&key) {
+            Some(bytes) => bytes,
+            None => {
+                let ahead = self.ahead_v2.take().filter(|(k, _)| *k == key);
+                let class = std::mem::replace(&mut self.class, Class::Next);
+                let ticket = match ahead {
+                    Some((_, ticket)) => ticket,
+                    None => self
+                        .scheduler
+                        .upgrade()
+                        .ok_or(CoreError::SignedOut)?
+                        .read(key.clone(), class),
+                };
+                let bytes = ticket.wait().await?;
+                if let Some(parts) = self.parts.upgrade() {
+                    parts
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .put(key, bytes.clone());
+                }
+                bytes
+            }
+        };
+        // this chunk is in hand: the next one of the range downloads while it is sent
+        let next = self.pending.or_else(|| self.slices.clone().next());
+        if let Some(next) = next
+            && let Ok(next_index) = usize::try_from(next.index)
+            && let Ok(next_read) = v2_chunk(
+                &self.selection,
+                &asset_id,
+                next_index,
+                v2_chunk_of(next.start),
+            )
+            && self.cached_key(&next_read.key()).is_none()
+            && let Some(scheduler) = self.scheduler.upgrade()
+        {
+            let next_key = next_read.key();
+            self.ahead_v2 = Some((next_key.clone(), scheduler.read(next_key, Class::Next)));
+        }
+        let from = usize::try_from(slice.start - chunk_start).map_err(|_| short())?;
+        let to = usize::try_from(end - chunk_start).map_err(|_| short())?;
+        if from > to || to >= bytes.len() {
+            return Err(short());
+        }
+        Ok(bytes.slice(from..=to))
+    }
+
+    fn cached_key(&self, key: &str) -> Option<Bytes> {
+        let parts = self.parts.upgrade()?;
+        let mut parts = parts.lock().unwrap_or_else(PoisonError::into_inner);
+        parts.get(key)
     }
 
     async fn piece(&mut self, slice: PartSlice) -> Result<Bytes, CoreError> {
@@ -345,6 +546,32 @@ impl RangeReader {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_v2_read_key_round_trips_and_odd_ones_are_refused() {
+        let read = V2Read {
+            file_id: "BQACAgIAAx0".into(),
+            asset_id: "1f0c-ab".into(),
+            role: crate::v2::Role::Original,
+            tier: 0,
+            part: 2,
+            parts: 3,
+            len: 19 * 1024 * 1024,
+            first: 4,
+            last: 9,
+        };
+        assert_eq!(V2Read::parse(&read.key()), Some(read.clone()));
+        assert!(!read.is_whole());
+        for bad in [
+            "v2:f:a:9:0:0:1:5:0:0",   // unknown role
+            "v2:f:a:1:0:0:1:5:3:2",   // first after last
+            "v2::a:1:0:0:1:5:0:0",    // no file id
+            "v2:f:a:1:0:0:1:5:0:0:x", // a field too many
+            "e:f",
+        ] {
+            assert_eq!(V2Read::parse(bad), None, "{bad}");
+        }
+    }
+
     use super::*;
     use serde_json::json;
 
