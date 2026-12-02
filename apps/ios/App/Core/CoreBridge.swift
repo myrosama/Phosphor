@@ -13,8 +13,13 @@ enum CoreBridge {
         let fm = FileManager.default
         let data = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("core")
         let cache = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("core")
-        do { return try Core(dataDir: data.path, cacheDir: cache.path) }
-        catch { startError = message(error); return nil }
+        do {
+            let core = try Core(dataDir: data.path, cacheDir: cache.path)
+            // the library index (dates, places, tiny previews) and the upload journal stay off iCloud and computer
+            // backups, like the offline store: a backup must not keep them after sign-out
+            var d = data; var v = URLResourceValues(); v.isExcludedFromBackup = true; try? d.setResourceValues(v)
+            return core
+        } catch { startError = message(error); return nil }
     }
 
     /// Signs in through the core and hands the worker's address and token to HomeRoll's client.
@@ -35,7 +40,8 @@ enum CoreBridge {
         guard let core, let s = stored() else { return false }
         // The Keychain outlives a deleted app, UserDefaults does not: a session from an earlier install is dropped.
         guard UserDefaults.standard.bool(forKey: installKey) else { save(nil); return false }
-        do { try core.restore(session: s) } catch { save(nil); return false }
+        // a session the core refuses is dropped, and with it whatever the core kept for it (the library index)
+        do { try core.restore(session: s) } catch { save(nil); try? core.signOut(); return false }
         adopt(s); sessionInCore = true
         return true
     }
@@ -71,6 +77,43 @@ enum CoreBridge {
     private static let refreshing = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
     /// The core holds the session (signed in or restored through it), so its media server can serve.
     nonisolated(unsafe) private static var sessionInCore = false
+
+    // MARK: The library index (K2, I6)
+
+    /// The core holds this account's library index: the grid reads months and photos from the phone, no network.
+    /// False on the debug token path (no core session): the timeline uses the worker's routes as before.
+    static var hasLibrary: Bool { core != nil && sessionInCore }
+
+    /// Brings the index up to date with the worker; the months it fetched again.
+    static func syncLibrary() async throws -> LibrarySynced {
+        guard let core, sessionInCore else { throw CoreFailure(message: startError ?? "") }
+        do { return try await core.syncLibrary() } catch { throw CoreFailure(message: message(error)) }
+    }
+
+    /// The months in the index (nil without a core session). Reads SQLite: off the main thread for big libraries.
+    static func months() -> [TimeBucket]? {
+        guard let core, sessionInCore, let m = try? core.months() else { return nil }
+        return m.map { TimeBucket(timeBucket: $0.bucket, count: Int($0.count)) }
+    }
+
+    /// One month from the index, hidden photos included (the store filters them). Off the main thread.
+    static func month(_ bucket: String) -> [Asset]? {
+        guard let core, sessionInCore, let rows = try? core.month(bucket: bucket) else { return nil }
+        return rows.map(\.asset)
+    }
+
+    /// The app changed something in this month (a favourite): the next sync fetches it again.
+    static func monthChanged(_ bucket: String) {
+        guard let core, sessionInCore else { return }
+        do { try core.monthChanged(bucket: bucket) } catch { PerfLog.mark("Index: Monat nicht markiert: \(message(error))") }
+    }
+
+    /// The app took an asset out of the timeline (hidden, deleted): out of the index at once, so a launch before the
+    /// next sync never shows it again.
+    static func assetRemoved(_ id: String) {
+        guard let core, sessionInCore else { return }
+        do { try core.assetRemoved(assetId: id) } catch { PerfLog.mark("Index: Objekt nicht entfernt: \(message(error))") }
+    }
 
     /// In the user's language by kind; otherwise the core's own words (the generated `errorDescription` shows the
     /// type name).

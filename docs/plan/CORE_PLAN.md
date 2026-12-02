@@ -208,7 +208,14 @@ password ─PBKDF2→ key-encryption key ─wraps→ random master key (in the l
 | Delete | final once every copy of the key is gone | never final (password + chat history still decrypt) |
 | Recovery | needs the index (D1, or any device's full copy) | password + Telegram history |
 
-### 5.2 v2 container (every new file: part, preview, thumbnail record, micro record)
+#**Wraps, decided with Linux 2026-12-01 (CONTRACT_V2 §9.16):**
+- an object key is stored as a list of wraps, `[{keyId, wrap}]`, with the
+  `master` wrap always present;
+- an album key for sharing, when it ships, is one more wrap per photo of
+  that album, never a mandatory middle layer;
+- shredding deletes every wrap.
+
+## 5.2 v2 container (every new file: part, preview, thumbnail record, micro record)
 
 - **Header (~80 B):** `"DC2"` ‖ version ‖ feature bits ‖ algorithm id ‖
   block-size code ‖ salt (32 B) ‖ nonce prefix (7 B) ‖ key commitment (32 B).
@@ -369,8 +376,16 @@ batch of 10 is ≈ 140 KB. A pack is capped at 19 MiB (~1,300–1,600 items).
    - its rows (entry, objects with wrapped keys, part locations, preview,
      `moov` location, ThumbHash);
    - for the first album, the **pack-directory row**.
-   - D1 cost ≈ 6 rows per item + 1 per pack, counted against a daily budget
-     that pauses backup before D1's 100,000 writes a day.
+   - D1 cost ≈ 6 rows per item + 1 per pack, **each multiplied by (1 + the
+     table's indexes)** (Linux's live test 15: one row with one index = 3
+     rows written). It is counted against a daily budget that pauses backup
+     before D1's 100,000 writes a day.
+   - **Measured on real D1 (Linux, 2026-12-01):** `photos` has 7 indexes,
+     so an insert writes 7 rows today and 8 with `(rev, id)`, +1 for a Live
+     Photo still or a favourite. A 10-item batch plus its pack ≈ 86 rows ≈
+     8.6 an item, so **~11,600 new items a day on the free plan** if nothing
+     else writes. A 50,000-item first backup takes ~5 days on free; the paid
+     plan lifts the limit.
 5. **Crash anywhere:** the journal resumes at the step it reached.
    Documents sent but never committed are unreadable (their keys never
    reached the index). They are deleted by the orphan sweep while still under
@@ -711,6 +726,10 @@ older than 48 h — does it answer `true` while deleting nothing? (Our
 supergroup: one id gives `400 message can't be deleted`, RESEARCH §17.)
 Test messages 15446 and 15447 were kept on 2026-11-30 07:51 UTC for it (due
 after 2026-12-02 08:00 UTC, together with test 2's 1-week re-check).
+**Run 2026-12-02 (RESEARCH §17):** `400`, nothing deleted, never a silent
+`true`. One old id also sinks the fresh ids in the same batch, so K5 batches
+only ids well under 48 h and splits a refused batch. Test 2's 1-week
+re-check is still due (~2026-12-06).
 
 ## 13. Build order
 
@@ -767,11 +786,11 @@ The apps are not rebuilt either:
 | 4 | Old messages after a delete or repack: leave them, or a placeholder edit | **DECIDED by live test 3 (D40 rule): leave them.** An edit works on old messages, but the old file still downloads by its id, so it buys no security (keys are destroyed, D36). A placeholder edit stays an option for tidying the chat history. |
 | 5 | Thumbnail size for new uploads: 250 px or 360 px short side | **DECIDED: 360 px short side (D39)** |
 | 6 | Micro tier: 64 or 48 px; format | **DECIDED by live test 10 (D40 rule): 64 px square, JPEG q50** (~2.4 KB; HEIC is smaller but browsers cannot decode it; the phone cannot encode WebP) |
-| 7 | Key hierarchy: a random master key wrapped by the password key | yes (with Linux) |
+| 7 | Key hierarchy: a random master key wrapped by the password key | **DECIDED with Linux 2026-12-01:** `library.masterKeyWrap` + `kdf` (WORKER_V2 §2); server mode wraps it with a worker secret (§7) |
 | 8 | Who maintains: any phone on charge, or one pinned device | **working default (D40): any, with optional pinning** |
 | 9 | Night screen and "Optimize now" UI: now or later | **working default (D40): core now, UI later** |
 | 10 | Minimum-reader window | **working default (D40): 30 days** |
-| 11 | One pack-directory row per pack in contract v2 | yes (with Linux) |
+| 11 | One pack-directory row per pack in contract v2 | **DECIDED with Linux 2026-12-01:** the `packs` table; no per-asset pack link (CONTRACT_V2 §9.1) |
 
 These replace STORAGE_V2 §10's proposals P1–P6 (the report's comparison is in
 the held material): P1 gains object keys, 32-byte salts, commitment and context
@@ -790,7 +809,7 @@ and which live test raises or lowers it.
 | A screen of thumbnails in ~1 s cold | **~80 %** | measured parallel ranges; **getFile latency not yet measured** (on every cold path) | live tests 4, 11 |
 | Any part of a video in ~1 s | **~75–80 %** | blocks and `moov` placement measured; how AVPlayer/ExoPlayer request through the local server, and getFile, not yet | live tests 4, 12 |
 | 50,000+ items within limits | **~85 %** | D1's write arithmetic, one row per pack | live tests 9 (D1 CAS, row size), 15 (first-sync CPU) |
-| Opening instantly from the phone's index | **~95 %** | local SQLite; Immich's and Google's designs | K2 timing with 50,000 synthetic rows |
+| Opening instantly from the phone's index | **~97 %** | measured 2026-12-02: the operator's iPhone opens 2,122 items from the index in 0.11–0.13 s; 50,000 synthetic items on the Simulator in ~0.55 s; the core reads 50,000 rows in 28 ms | 50,000 items on the phone itself |
 | Delete is final (D36) | **~90 %** | sound cryptography; full effect once every key copy is gone, **including D1's point-in-time history** (retention to check) and device backups | live test 9 |
 | The nightly job actually runs every night on an iPhone | **~50–60 %** | Apple promises minutes "when idle", not every night | live test 13. **Correctness never depends on it (§6c).** |
 | The whole plan meets every target on its first build | **~75 %**; **~85–90 % after K0's live tests** adjust it | the above | K0 |
@@ -818,9 +837,10 @@ the worker's advertised capabilities).
 
 | Phase | State | Notes |
 |---|---|---|
-| K0 Decide and measure | **started 2026-11-30** | decisions 1, 2, 3, 5 made (D36–D39); 8, 9, 10 working defaults (D40); live tests: see the K0 log below |
+| K0 Decide and measure | **decisions final 2026-12-01** (all 11; the remaining live tests run in the phases they test) | decisions 1, 2, 3, 5 made (D36–D39); 8, 9, 10 working defaults (D40); live tests: see the K0 log below |
 | K1 Foundations | **built 2026-11-30, in its gates** | K1.1–K1.4 committed on `core/k1-foundations`; Gate 2 green on the real test account; Gate 3 running (DESIGN_NOTES K1) |
-| K2–K9 | not started | |
+| K2 The index (+ I6) | **done 2026-12-02: Gates 2 and 3** (Gate 2 found two slow paths; fixed, and their own Gate 3 found nothing above LOW) | the index, the sync, bulk manifests, the iPhone grid from the index (K2 plan, "As built") |
+| K3–K9 | not started | |
 
 ### K0 log
 

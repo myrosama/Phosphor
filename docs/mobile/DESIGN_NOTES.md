@@ -867,3 +867,65 @@ Plan: [`plans/K1-foundations.md`](plans/K1-foundations.md); branch
   - replay depth and unexercised fake rules are deferred in writing to
     K5/K6;
   - the full list is in the K1 plan's "Gate 3" section.
+
+## K2 — The library index in the core, and the iPhone grid from it (I6)          2026-12-01
+
+Plan and "As built": [`plans/K2-index.md`](plans/K2-index.md).
+
+**Bugs the simulation and the checks found before any user:**
+- **A Telegram pause ended up to 1 s early after a restart.** The saved end
+  was in whole seconds; it is now rounded up.
+- **"Database is locked" when a restarted core opened the index** while the
+  old one was still writing. Writes now take the lock up front.
+- **A crash between "full sync done" and the bulk manifest step** left older
+  months without stored manifests until the next daily sync. The bulk step
+  now covers every asset without a fresh manifest.
+- **serde_json read some numbers one bit off;** `float_roundtrip` is on.
+- **Security review of the commits:**
+  - indexes left behind when no account was loaded;
+  - bulk manifest entries had no per-entry cap.
+  - Both fixed.
+- **The model's own mistakes** were corrected in the test, not the core:
+  rows move with their month, and the shown-row count comes from the index.
+- **Gate 3 (2026-12-02):**
+  - two reviews, nothing HIGH;
+  - security: two MEDIUMs (the index in backups; ids the bulk route leaves
+    out asked for on every sync) and four LOWs, all fixed;
+  - spec: three MEDIUMs (video manifests stale for 30 days and not dropped
+    on a refused file id; the thumbnail watcher blind to older months; a
+    sync failing part-way left the grid stale) and five LOWs, fixed or
+    deferred in writing (the K2 plan's "Gate 3" section).
+- **Gate 2 (2026-12-02), on the operator's iPhone and with 50,000 synthetic
+  items:**
+  - the phone opens its 2,122 items from the index in 0.11–0.13 s, and fully
+    in airplane mode;
+  - 50,000 items took 6 s in the app (28 ms in the core). The cause was one
+    shared `DateFormatter`, which locks: months read in parallel queued on
+    it. A hand parser for the worker's one date format took it to 0.55 s.
+  - **Lesson:** time the app's side, not only the core's. A CPU sample
+    showing idle threads meant a lock, not slow code.
+  - The bulk manifest step committed once per asset; now once per answer.
+
+## FluidTimeline — a grid and viewer to build on            2026-12-02
+
+- **What:** [myrosama/FluidMechanics](https://github.com/myrosama/FluidMechanics),
+  the operator's MIT-licensed Swift package `FluidTimeline`.
+  - It is UIKit with no dependencies and no private API (checked: no network
+    calls).
+  - It gives one continuous pinch zoom through 15/5/3/1 columns, interruptible
+    springs, and a viewer that opens out of its thumbnail and can be thrown
+    back into it.
+  - Photos come through a `MediaLibrary` protocol.
+- **Tried on the operator's iPhone** (release build of its demo):
+  - **operator's verdict:** it fixes the zoom-out and zoom-in animations, the
+    viewer animations feel right, and it fixes the timeline and feels much
+    lighter than the HomeRoll app;
+  - its 27 package tests pass on the Mac.
+- **Plan:** it is the candidate base for the iPhone app's grid and viewer
+  in the iOS phase after the core (SPEC D40's order). That phase covers the
+  items parked until after the core: the zoom hitch and the viewer
+  transition.
+  - A `MediaLibrary` backed by the core's index (`months`/`month`) and the
+    media server would replace `GridCollectionView`/`GridZoom` and the
+    viewer.
+  - Not started; nothing in the app changed.

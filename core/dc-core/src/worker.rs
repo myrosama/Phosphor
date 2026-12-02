@@ -2,7 +2,7 @@
 //! Every call carries the session token; no file bytes go through here.
 
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::session::Session;
 use crate::{CoreError, Secret, crypto};
@@ -86,12 +86,41 @@ impl Worker {
         Ok(read_json::<Created>(reply, JSON_CAP).await?.id)
     }
 
+    /// The timeline as the app shows it: the month list (`bucket` none) or one month's columns.
+    /// The timeline as the app shows it: the month list (`bucket` none) or one month's columns, decoded straight
+    /// into `T` (an answer that is not that shape is `Server`).
+    pub async fn timeline<T: DeserializeOwned>(
+        &self,
+        bucket: Option<&str>,
+    ) -> Result<T, CoreError> {
+        let mut query = vec![
+            ("visibility", "timeline"),
+            ("withStacked", "true"),
+            ("withPartners", "true"),
+        ];
+        let path = match bucket {
+            Some(b) => {
+                query.push(("timeBucket", b));
+                "bucket"
+            }
+            None => "buckets",
+        };
+        let url = reqwest::Url::parse_with_params(
+            &format!("{}/api/timeline/{path}", self.session.worker_url),
+            query,
+        )
+        .map_err(|_| CoreError::BadAddress)?;
+        let reply = self
+            .http
+            .get(url)
+            .bearer_auth(self.session.token.expose())
+            .send()
+            .await?;
+        read_json(reply, TIMELINE_CAP).await
+    }
+
     pub async fn manifest(&self, asset_id: &str) -> Result<AssetManifest, CoreError> {
-        let valid = (1..=64).contains(&asset_id.len())
-            && asset_id
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b'-');
-        if !valid {
+        if !valid_asset_id(asset_id) {
             return Err(CoreError::BadAddress);
         }
         self.get(&format!("/api/assets/{asset_id}/dc-manifest"), MANIFEST_CAP)
@@ -119,6 +148,59 @@ impl Worker {
             .await?;
         Ok(read_json::<BulkCheckReply>(reply, JSON_CAP).await?.results)
     }
+
+    /// Up to 500 manifests in one call (`POST /api/assets/dc-manifests`, Linux R8). Ids the worker does not
+    /// have (deleted, another owner's) are left out. `NotFound` from a worker not yet updated.
+    pub async fn manifests(
+        &self,
+        ids: &[String],
+    ) -> Result<Vec<(String, AssetManifest)>, CoreError> {
+        #[derive(Deserialize)]
+        struct Entry {
+            id: String,
+            #[serde(flatten)]
+            manifest: AssetManifest,
+        }
+        #[derive(Deserialize)]
+        struct Reply {
+            manifests: Vec<serde_json::Value>,
+        }
+        let reply = self
+            .http
+            .post(format!(
+                "{}/api/assets/dc-manifests",
+                self.session.worker_url
+            ))
+            .bearer_auth(self.session.token.expose())
+            .json(&serde_json::json!({ "ids": ids }))
+            .send()
+            .await?;
+        // a normal month is ~150 KB; 500 long videos with playback copies can reach 10-20 MB (Linux)
+        let reply: Reply = read_json(reply, TIMELINE_CAP).await?;
+        // The single route's limits hold per entry: none over MANIFEST_CAP, only ids asked for, each once.
+        let mut wanted: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let mut out = Vec::new();
+        for value in reply.manifests {
+            if value.to_string().len() > MANIFEST_CAP {
+                continue;
+            }
+            let Ok(entry) = serde_json::from_value::<Entry>(value) else {
+                continue;
+            };
+            if wanted.remove(entry.id.as_str()) {
+                out.push((entry.id, entry.manifest));
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// An asset id as the worker makes them (UUID-like): 1–64 of `0-9 a-f -`. Anything else never reaches a URL or the index.
+pub(crate) fn valid_asset_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b'-')
 }
 
 /// What a library's encryption settings give: on or off, and the key —
@@ -159,7 +241,9 @@ use crate::http::JSON_CAP;
 
 /// Manifests are kept in memory (up to 4,096): 1 MiB each at most. A part
 /// entry is about 100 bytes, so that is ~9,500 parts — some 180 GB.
-const MANIFEST_CAP: usize = 1024 * 1024;
+pub(crate) const MANIFEST_CAP: usize = 1024 * 1024;
+/// A month of 50,000 items is ~10 MB of columns.
+const TIMELINE_CAP: usize = 32 * 1024 * 1024;
 
 /// A worker reply as `T`: `401` → `SignedOut`, `404` → `NotFound`, any other
 /// failure → `Server` with the reply's own `message`, scrubbed and short.
@@ -220,7 +304,8 @@ pub struct ZkeConfig {
     pub mode: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+/// Kept in the library index too (K2), so it is written back the way it is read.
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AssetManifest {
     #[serde(default)]
@@ -245,7 +330,7 @@ pub struct AssetManifest {
     pub is_heic: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ManifestChunk {
     pub index: u64,
     pub file_id: String,
@@ -541,6 +626,35 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn bulk_manifests_keep_only_what_was_asked_for_within_the_cap() {
+        let server = MockServer::start().await;
+        let big = "x".repeat(MANIFEST_CAP + 1);
+        Mock::given(method("POST"))
+            .and(path("/api/assets/dc-manifests"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"manifests": [
+                {"id": "a", "thumbId": "t1"},
+                {"id": "a", "thumbId": "again"},
+                {"id": "not-asked", "thumbId": "t2"},
+                {"id": "b", "thumbId": big},
+                {"id": "c", "thumbId": 7},
+            ], "missing": []})),
+            )
+            .mount(&server)
+            .await;
+        let got = worker(&server)
+            .manifests(&["a".into(), "b".into(), "c".into()])
+            .await
+            .unwrap();
+        assert_eq!(
+            got.len(),
+            1,
+            "a once; not-asked, oversized and malformed left out"
+        );
+        assert_eq!((got[0].0.as_str(), got[0].1.thumb_id.as_str()), ("a", "t1"));
     }
 
     #[tokio::test]

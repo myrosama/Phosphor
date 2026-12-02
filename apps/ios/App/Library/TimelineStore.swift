@@ -126,7 +126,10 @@ final class TimelineStore {
         guard let url else { return }
         Task.detached(priority: .utility) { try? d.write(to: url, options: .atomic) }
     }
-    private func forget(_ b: String) { if let f = file(b) { try? FileManager.default.removeItem(at: f) } }
+    private func forget(_ b: String) {
+        if let f = file(b) { try? FileManager.default.removeItem(at: f) }
+        CoreBridge.monthChanged(b)
+    }
 
     /// Anderes Konto angemeldet → Speicher dieses Kontos verwenden, Anzeige neu aufbauen.
     /// Gibt true zurück, wenn dabei schon neu geladen wurde.
@@ -151,6 +154,7 @@ final class TimelineStore {
     /// Gespeicherte Zeitleiste: Monatsliste sofort, Monate parallel und Neueste zuerst einlesen –
     /// das Raster steht nach Bruchteilen einer Sekunde, ältere Monate kommen nach.
     private func restore() async {
+        if CoreBridge.hasLibrary { return await restoreFromIndex() }
         guard !restored, let dir = cacheDir else { return }
         restored = true
         guard let raw = try? Data(contentsOf: dir.appendingPathComponent("buckets.json")),
@@ -196,6 +200,7 @@ final class TimelineStore {
     }
 
     func reload() async {
+        if CoreBridge.hasLibrary { return await reloadFromIndex() }
         loading = true; defer { loading = false }
         await restore()
         do {
@@ -231,11 +236,26 @@ final class TimelineStore {
         } catch { if buckets.isEmpty { self.error = error.localizedDescription } }
     }
 
-    func load(_ b: String, force: Bool = false) async {
-        bucket(b).touched = Date()
+    /// `touch`: counts as looked at (the thumbnail watcher asks again for months looked at in the last 10 minutes).
+    func load(_ b: String, force: Bool = false, touch: Bool = true) async {
+        if touch { bucket(b).touched = Date() }
         guard force || bucket(b).assets == nil, !inFlight.contains(b) else { return }
         inFlight.insert(b); defer { inFlight.remove(b) }
         let gen = generation
+        if CoreBridge.hasLibrary {
+            let r = await Task.detached(priority: .userInitiated) {
+                CoreBridge.month(b).map { all in let a = all.filter { !$0.isHidden }; return (a, BucketData.group(a)) }
+            }.value
+            let count = buckets.first { $0.timeBucket == b }?.count ?? 0
+            // a month the index does not hold yet (its first sync still running) comes from the worker as before
+            if let (a, days) = r, !(a.isEmpty && count > 0) {
+                guard gen == generation else { return }
+                if let old = bucket(b).assets, old == a { bucket(b).refreshMissing(); return }
+                bucket(b).set(a, days: days)
+                scheduleRebuild()
+                return
+            }
+        }
         guard let d = try? await ImmichClient.shared.bucketData(b) else { return }
         // hidden photos stay out of the library (the worker's month route ignores `visibility`)
         let r = await Task.detached(priority: .userInitiated) {
@@ -247,6 +267,50 @@ final class TimelineStore {
         if let old = bucket(b).assets, old == a { bucket(b).refreshMissing(); return }
         bucket(b).set(a, days: days)
         scheduleRebuild()
+    }
+
+    // MARK: The library index in the core (I6)
+
+    /// The phone's copy is the core's index: months and their photos with no network, newest month first.
+    private func restoreFromIndex() async {
+        guard !restored else { return }
+        restored = true
+        let gen = generation
+        restoring = true; defer { restoring = false }
+        guard let months = await Task.detached(priority: .userInitiated, operation: { CoreBridge.months() }).value,
+              gen == generation else { return }
+        if buckets.isEmpty { buckets = months.sorted { $0.timeBucket < $1.timeBucket } }
+        for t in buckets.reversed() where bucket(t.timeBucket).assets == nil {
+            await load(t.timeBucket, touch: false)
+            guard gen == generation else { return }
+        }
+        PerfLog.mark("aus dem Index: \(data.values.reduce(0) { $0 + ($1.assets?.count ?? 0) }) Objekte")
+    }
+
+    /// The core syncs (the app's month rule lives there now); the months it fetched again are read from the index.
+    /// Offline, the index is shown as it is.
+    private func reloadFromIndex() async {
+        loading = true; defer { loading = false }
+        await restore()
+        let gen = generation
+        var fetched: Set<String> = []
+        var failed = false
+        do { fetched = Set(try await CoreBridge.syncLibrary().fetched); error = nil }
+        catch { failed = true; if buckets.isEmpty { self.error = error.localizedDescription } }
+        guard gen == generation,
+              let months = await Task.detached(priority: .userInitiated, operation: { CoreBridge.months() }).value,
+              gen == generation else { return }
+        let b = months.sorted { $0.timeBucket < $1.timeBucket }
+        if buckets != b { buckets = b }
+        let keep = Set(b.map(\.timeBucket))
+        data = data.filter { keep.contains($0.key) }
+        // a sync cut short may have rewritten some months already: read them all again (local; unchanged ones are skipped)
+        for t in b.reversed() where failed || fetched.contains(t.timeBucket) || bucket(t.timeBucket).assets == nil {
+            inFlight.remove(t.timeBucket); await load(t.timeBucket, force: true, touch: false)
+        }
+        await rebuildNow()
+        startWatcher()
+        OfflineSync.shared.kick()
     }
 
     /// Gerade sichtbar (Raster meldet das) – für den Vorschau-Wächter.
@@ -263,6 +327,12 @@ final class TimelineStore {
                 guard let self else { return }
                 let due = self.data.filter { $0.value.missing > 0 && Date().timeIntervalSince($0.value.touched) < 600 }
                     .sorted { $0.value.touched > $1.value.touched }.prefix(4).map(\.key)
+                // with the index, new thumbnails arrive through a sync (it fetches the newest months every time)
+                // with the index: mark those months due, so the sync fetches them, not only the newest two
+                if CoreBridge.hasLibrary {
+                    if !due.isEmpty { due.forEach(CoreBridge.monthChanged); await self.reload() }
+                    continue
+                }
                 for b in due { await self.load(b, force: true) }
             }
         }
@@ -357,6 +427,7 @@ final class TimelineStore {
     }
 
     func remove(_ id: String) {
+        CoreBridge.assetRemoved(id)
         for (k, d) in data where d.assets?.contains(where: { $0.id == id }) == true {
             d.set(d.assets!.filter { $0.id != id }); forget(k)
         }

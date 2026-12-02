@@ -21,7 +21,37 @@
 | **Phase** | **Self-host installer PAUSED.** Shipped before the pause: P11, P8, P6, P0, P1/P2/P4, P5, P9, P10; Phase 0 done. |
 | **Just finished** | 2026-10-12: Photos media scheduler (PR #3, on the priority model the mobile apps use — `apps/photos-web/web/src/service-worker/media-scheduler.ts`), with three rounds of review fixes, deployed and measured in a real browser on a real library: grid fill after a fling 8–25% faster than before, the opened photo ahead of the grid. Before that (2026-10-06): per-user worker release `9e7badce0e86` to every worker, and the scheduled fleet update. |
 | **Live on the web** | 2026-11-20 (later), the first deploys from the regrouped paths: `daemonclient-deployment` version `e00d4c16` (previous `88544f81`) from `main` `3b9ee68`: worker release R4 (`eda544eb01af`, the HEIC processor removed) to every worker that can update; Firebase Hosting `photos` `2cddaf0b6ad13998` (previous `fbd84e865bc5703b`) without the Automate dialog, and `accounts` `0c522be2c1ec60cc` (previous `65b85276c6ec5cb0`) without the processor setup step. Anyone with their own processor keeps it running until every cloud has updated. Earlier 2026-11-20: `daemonclient-deployment` version `88544f81` (previous `006e9e04`) from `main` `faa8134`: worker release R3 (`4d636f7c2d20`, the delete fix) to every worker, one per 10-minute run: deletes go to Telegram in batches of 100 (deleteMessages), a photo's parts are forgotten only once Telegram confirms, a deleted photo is never served or restored, and old tombstones expire again. 2026-11-18: `daemonclient-deployment` version `006e9e04` (previous `b1bf0fce`) from `main` `d4cc468`: worker release R2 (`ffbe63b44e9a`: the phone's preview, EXIF and playback copy on a client upload) to every worker, one per 10-minute run; Cloudflare's reason is logged when a renewal fails and a refused account is marked for a reconnect; one update at a time spends a worker's refresh token. Firebase Hosting `accounts` version `65b85276c6ec5cb0` (previous `5afc339c91325860`) from the same commit: the dashboard asks a marked account to reconnect Cloudflare, shown after signing in with the form. 2026-11-15: `daemonclient-deployment` version `b1bf0fce` (previous `abc2d3d5`, before that `d34f3b97`) releases worker W1 (`a7656240c9ad`) to every worker, one per 10-minute run; on `main` since merge `4ba30e4`. Firebase Hosting `drive` version `be57d21e38aaf46f` (previous `039836ec32ca364d`) from `main` `74199f8`: "not set up" is re-checked once with a fresh shared session. Checked live on a new account: sign-in through the portal, upload and byte-identical download, W1 Trash/restore/delete-forever on its real database. 2026-11-14: Firebase Hosting `accounts` version `5afc339c91325860` (previous `e3672116a7ed1618`) from `main` `9689705`: a new account's worker is contacted only once public DNS has its address. 2026-11-10: Firebase Hosting `accounts` (version `e3672116a7ed1618`, previous `4d08d3b056133e97`) and `drive` (version `039836ec32ca364d`, previous `8e2dfef1702f345f`) from `main` `ebcc314`: Drive signs in through the accounts portal, sign-out through the portal. `daemonclient-deployment` version `abc2d3d5` from `feat/drive-w1` `862bcb5` with worker release W1 (`a7656240c9ad`) limited to the test account; previous `d34f3b97`. 2026-10-12: Firebase Hosting `photos` from `main` `aea5b2d` (the media scheduler). 2026-10-06: `daemonclient-deployment` (version d34f3b97, from `main` `289eb0e`) with the fleet update on a 10-minute schedule; per-user worker bundle `9e7badce0e86`; central `immich-api` (version 11fb5586) from `7445da4`. 2026-10-05: auth hub `daemonclient-auth` (version fb3b7c32), Hosting `accounts`, Firestore rules — from `9b498b4`. Each checked live. Update this row on every deploy. |
-| **Working on now** | **2026-11-30 (newest): the core plan is APPROVED and started (SPEC D40).**
+| **Working on now** | **2026-12-02 later (newest, Mac): K2 Gate 2 done on the operator's iPhone.**
+- **Phone:** 2,122 items from the index in 0.11–0.13 s (was 1.1–2.0 s from the worker); the whole library in airplane mode.
+- **50,000 synthetic items:** 6 s → 0.55 s on the Simulator. The app's shared date formatter was the lock everyone queued on; the core reads them in 28 ms. The bulk manifest step now commits once per answer, not once per item.
+- **Gate 3 of those two fixes:** two reviews, nothing HIGH or MEDIUM; the LOWs fixed. PR #17 ready.
+- **Live tests:** 1b, 1c, 1d (batch deletes) and test 2 at 2.4 days, in RESEARCH §17.
+- **FluidTimeline** (the operator's grid and viewer package): tried on the phone and liked; the candidate base for the iOS phase (DESIGN_NOTES).
+
+**2026-12-02 (Mac):**
+- **K2 Gate 3 done** (two reviews, nothing HIGH, MEDIUMs fixed).
+- **Pushed:** PR #16 (K1, ready) and PR #17 (K2 + I6, draft until Gate 2 on the operator's phone).
+- **Open operator question:** phone vs cloud deletes (`docs/plan/QUESTIONS.md`).
+
+**2026-12-01 (newest, Mac): K1 done; K2 built; branches `core/k1-foundations` → `core/k2-index` (local).**
+- **K1** (format gates, the clock/random seam, the `dc-sim` simulation): Gate 3 fixed. The simulation found real bugs:
+  - a Telegram pause forgotten, or ended up to 1 s early, after a restart;
+  - empty plain uploads (Telegram refuses 0-byte documents);
+  - a manifest merge that could drop format bits;
+  - an empty registry enabling features.
+- **K2:**
+  - the library index (SQLite per account) and the sync (the app's month rule, now in the core);
+  - bulk manifests via Linux's R8;
+  - the iPhone grid from the index (I6); hide/delete leave the index at once.
+- **Tests:** core 243, app 18; `dc-sim` library_sync (a model, 1,000+ seeds) plus the upload simulation (12 seeds).
+- **Simulator:** the whole 2,122-item library 0.52 s after launch.
+- **Waiting:**
+  - Gate 3 reviews (they hit the session limit; resumed);
+  - Gate 2 on the operator's phone (not connected).
+- **K0 is final with Linux.** CONTRACT_V2 §9 (with WORKER_V2.md on main) settles: no per-asset `thumbLoc`, the change counter, the corrected cursor, the Trash rules, object keys as a list of wraps.
+- **Cost:** D1 free plan ≈ 11,600 new photos a day (8.6 rows each).
+
+**2026-11-30 (newest): the core plan is APPROVED and started (SPEC D40).**
 - **Order after the core:** iPhone → Android → Photos web → Drive app → Drive web; gates on every update.
 - **I5 Gate 3 run:** two reviews; five MEDIUMs fixed (`8bdaca5`); unit tests 17/17.
 - **K0 live tests, round 1** (RESEARCH §17):

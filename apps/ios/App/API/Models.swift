@@ -61,22 +61,45 @@ struct BucketColumns: Decodable {
                                 thumbhash?.count, createdAt?.count, ownerId?.count, visibility?.count]
         guard required.allSatisfy({ $0 == n }), optional.allSatisfy({ $0 == nil || $0 == n }) else { return nil }
         return id.indices.map { i in
-            ImageCache.shared.setHash(id[i], thumbhash?[i] ?? nil, video: !isImage[i])
-            let utc = DateParsing.wallClock(fileCreatedAt[i]) ?? .distantPast
-            let offset = (localOffsetHours?[i] ?? nil) ?? 0
-            return Asset(id: id[i],
-                  isImage: isImage[i],
-                  isFavorite: isFavorite[i],
-                  date: utc.addingTimeInterval(offset * 3600),
-                  ratio: ratio[i] ?? 1,
-                  durationMs: duration?[i].value,
-                  livePhotoVideoId: livePhotoVideoId[i],
-                  city: city?[i] ?? nil,
-                  country: country?[i] ?? nil,
-                  addedAt: createdAt.flatMap { DateParsing.wallClock($0[i]) },
-                  ownerId: ownerId?[i],
-                  isHidden: (visibility?[i] ?? nil).map { $0 != "timeline" } ?? false)
+            Asset.timeline(id: id[i], isImage: isImage[i], isFavorite: isFavorite[i], fileCreatedAt: fileCreatedAt[i],
+                           localOffsetHours: localOffsetHours?[i] ?? nil, ratio: ratio[i], durationMs: duration?[i].value,
+                           livePhotoVideoId: livePhotoVideoId[i], city: city?[i] ?? nil, country: country?[i] ?? nil,
+                           thumbhash: thumbhash?[i] ?? nil, createdAt: createdAt?[i], ownerId: ownerId?[i],
+                           visibility: visibility?[i] ?? nil)
         }
+    }
+}
+
+extension Asset {
+    /// One timeline row as the grid shows it — from the worker's month columns or the core's library index (I6),
+    /// read the same way either way.
+    nonisolated static func timeline(id: String, isImage: Bool, isFavorite: Bool, fileCreatedAt: String,
+                                     localOffsetHours: Double?, ratio: Double?, durationMs: Int?, livePhotoVideoId: String?,
+                                     city: String?, country: String?, thumbhash: String?, createdAt: String?, ownerId: String?,
+                                     visibility: String?) -> Asset {
+        ImageCache.shared.setHash(id, thumbhash, video: !isImage)
+        let utc = DateParsing.wallClock(fileCreatedAt) ?? .distantPast
+        return Asset(id: id,
+                     isImage: isImage,
+                     isFavorite: isFavorite,
+                     date: utc.addingTimeInterval((localOffsetHours ?? 0) * 3600),
+                     ratio: ratio ?? 1,
+                     durationMs: durationMs,
+                     livePhotoVideoId: livePhotoVideoId,
+                     city: city,
+                     country: country,
+                     addedAt: createdAt.flatMap { DateParsing.wallClock($0) },
+                     ownerId: ownerId,
+                     isHidden: visibility.map { $0 != "timeline" } ?? false)
+    }
+}
+
+extension LibraryAsset {
+    var asset: Asset {
+        .timeline(id: id, isImage: isImage, isFavorite: isFavorite, fileCreatedAt: fileCreatedAt,
+                  localOffsetHours: localOffsetHours, ratio: ratio, durationMs: durationMs.map { Int($0) },
+                  livePhotoVideoId: livePhotoVideoId, city: city, country: country, thumbhash: thumbhash,
+                  createdAt: createdAt, ownerId: ownerId, visibility: visibility)
     }
 }
 
@@ -223,7 +246,30 @@ enum DateParsing {
         var str = s
         if let z = str.firstIndex(where: { $0 == "Z" || $0 == "+" }) { str = String(str[..<z]) }
         if let dot = str.firstIndex(of: ".") { str = String(str[..<dot]) }
-        return isoWall.date(from: str)
+        return fastWall(str) ?? isoWall.date(from: str)
+    }
+
+    /// "yyyy-MM-ddTHH:mm:ss" read by hand: the shared formatter is slow and locks, so months read in parallel queued
+    /// on it (6 s for 50,000 items, K2 Gate 2). Anything else, and years before 1600 (Julian dates), go to the formatter.
+    static func fastWall(_ s: String) -> Date? {
+        let b = Array(s.utf8)
+        guard b.count == 19, b[4] == 45, b[7] == 45, b[10] == 84, b[13] == 58, b[16] == 58 else { return nil }
+        func num(_ from: Int, _ len: Int) -> Int? {
+            var n = 0
+            for c in b[from..<from + len] { guard c >= 48, c <= 57 else { return nil }; n = n * 10 + Int(c - 48) }
+            return n
+        }
+        guard let y = num(0, 4), let m = num(5, 2), let d = num(8, 2), let h = num(11, 2), let mi = num(14, 2),
+              let sec = num(17, 2), y >= 1600, (1...12).contains(m), h < 24, mi < 60, sec < 60 else { return nil }
+        let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
+        let monthDays = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m - 1]
+        guard (1...monthDays).contains(d) else { return nil }
+        // days since 1970-01-01 (H. Hinnant's days_from_civil; y >= 1600, so no negative eras)
+        let yy = m <= 2 ? y - 1 : y
+        let era = yy / 400, yoe = yy - era * 400
+        let doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1
+        let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+        return Date(timeIntervalSince1970: TimeInterval(days * 86_400 + h * 3600 + mi * 60 + sec))
     }
 
     static func day(_ s: String) -> Date? {

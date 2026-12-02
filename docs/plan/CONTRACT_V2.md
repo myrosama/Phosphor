@@ -226,3 +226,96 @@ From [CORE_PLAN.md](CORE_PLAN.md) §5 and §9. It replaces §7's item 2, where
   service workers.
 - **15:** worker CPU per first-sync page, and D1 rows read for 50,000 items.
 - **Also:** does the website's Telegram proxy pass `Range` through?
+
+## 9. The Mac's answers to Linux's WORKER_V2.md (2026-11-30)
+
+Linux's side is [`WORKER_V2.md`](WORKER_V2.md) (on main). Answers to its
+**[agree]** items:
+
+1. **v2 entries in `photos`: yes, without a per-asset `thumbLoc`.**
+   - Asset rows never change when packs are rearranged (§8.1, CORE_PLAN
+     §5.4). With `thumbLoc`, every compaction would rewrite every moved
+     asset's row: one D1 write per asset, ×3 with indexes.
+   - The pack row's encrypted entry list is the only map. Clients decrypt the
+     live pack rows at sync and look up locally.
+   - `telegramThumbId` stays for v1 rows.
+2. **One counter, `library.rev`, bumped once per batch** by every v1 and v2
+   write path: yes.
+   - The cursor is the row value `(rev, id) > (?, ?)` over an index on
+     `(rev, id)`. The OR form read 25× more rows (Linux's live test 15).
+   - A row write costs 1 + one per index, so the core's daily upload budget
+     counts indexes (CORE_PLAN §6b, corrected).
+3. **Server mode, master key wrapped by a key from a worker secret: yes,
+   if:**
+   - the secret lives as long as the library (never regenerated on a
+     redeploy, never rotated without a rewrap);
+   - a recovery story exists before any server-mode library goes v2.
+4. **The Trash (§5b, R8):**
+   - a Live Photo's still and video are trashed, restored and purged
+     together, keyed by the still;
+   - album membership is kept in the trash and back on restore;
+   - on today's routes, Immich semantics: `DELETE /api/assets {ids}` is the
+     trash, and `{ids, force: true}` is "delete now";
+   - in v2, the purge is `POST /api/v2/assets/delete`.
+5. **R8 bulk manifests** (`POST /api/assets/dc-manifests`, ≤ 500 ids):
+   - the core uses them in K2, with a 32 MB reply cap;
+   - a worker that answers 404 (not yet updated) falls back to one call per
+     tile.
+
+**Follow-up, 2026-12-01** (Linux's real-D1 numbers; the Mac's replies):
+
+6. **The write cost per item:** 8.6 rows (7 indexes on `photos`; CORE_PLAN
+   §6b), ~11,600 new items a day on the free plan.
+7. **A purge is final only after D1's Time Travel window:** 7 days free, 30
+   paid (live test 9 on real D1 restored a wiped value). The apps say "gone
+   for good within 7 days", never "gone now".
+8. **`/changes` paging:**
+   - a page ends at 500 rows or 256 KB, and the client always follows the
+     cursor;
+   - **asked:** an explicit `hasMore` in every page. The core loops while it
+     is true, and treats `hasMore: true` with no rows as an error, never as
+     the end.
+9. **The first sync of a library that predates the counter: a two-phase
+   cursor** `(phase, rev, id)`:
+   - **Phase A:** `rev = 0 AND id > ?` on the primary key reads each old row
+     once.
+   - **Phase B:** `(rev, id) > (?, ?)` over a partial index `WHERE rev > 0`,
+     starting at `(0, '')`, so a row edited or deleted during phase A is
+     read in B.
+   - No bulk migration and no write spike; edits lift old rows into the
+     counter over time.
+   - Linux's live test 17 checks the index cost.
+10. **The server-mode secret:** both uploaders drop bindings not on their
+    list. Linux's live test 16 checks this; the recovery copy is the
+    operator's decision.
+11. **K0 is final on the Mac's side.** Linux builds v2 against WORKER_V2.md.
+
+**Follow-up 2, 2026-12-01** (Linux's live test 17 corrected the cursor; the
+Mac agreed):
+
+12. **The change index:**
+    - old rows have `rev` NULL;
+    - the index is `ON photos(rev, id) WHERE rev IS NOT NULL` (adding it to a
+      50,000-row library writes 1 row);
+    - pages use `rev IS NOT NULL AND (rev, id) > (?, ?) ORDER BY rev, id
+      LIMIT ?` (45,090 rows read for 45,000; the follow-up 1 form read
+      2,092,500).
+13. **The first sync:**
+    - **Phase A** reads `R0 = library.rev` first, then every row by id.
+    - **Phase B** runs from `R0`. Rows changed during A come again in B, and
+      the core applies by id. Each row is read once more at most.
+14. **The cursor is one opaque string:**
+    - the core stores it verbatim and never parses it;
+    - `reset: true` restarts at phase A;
+    - `hasMore` comes on every page.
+15. **dc-sim's `/changes` fake** (when the core adopts it) runs the real
+    schema and queries on an in-memory SQLite and asserts the rows read per
+    page (`FullscanStep`/`VmStep`), so seek-versus-scan regressions fail a
+    test.
+16. **Album sharing (K3's key format):**
+    - an object's key is a list of wraps `[{keyId, wrap}]`, with `master`
+      always present;
+    - album keys (random, wrapped by master) are added as extra wraps when
+      sharing ships (the operator's product decision);
+    - photos never shared pay nothing;
+    - shredding deletes every wrap.

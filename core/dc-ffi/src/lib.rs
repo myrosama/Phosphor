@@ -66,6 +66,43 @@ pub struct MediaAddresses {
     pub viewer_base: String,
 }
 
+/// A month of the library as the worker lists it (K2).
+#[derive(uniffi::Record)]
+pub struct LibraryMonth {
+    /// The worker's bucket id, e.g. "2026-08-01T00:00:00.000Z".
+    pub bucket: String,
+    pub count: u32,
+}
+
+/// One asset of a month, from the library index on the phone: what the grid needs (K2).
+#[derive(uniffi::Record)]
+pub struct LibraryAsset {
+    pub id: String,
+    pub is_image: bool,
+    pub is_favorite: bool,
+    /// UTC as the worker sends it (without the "Z"); add `local_offset_hours` for the wall clock.
+    pub file_created_at: String,
+    pub local_offset_hours: Option<f64>,
+    pub ratio: Option<f64>,
+    pub duration_ms: Option<i64>,
+    pub live_photo_video_id: Option<String>,
+    pub city: Option<String>,
+    pub country: Option<String>,
+    pub thumbhash: Option<String>,
+    pub created_at: Option<String>,
+    pub owner_id: Option<String>,
+    /// "timeline", or "archive" for hidden items.
+    pub visibility: Option<String>,
+}
+
+/// What a library sync changed: the months it fetched again (reload those), and months whose answer did not
+/// add up (their previous rows stay).
+#[derive(uniffi::Record)]
+pub struct LibrarySynced {
+    pub fetched: Vec<String>,
+    pub refused: Vec<String>,
+}
+
 /// Receives the core's log lines (bot tokens scrubbed; the core logs no URL
 /// or secret of its own).
 #[uniffi::export(with_foreign)]
@@ -144,6 +181,64 @@ impl Core {
         Ok(())
     }
 
+    /// Brings the library index up to date with the worker; the grid reads `months` and `month` meanwhile.
+    pub async fn sync_library(&self) -> Result<LibrarySynced, CoreError> {
+        let synced = self.inner.sync_library().await?;
+        Ok(LibrarySynced {
+            fetched: synced.fetched,
+            refused: synced.refused,
+        })
+    }
+
+    /// The library's months, newest first, from the phone: no network, instant.
+    pub fn months(&self) -> Result<Vec<LibraryMonth>, CoreError> {
+        Ok(self
+            .inner
+            .months()?
+            .into_iter()
+            .map(|m| LibraryMonth {
+                bucket: m.bucket,
+                count: m.count,
+            })
+            .collect())
+    }
+
+    /// The app changed something in this month (a favourite, a delete): the next sync fetches it again.
+    pub fn month_changed(&self, bucket: String) -> Result<(), CoreError> {
+        Ok(self.inner.month_changed(&bucket)?)
+    }
+
+    /// The app took an asset out of the timeline (hidden, deleted): gone from the index at once, so a launch
+    /// before the next sync never shows it again.
+    pub fn asset_removed(&self, asset_id: String) -> Result<(), CoreError> {
+        Ok(self.inner.asset_removed(&asset_id)?)
+    }
+
+    /// One month's assets in the order the worker sent them, from the phone: no network.
+    pub fn month(&self, bucket: String) -> Result<Vec<LibraryAsset>, CoreError> {
+        Ok(self
+            .inner
+            .month(&bucket)?
+            .into_iter()
+            .map(|r| LibraryAsset {
+                id: r.id,
+                is_image: r.is_image,
+                is_favorite: r.is_favorite,
+                file_created_at: r.file_created_at,
+                local_offset_hours: r.local_offset_hours,
+                ratio: r.ratio,
+                duration_ms: r.duration_ms,
+                live_photo_video_id: r.live_photo_video_id,
+                city: r.city,
+                country: r.country,
+                thumbhash: r.thumbhash,
+                created_at: r.created_at,
+                owner_id: r.owner_id,
+                visibility: r.visibility,
+            })
+            .collect())
+    }
+
     /// The local media server's addresses. Call at start and on every
     /// resume: a listener the phone closed opens again on a new port. May
     /// take ~2 s per listener — never on the main thread.
@@ -194,6 +289,16 @@ mod tests {
             name: "n".into(),
         });
         assert!(refused.is_err());
+    }
+
+    #[test]
+    fn the_library_needs_a_session() {
+        let (core, _dir) = core();
+        assert!(matches!(core.months(), Err(CoreError::SignedOut)));
+        assert!(matches!(
+            core.month("2026-08-01T00:00:00.000Z".into()),
+            Err(CoreError::SignedOut)
+        ));
     }
 
     #[test]

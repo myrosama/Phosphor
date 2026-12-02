@@ -137,6 +137,7 @@ async fn scenario(seed: u64) -> Result<String, String> {
         // a tight send budget on some seeds, so the core's pause on `retry_after` is exercised
         sends_per_minute: rng.chance(0.2).then_some(8),
         encrypted: rng.chance(0.7),
+        ..Faults::default()
     };
     let big = seed.is_multiple_of(4); // multi-part files on a quarter of the seeds (they take longer)
     let fake = Fake::start(seed, faults.clone()).await;

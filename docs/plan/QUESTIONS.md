@@ -189,3 +189,38 @@ Recorded so they are not silently re-opened.
 | Planning docs in `docs/plan/`, status file at the repo root | The status file is the thing a cold agent must find first; burying it defeats the purpose. |
 | Phase 0 does not build the `password` command | Whether it should exist depends on Q1. Fixing the docs is honest now regardless of the answer. |
 | Security findings stay in the private repo, referenced by pointer | They describe unfixed problems on a service with live users. |
+
+## Phone and cloud copies, and deleting (operator's question, 2026-12-02) — OPEN
+
+**What the iPhone app does today** (checked in the code):
+- **The grid shows:**
+  - every cloud photo, from the core's index;
+  - phone photos from the last 30 days that are not uploaded yet
+    (`LocalPending`, at the end, with a crossed-out cloud or an upload ring).
+  - Older phone-only photos are not shown: the app cannot tell, without
+    uploading, whether an import elsewhere already put them in the cloud.
+- **A photo on both the phone and the cloud** is shown once, as the cloud
+  item.
+  - Its pictures come from the cloud (cached on the phone after the first
+    view). Only videos and video posters use the phone's copy when it is
+    there (`LocalCopy`).
+  - Deleting it from the iPhone's Photos app changes nothing in our app; the
+    cloud copy stays.
+- **Delete in our app:**
+  - only cloud items can be selected;
+  - "Delete" asks once ("deleted permanently, cannot be undone"), then
+    deletes from the cloud only;
+  - the app never deletes from the iPhone's library (HomeRoll's "free up
+    space" path is not in this build).
+  - The backup remembers what it uploaded, so it does not upload the photo
+    again. After a reinstall it would, because that memory is gone.
+
+**Open for the operator:** delete from both, give a choice, or the Apple
+way (one delete, everywhere, with a 30-day Recently Deleted)?
+- **The Mac's recommendation:** one "Delete" that removes the photo from the
+  cloud and from this iPhone, through the 30-day Recently Deleted (the Trash
+  in contract v2, §5b).
+- Plus a separate "Remove from iPhone" for photos already backed up, to free
+  space.
+- **Also proposed:** show photos that are on the phone from the phone's own
+  copy (instant), as videos already do.

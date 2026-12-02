@@ -9,6 +9,7 @@ pub mod env;
 mod error;
 pub mod format;
 pub mod http;
+pub mod index;
 pub mod logging;
 pub mod media_server;
 pub mod reader;
@@ -16,6 +17,7 @@ pub mod sched;
 mod secret;
 pub mod session;
 pub mod telegram;
+pub mod timeline;
 pub mod upload;
 pub mod worker;
 

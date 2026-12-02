@@ -297,7 +297,10 @@ impl Telegram {
             self.pacer.pause_for(Duration::from_secs(*retry_after));
             // a restart inside the pause must not send either (the simulation caught it, K1 Gate 3)
             if let Some(mark) = &self.sent_mark {
-                let until = unix_now().saturating_add((*retry_after).min(MAX_PAUSE_SECS));
+                // +1: the wall clock reads whole seconds, so the saved end is rounded up, never early
+                let until = unix_now()
+                    .saturating_add((*retry_after).min(MAX_PAUSE_SECS))
+                    .saturating_add(1);
                 let _ = std::fs::write(mark.with_extension("pause"), until.to_string());
             }
         }

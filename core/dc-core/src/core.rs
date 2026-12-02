@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::Duration;
 use tokio::time::Instant;
@@ -14,11 +15,13 @@ use tokio::sync::OnceCell;
 
 use crate::chunk_plan::PartSlices;
 use crate::disk_cache::DiskCache;
+use crate::index::{Index, Month, Row};
 use crate::media_server::{Listeners, MediaServer};
 use crate::reader::{self, Image, Layout, PartCache, RangeReader, Rendition, Stored};
 use crate::sched::{Class, Fetch, Limits, Scheduler};
 use crate::session::{Deployment, Session};
 use crate::telegram::Telegram;
+use crate::timeline::Synced;
 use crate::worker::{AssetManifest, Worker};
 use crate::{CoreError, Secret};
 
@@ -76,6 +79,10 @@ pub struct Core {
     server: Mutex<Listeners>,
     uploading: Arc<Mutex<std::collections::HashSet<PathBuf>>>,
     manifest_gate: Arc<tokio::sync::Semaphore>,
+    /// One library sync at a time (launch, return to the app, the watcher and edits all start one), and one bulk
+    /// manifest pass at a time behind them.
+    syncing: Arc<tokio::sync::Mutex<()>>,
+    fetching: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// One signed-in session and what is made for it on first use. All of it
@@ -87,9 +94,13 @@ struct Account {
     /// Every download; its fetch holds this account's bot and Photos key.
     scheduler: Arc<OnceCell<Arc<Scheduler>>>,
     manifests: Arc<Mutex<Manifests>>,
+    /// The library index on the phone (K2): the timeline and the storage fields of assets seen.
+    index: Arc<Index>,
     parts: Arc<Mutex<PartCache>>,
     /// The encryption settings' digest and what they give.
     encryption: Arc<Mutex<Option<(String, Encryption)>>>,
+    /// False once this account is signed out or replaced: work still running for it (a sync) stops.
+    alive: Arc<AtomicBool>,
 }
 
 /// Whether the library is encrypted, and its Photos key when it can be made
@@ -154,6 +165,8 @@ impl Core {
             server: Mutex::default(),
             uploading: Arc::default(),
             manifest_gate: Arc::new(tokio::sync::Semaphore::new(MANIFEST_GATE)),
+            syncing: Arc::default(),
+            fetching: Arc::default(),
         })
     }
 
@@ -218,28 +231,126 @@ impl Core {
             // Uploads under way belong to the account that started them.
             let _ = std::fs::remove_dir_all(self.config.data_dir.join("uploads"));
         }
+        if let Some(old) = account.as_ref() {
+            old.alive.store(false, Ordering::Relaxed); // a sync still running for it stops before its next batch
+        }
+        let path = self.index_path(&session);
+        // only this account's index stays: also one left by another account before this launch
+        remove_indexes(&self.config.data_dir, Some(&path));
+        // Derived data: an index that does not open (damaged, or a newer app's) is rebuilt from the worker.
+        let index = Index::open(&path).or_else(|_| {
+            remove_index(&path);
+            Index::open(&path)
+        })?;
         *account = Some(Account {
             worker: Arc::new(Worker::new(self.http.clone(), session)),
             telegram: Arc::default(),
             scheduler: Arc::default(),
             manifests: Arc::default(),
+            index: Arc::new(index),
             parts: Arc::new(Mutex::new(PartCache::new(
                 usize::try_from(PART_CACHE).unwrap_or(usize::MAX),
             ))),
             encryption: Arc::default(),
+            alive: Arc::new(AtomicBool::new(true)),
         });
         Ok(())
     }
 
     pub fn sign_out(&self) -> Result<(), CoreError> {
         // Drop the token even if the lock was poisoned.
-        *self
+        let gone = self
             .account
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(gone) = gone {
+            gone.alive.store(false, Ordering::Relaxed);
+        }
+        // every account's index, also with no account loaded (signed out before any restore)
+        remove_indexes(&self.config.data_dir, None);
         self.media.clear();
         let _ = std::fs::remove_dir_all(self.config.data_dir.join("uploads"));
         Ok(())
+    }
+
+    /// One file per account (worker and user), named by a digest so no address or id is in a file name.
+    fn index_path(&self, session: &Session) -> PathBuf {
+        use sha2::Digest;
+        let digest = sha2::Sha256::digest(format!("{}\n{}", session.worker_url, session.user_id));
+        let name = crate::disk_cache::hex(digest.get(..16).unwrap_or_default());
+        self.config.data_dir.join(format!("library-{name}.sqlite"))
+    }
+
+    fn index(&self) -> Result<Arc<Index>, CoreError> {
+        let account = self.account.read().map_err(|_| poisoned())?;
+        account
+            .as_ref()
+            .map(|a| a.index.clone())
+            .ok_or(CoreError::SignedOut)
+    }
+
+    /// Brings the library index up to date with the worker (`timeline::sync`'s rule) and says which months it
+    /// fetched again.
+    pub async fn sync_library(&self) -> Result<Synced, CoreError> {
+        let (worker, index, alive) = self.library()?;
+        let syncing = self.syncing.clone();
+        let synced = self
+            .run(async move {
+                let _one = syncing.lock().await;
+                crate::timeline::sync(index, worker, crate::env::now_unix(), alive).await
+            })
+            .await??;
+        // the storage fields in bulk, behind: the grid does not wait for them; a failure waits for the next sync
+        if let Ok((worker, index, alive)) = self.library() {
+            let fetching = self.fetching.clone();
+            self.handle.spawn(async move {
+                let _one = fetching.lock().await;
+                let now = crate::env::now_unix();
+                if let Err(e) = crate::timeline::fetch_manifests(&index, &worker, now, &alive).await
+                {
+                    log::warn!("library manifests: {e}");
+                }
+            });
+        }
+        Ok(synced)
+    }
+
+    /// The bulk manifest pass `sync_library` starts behind itself, awaited (tests; a later "finish now").
+    pub async fn library_manifests(&self) -> Result<(), CoreError> {
+        let (worker, index, alive) = self.library()?;
+        let fetching = self.fetching.clone();
+        self.run(async move {
+            let _one = fetching.lock().await;
+            crate::timeline::fetch_manifests(&index, &worker, crate::env::now_unix(), &alive).await
+        })
+        .await?
+    }
+
+    fn library(&self) -> Result<Library, CoreError> {
+        let account = self.account.read().map_err(|_| poisoned())?;
+        let a = account.as_ref().ok_or(CoreError::SignedOut)?;
+        Ok((a.worker.clone(), a.index.clone(), a.alive.clone()))
+    }
+
+    /// The library's months, newest first, from the phone: no network.
+    pub fn months(&self) -> Result<Vec<Month>, CoreError> {
+        self.index()?.months()
+    }
+
+    /// The app changed something in this month (a favourite, a delete): the next sync fetches it again.
+    pub fn month_changed(&self, bucket: &str) -> Result<(), CoreError> {
+        self.index()?.month_changed(bucket)
+    }
+
+    /// The app took an asset out of the timeline (hidden, deleted): see `Index::remove_asset`.
+    pub fn asset_removed(&self, asset_id: &str) -> Result<(), CoreError> {
+        self.index()?.remove_asset(asset_id)
+    }
+
+    /// One month's assets, in the order the worker sent them: no network.
+    pub fn month(&self, bucket: &str) -> Result<Vec<Row>, CoreError> {
+        self.index()?.month(bucket)
     }
 
     /// The signed-in account's worker, or `SignedOut`.
@@ -398,15 +509,32 @@ impl Core {
 
     /// `gated`: anything but what the user opened waits for a place.
     async fn manifest(&self, asset_id: &str, gated: bool) -> Result<Arc<AssetManifest>, CoreError> {
-        let (worker, manifests) = {
+        let (worker, manifests, index) = {
             let account = self.account.read().map_err(|_| poisoned())?;
             let account = account.as_ref().ok_or(CoreError::SignedOut)?;
-            (account.worker.clone(), account.manifests.clone())
+            (
+                account.worker.clone(),
+                account.manifests.clone(),
+                account.index.clone(),
+            )
         };
         if let Some((manifest, at)) = lock(&manifests).get(asset_id)
             && at.elapsed() < MANIFEST_TTL
         {
             return Ok(manifest.clone());
+        }
+        // Fetched before on this phone: no worker call (K2).
+        let fresh_since = crate::env::now_unix().saturating_sub(crate::index::MANIFEST_KEEP_SECS);
+        if let Some(manifest) = index
+            .manifest(asset_id, fresh_since)
+            .ok()
+            .flatten()
+            .filter(|json| json.len() <= crate::worker::MANIFEST_CAP)
+            .and_then(|json| serde_json::from_str::<AssetManifest>(&json).ok())
+        {
+            let manifest = Arc::new(manifest);
+            remember(&manifests, asset_id, &manifest);
+            return Ok(manifest);
         }
         let place = match gated {
             true => {
@@ -433,18 +561,40 @@ impl Core {
             })
             .await??,
         );
-        let mut cached = lock(&manifests);
-        if cached.len() >= MANIFESTS_MAX {
-            cached.clear();
-        }
-        cached.insert(asset_id.to_owned(), (manifest.clone(), Instant::now()));
+        remember(&manifests, asset_id, &manifest);
+        let _ = index.keep_manifest(asset_id, &manifest, crate::env::now_unix());
         Ok(manifest)
+    }
+
+    /// A read with this asset's manifest found its files changed: ask the worker again next time.
+    pub(crate) fn forget_manifest(&self, asset_id: &str) {
+        if let Ok(account) = self.account.read()
+            && let Some(account) = account.as_ref()
+        {
+            lock(&account.manifests).remove(asset_id);
+            let _ = account.index.forget_manifest(asset_id);
+        }
     }
 
     /// A thumbnail or preview (or the one-file original standing in for it):
     /// from the disk cache, else downloaded, decrypted and kept. Never a
     /// video: a video with no preview gets its grid thumbnail.
     pub async fn image(
+        &self,
+        asset_id: &str,
+        rendition: Rendition,
+        class: Class,
+    ) -> Result<Image, CoreError> {
+        let image = self.image_once(asset_id, rendition, class).await;
+        // a file id the storage refuses: the stored manifest may be out of date (a damaged file is not: asking
+        // the worker again would not mend it, only cost a call on every try)
+        if let Err(CoreError::TelegramRejected(_)) = &image {
+            self.forget_manifest(asset_id);
+        }
+        image
+    }
+
+    async fn image_once(
         &self,
         asset_id: &str,
         rendition: Rendition,
@@ -589,6 +739,42 @@ impl Core {
         let url = format!("{}/", self.config.telegram_api.trim_end_matches('/'));
         self.run(async move { Ok(http.get(url).send().await?.status().as_u16()) })
             .await?
+    }
+}
+
+/// What library work needs of the signed-in account: its worker, its index, and whether it is still signed in.
+type Library = (Arc<Worker>, Arc<Index>, Arc<AtomicBool>);
+
+fn remember(manifests: &Mutex<Manifests>, asset_id: &str, manifest: &Arc<AssetManifest>) {
+    let mut cached = lock(manifests);
+    if cached.len() >= MANIFESTS_MAX {
+        cached.clear();
+    }
+    cached.insert(asset_id.to_owned(), (manifest.clone(), Instant::now()));
+}
+
+/// Every library index in `dir` but `keep`, with SQLite's companions.
+fn remove_indexes(dir: &std::path::Path, keep: Option<&std::path::Path>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("library-") && name.ends_with(".sqlite") && Some(path.as_path()) != keep
+        {
+            remove_index(&path);
+        }
+    }
+}
+
+/// The index file and SQLite's companions, together (a stale journal must never meet a new database).
+fn remove_index(path: &std::path::Path) {
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = path.as_os_str().to_owned();
+        p.push(suffix);
+        let _ = std::fs::remove_file(p);
     }
 }
 
@@ -1188,7 +1374,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_restart_keeps_the_cache_and_another_account_clears_it() {
         let thumb = photo(serde_json::json!({"thumbId": "t"}));
-        let (server, core, dir) = library(thumb, true, vec![("t", sealed(b"jpeg"), 1)], 2).await;
+        // one manifest call: the restarted core reads it from the library index (K2)
+        let (server, core, dir) = library(thumb, true, vec![("t", sealed(b"jpeg"), 1)], 1).await;
         core.image("a1", Rendition::Thumbnail, Class::Visible)
             .await
             .unwrap();
@@ -1222,6 +1409,86 @@ pub(crate) mod tests {
             std::fs::read_dir(&media).unwrap().next().is_none(),
             "another account: emptied"
         );
+    }
+
+    #[tokio::test]
+    async fn the_library_index_is_one_file_per_account_and_goes_at_sign_out() {
+        let (_server, core, _dir) = library(photo(serde_json::json!({})), true, vec![], 0).await;
+        let session = core.worker().unwrap().session().clone();
+        let first = core.index_path(&session);
+        assert!(first.exists());
+        let other = Session {
+            user_id: "u2".into(),
+            ..session
+        };
+        core.restore(other.clone()).unwrap();
+        let second = core.index_path(&other);
+        assert_ne!(first, second, "two accounts never share a file");
+        assert!(!first.exists(), "another account: the previous index goes");
+        assert!(second.exists());
+        core.sign_out().unwrap();
+        assert!(!second.exists(), "signed out: no index left");
+        // one left by another account before this launch goes too, at sign-in and at sign-out
+        let stray = core
+            .config
+            .data_dir
+            .join("library-0123456789abcdef0123456789abcdef.sqlite");
+        std::fs::write(&stray, b"x").unwrap();
+        core.restore(other.clone()).unwrap();
+        assert!(
+            !stray.exists() && second.exists(),
+            "restore keeps only its own index"
+        );
+        core.sign_out().unwrap();
+        std::fs::write(&stray, b"x").unwrap();
+        core.sign_out().unwrap(); // no account loaded now
+        assert!(
+            !stray.exists(),
+            "sign-out with no account loaded still removes every index"
+        );
+        assert!(matches!(core.months(), Err(CoreError::SignedOut)));
+    }
+
+    #[tokio::test]
+    async fn a_manifest_without_its_thumbnail_is_kept_briefly() {
+        // the worker makes some thumbnails later: kept minutes (index::THUMBLESS_KEEP_SECS), not a month
+        let m = photo(serde_json::json!({"originalId": "o"}));
+        let (server, core, dir) = library(m, true, vec![], 1).await;
+        core.layout("a1", Rendition::Original).await.unwrap();
+        let session = core.worker().unwrap().session().clone();
+        drop(core);
+        let mut config = config_in(&dir);
+        config.telegram_api = server.uri();
+        let core = Core::start(config).unwrap();
+        core.restore(session).unwrap();
+        core.layout("a1", Rendition::Original).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refused_file_id_makes_the_core_ask_the_worker_again() {
+        use wiremock::matchers::{path, query_param};
+        use wiremock::{Mock, ResponseTemplate};
+        let (server, core, _dir) = library(
+            photo(serde_json::json!({"thumbId": "gone"})),
+            true,
+            vec![],
+            2,
+        )
+        .await;
+        Mock::given(path("/bot1:A/getFile"))
+            .and(query_param("file_id", "gone"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(
+                serde_json::json!({"ok": false, "error_code": 400, "description": "Bad Request: invalid file_id"}),
+            ))
+            .mount(&server)
+            .await;
+        for _ in 0..2 {
+            let err = core
+                .image("a1", Rendition::Thumbnail, Class::Visible)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, CoreError::TelegramRejected(_)), "{err}");
+        }
     }
 
     #[test]
