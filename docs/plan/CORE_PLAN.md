@@ -726,6 +726,10 @@ older than 48 h — does it answer `true` while deleting nothing? (Our
 supergroup: one id gives `400 message can't be deleted`, RESEARCH §17.)
 Test messages 15446 and 15447 were kept on 2026-11-30 07:51 UTC for it (due
 after 2026-12-02 08:00 UTC, together with test 2's 1-week re-check).
+**Run 2026-12-02 (RESEARCH §17):** `400`, nothing deleted, never a silent
+`true`. One old id also sinks the fresh ids in the same batch, so K5 batches
+only ids well under 48 h and splits a refused batch. Test 2's 1-week
+re-check is still due (~2026-12-06).
 
 ## 13. Build order
 
@@ -805,7 +809,7 @@ and which live test raises or lowers it.
 | A screen of thumbnails in ~1 s cold | **~80 %** | measured parallel ranges; **getFile latency not yet measured** (on every cold path) | live tests 4, 11 |
 | Any part of a video in ~1 s | **~75–80 %** | blocks and `moov` placement measured; how AVPlayer/ExoPlayer request through the local server, and getFile, not yet | live tests 4, 12 |
 | 50,000+ items within limits | **~85 %** | D1's write arithmetic, one row per pack | live tests 9 (D1 CAS, row size), 15 (first-sync CPU) |
-| Opening instantly from the phone's index | **~95 %** | local SQLite; Immich's and Google's designs | K2 timing with 50,000 synthetic rows |
+| Opening instantly from the phone's index | **~97 %** | measured 2026-12-02: the operator's iPhone opens 2,122 items from the index in 0.11–0.13 s; 50,000 synthetic items on the Simulator in ~0.55 s; the core reads 50,000 rows in 28 ms | 50,000 items on the phone itself |
 | Delete is final (D36) | **~90 %** | sound cryptography; full effect once every key copy is gone, **including D1's point-in-time history** (retention to check) and device backups | live test 9 |
 | The nightly job actually runs every night on an iPhone | **~50–60 %** | Apple promises minutes "when idle", not every night | live test 13. **Correctness never depends on it (§6c).** |
 | The whole plan meets every target on its first build | **~75 %**; **~85–90 % after K0's live tests** adjust it | the above | K0 |
@@ -835,7 +839,7 @@ the worker's advertised capabilities).
 |---|---|---|
 | K0 Decide and measure | **decisions final 2026-12-01** (all 11; the remaining live tests run in the phases they test) | decisions 1, 2, 3, 5 made (D36–D39); 8, 9, 10 working defaults (D40); live tests: see the K0 log below |
 | K1 Foundations | **built 2026-11-30, in its gates** | K1.1–K1.4 committed on `core/k1-foundations`; Gate 2 green on the real test account; Gate 3 running (DESIGN_NOTES K1) |
-| K2 The index (+ I6) | **built; Gate 3 done 2026-12-02; Gate 2 on the phone to do** | the index, the sync, bulk manifests, the iPhone grid from the index (K2 plan, "As built") |
+| K2 The index (+ I6) | **done 2026-12-02: Gates 2 and 3** (Gate 2 found two slow paths; fixed, and their own Gate 3 found nothing above LOW) | the index, the sync, bulk manifests, the iPhone grid from the index (K2 plan, "As built") |
 | K3–K9 | not started | |
 
 ### K0 log

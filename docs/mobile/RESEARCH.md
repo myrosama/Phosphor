@@ -817,3 +817,28 @@ documents) → ok:
 
 **Not run in this round (later phases or Linux):** 5, 6, 8, 11, 12, 13, 16
 (with the code they test); 9, 14, 15 (Linux: D1, WebCrypto, first-sync CPU).
+
+**Batch deletes and the 2.4-day re-check, 2026-12-02 09:12 UTC:**
+- Whether a message still exists was checked without sending anything:
+  `editMessageReplyMarkup` with no markup answers "message is not modified"
+  for a message that is there, and "message to edit not found" for one that
+  is gone.
+- **Test 1b:** `deleteMessages [15446, 15447]`, both kept since 2026-11-30
+  07:51 UTC (49 h old) → `400 message can't be deleted`. Both messages are
+  still there. A batch of old ids fails loudly; it does not answer `true`
+  while deleting nothing.
+- **Test 1c:** one message seconds old plus one 49 h old in the same
+  `deleteMessages` call → the same `400`, and **the fresh message was not
+  deleted either**. One old id makes the whole batch fail. The fresh one was
+  then deleted on its own (ok).
+- **Test 1d:** a fresh id plus an id already deleted → `true`, the fresh
+  message is gone; the same call repeated → `true` again. Ids already gone
+  are skipped quietly, so a retried delete is safe, and `true` proves
+  nothing (CORE_PLAN §9, step 5).
+- **For the core's deletes (K5):** only batch ids it knows are well under
+  48 h old; on `can't be deleted`, split the batch and retry one at a time.
+  The worker's delete route already falls back to one photo per call.
+- **Test 2, 2.4 days:** the file of the message deleted 2026-11-29 still
+  downloads (`200`, 1,024 bytes, the size sent). Its hash is kept privately
+  for the 1-week re-check (due ~2026-12-06). The 1-day re-check was missed;
+  this one is later than it.

@@ -152,7 +152,7 @@ Branch `core/k2-index` (on `core/k1-foundations`).
   - Simulator: all 2,122 items from the index 0.52 s after launch (the JSON
     copy took ~1.0–1.3 s); loading every month 0.2–0.4 s (1.2 s from the
     worker).
-  - **The phone (Gate 2) is still to do:** launch timings and airplane mode.
+  - **The phone (Gate 2):** done 2026-12-02, below.
 
 ## Gate 3 (2026-12-02) — two reviews; findings fixed or deferred in writing
 
@@ -202,3 +202,72 @@ Neither review found anything HIGH.
 - **First launch:** "No photos yet" can show while `/users/me` answers.
   That is unchanged from before K2, and the JSON copy is no longer read.
   It goes with I8's launch work.
+
+## Gate 2 (2026-12-02) — the operator's iPhone and 50,000 items
+
+**The operator's iPhone 15 Pro Max**, release build, test account (2,122
+items). Times are from the app's own log (`leistung.log`), counted from the
+process start; each launch was a fresh process (`devicectl … --terminate-existing`).
+
+| | photos on screen from the phone's copy | everything loaded |
+|---|---|---|
+| before K2 (the app's JSON copy) | **0** at 0.22 s; the grid waited for the worker | 1.1–2.0 s |
+| K2, first launch after the update (no index yet) | 0 at 0.11 s (the index is built from the worker) | 4.5 s, once |
+| K2, as first built | 2,122 at 0.21–0.23 s | 0.29–0.34 s |
+| **K2 with the Gate 2 fixes** | **2,122 at 0.11–0.13 s** | **0.22 s** |
+
+- **Airplane mode** (Wi-Fi and cellular off): the whole library, 2,122 items,
+  was on screen 0.27 s after launch. No network was needed.
+- **Stutter log:** no freeze at launch. One 349 ms freeze 35 s into one
+  launch, while idle on the grid; the old build logged similar ones (266 and
+  285 ms).
+- "True cold" (after a phone restart) was not measured. These are launches of
+  a fresh process with the system's file cache warm.
+
+**50,000 synthetic items** (`dc-core/examples/index_fill.rs`: 120 months,
+ten years, written to a scratch file and copied over the Simulator app's
+index for the test account; the real index was put back afterwards):
+- **The core alone** (Mac, release): open 0.3 ms, list the months 0.4 ms,
+  read all 50,000 rows **28 ms**. The file is 17 MB.
+- **The app on the Simulator** (release build, the core's network cut with a
+  dead proxy so the sync cannot change the index), as first built: **6.2–6.6 s**.
+  - A CPU sample showed the time was almost all spent in the app's date
+    parsing, `DateParsing.wallClock`, which used one shared `DateFormatter`.
+    That is slow and takes a lock, so the months being read in parallel
+    queued on it, and the CPU looked idle.
+  - **Fix:** a hand parser for the one format the worker sends,
+    `yyyy-MM-ddTHH:mm:ss`. Anything else, and years before 1600, still go to
+    the formatter. A test compares the two on 5,000 random times and the
+    edge cases (leap days, invalid dates, odd lengths), each also with
+    `.123Z`.
+  - **After the fix: 0.55 s** (1.0 s on the first launch after installing).
+  - **Left:** a ~300 ms main-thread freeze right after launch with 50,000
+    items, on the Simulator only (the 2,122-item phone shows none). It goes
+    with the iOS phase's grid work.
+- **Also fixed:** the bulk manifest step stored each asset's manifest in its
+  own commit, so a first sync of 50,000 items did 50,000 commits, and the
+  launch's reads waited for the lock between them. Each answer of up to 500
+  is now one transaction (`Index::keep_manifests`). Measured: the launch
+  delay above was the date parser, not this, but the commits were real work
+  on every first sync.
+
+**Not measured:** 50,000 items on the phone itself (needs a 50,000-item index
+under the phone's account; the Simulator figure stands in).
+
+**Gate 3 of the Gate 2 fixes (2026-12-02): two reviews, nothing HIGH or MEDIUM.**
+- **Checked:**
+  - the parser was compared with the formatter on ~970,000 inputs by the
+    correctness review, and on hostile input by the security review: no
+    mismatch, no crash;
+  - the formatter reads dates before 1582 on the Julian calendar, which
+    confirms the 1600 floor;
+  - batching changes no manifest rule, and only ids asked for are written.
+- **LOWs, all fixed:**
+  - manifests are serialised before the lock is taken;
+  - one test covers a whole batch (an oversized entry, a video, a photo and
+    a missing id);
+  - an entry that grows over the cap when written back gets the one-day
+    mark, instead of being asked for on every sync;
+  - the app test also covers second 60, a `-05:00` offset, non-ASCII digits,
+    a lowercase `t` and 1599, and checks that the fast path is used;
+  - `index_fill` stops if it cannot delete its file, and clears the WAL.

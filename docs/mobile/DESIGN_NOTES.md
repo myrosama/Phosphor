@@ -895,3 +895,37 @@ Plan and "As built": [`plans/K2-index.md`](plans/K2-index.md).
     on a refused file id; the thumbnail watcher blind to older months; a
     sync failing part-way left the grid stale) and five LOWs, fixed or
     deferred in writing (the K2 plan's "Gate 3" section).
+- **Gate 2 (2026-12-02), on the operator's iPhone and with 50,000 synthetic
+  items:**
+  - the phone opens its 2,122 items from the index in 0.11–0.13 s, and fully
+    in airplane mode;
+  - 50,000 items took 6 s in the app (28 ms in the core). The cause was one
+    shared `DateFormatter`, which locks: months read in parallel queued on
+    it. A hand parser for the worker's one date format took it to 0.55 s.
+  - **Lesson:** time the app's side, not only the core's. A CPU sample
+    showing idle threads meant a lock, not slow code.
+  - The bulk manifest step committed once per asset; now once per answer.
+
+## FluidTimeline — a grid and viewer to build on            2026-12-02
+
+- **What:** [myrosama/FluidMechanics](https://github.com/myrosama/FluidMechanics),
+  the operator's MIT-licensed Swift package `FluidTimeline`.
+  - It is UIKit with no dependencies and no private API (checked: no network
+    calls).
+  - It gives one continuous pinch zoom through 15/5/3/1 columns, interruptible
+    springs, and a viewer that opens out of its thumbnail and can be thrown
+    back into it.
+  - Photos come through a `MediaLibrary` protocol.
+- **Tried on the operator's iPhone** (release build of its demo):
+  - **operator's verdict:** it fixes the zoom-out and zoom-in animations, the
+    viewer animations feel right, and it fixes the timeline and feels much
+    lighter than the HomeRoll app;
+  - its 27 package tests pass on the Mac.
+- **Plan:** it is the candidate base for the iPhone app's grid and viewer
+  in the iOS phase after the core (SPEC D40's order). That phase covers the
+  items parked until after the core: the zoom hitch and the viewer
+  transition.
+  - A `MediaLibrary` backed by the core's index (`months`/`month`) and the
+    media server would replace `GridCollectionView`/`GridZoom` and the
+    viewer.
+  - Not started; nothing in the app changed.
