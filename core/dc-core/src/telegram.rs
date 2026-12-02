@@ -126,15 +126,44 @@ impl Telegram {
 
     /// The file's bytes (at most 20 MiB). A path that went stale is asked for once more.
     pub async fn download(&self, file_id: &str) -> Result<Vec<u8>, CoreError> {
+        self.fetch_file(file_id, None).await
+    }
+
+    /// Bytes `start..=end_inclusive` of a stored file of `stored_len` bytes
+    /// (K4.1). `stored_len` comes from the index, never from Telegram: the
+    /// answer must be a `206` for exactly that range of exactly that total,
+    /// or a `200` of exactly the whole file (the range is then cut from it).
+    pub async fn download_range(
+        &self,
+        file_id: &str,
+        start: u64,
+        end_inclusive: u64,
+        stored_len: u64,
+    ) -> Result<Vec<u8>, CoreError> {
+        if start > end_inclusive || end_inclusive >= stored_len || stored_len > MAX_DOWNLOAD as u64
+        {
+            return Err(CoreError::Internal(
+                "a range outside the stored file was asked for".to_owned(),
+            ));
+        }
+        let wanted = Wanted {
+            start,
+            end: end_inclusive,
+            total: stored_len,
+        };
+        self.fetch_file(file_id, Some(wanted)).await
+    }
+
+    async fn fetch_file(&self, file_id: &str, range: Option<Wanted>) -> Result<Vec<u8>, CoreError> {
         let path = self.get_file(file_id).await?;
-        match self.fetch(&path).await? {
+        match self.fetch(&path, range).await? {
             Some(bytes) => Ok(bytes),
             None => {
                 if let Ok(mut paths) = self.paths.lock() {
                     paths.remove(file_id);
                 }
                 let path = self.get_file(file_id).await?;
-                self.fetch(&path).await?.ok_or_else(|| {
+                self.fetch(&path, range).await?.ok_or_else(|| {
                     CoreError::Server("the storage no longer has this file".to_owned())
                 })
             }
@@ -142,9 +171,16 @@ impl Telegram {
     }
 
     /// `None` when the path is stale (400/404).
-    async fn fetch(&self, path: &str) -> Result<Option<Vec<u8>>, CoreError> {
+    async fn fetch(&self, path: &str, range: Option<Wanted>) -> Result<Option<Vec<u8>>, CoreError> {
         let url = format!("{}/file/bot{}/{path}", self.api, self.token.expose());
-        let mut reply = self.http.get(url).send().await?;
+        let mut request = self.http.get(url);
+        if let Some(w) = range {
+            request = request.header(
+                reqwest::header::RANGE,
+                format!("bytes={}-{}", w.start, w.end),
+            );
+        }
+        let mut reply = request.send().await?;
         let status = reply.status();
         if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::BAD_REQUEST {
             return Ok(None);
@@ -159,13 +195,46 @@ impl Telegram {
                 status.as_u16()
             )));
         }
+        if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+            return Err(CoreError::Corrupt(
+                "the stored file is shorter than recorded".to_owned(),
+            ));
+        }
         if !status.is_success() {
             return Err(CoreError::Server(format!(
                 "the storage answered {}",
                 status.as_u16()
             )));
         }
-        Ok(Some(crate::http::body(&mut reply, MAX_DOWNLOAD).await?))
+        let Some(w) = range else {
+            return Ok(Some(crate::http::body(&mut reply, MAX_DOWNLOAD).await?));
+        };
+        let other = || CoreError::Corrupt("the storage answered another range".to_owned());
+        let want = usize::try_from(w.end - w.start + 1).map_err(|_| other())?;
+        if status == reqwest::StatusCode::PARTIAL_CONTENT {
+            let answered = reply
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(content_range);
+            if answered != Some((w.start, w.end, w.total)) {
+                return Err(other());
+            }
+            let bytes = crate::http::body(&mut reply, want).await?;
+            return if bytes.len() == want {
+                Ok(Some(bytes))
+            } else {
+                Err(other())
+            };
+        }
+        // a server that ignores Range sends the whole file: only exactly the recorded one will do
+        let total = usize::try_from(w.total).map_err(|_| other())?;
+        let whole = crate::http::body(&mut reply, total).await?;
+        let start = usize::try_from(w.start).map_err(|_| other())?;
+        match whole.get(start..start + want) {
+            Some(slice) if whole.len() == total => Ok(Some(slice.to_vec())),
+            _ => Err(other()),
+        }
     }
 
     /// Sends one part (or an encrypted thumbnail) into the channel; paced.
@@ -430,6 +499,25 @@ pub(crate) struct Answered {
 }
 
 /// Classifies a bot API answer: rate limits, refusals for good, the rest.
+/// A byte range of a stored file and the file's recorded length.
+#[derive(Debug, Clone, Copy)]
+struct Wanted {
+    start: u64,
+    end: u64,
+    total: u64,
+}
+
+/// `bytes <first>-<last>/<total>` (RFC 9110 §14.4); anything else, `*` included, is `None`.
+fn content_range(value: &str) -> Option<(u64, u64, u64)> {
+    let (range, total) = value.strip_prefix("bytes ")?.split_once('/')?;
+    let (first, last) = range.split_once('-')?;
+    Some((
+        first.trim().parse().ok()?,
+        last.trim().parse().ok()?,
+        total.trim().parse().ok()?,
+    ))
+}
+
 async fn answer<T: DeserializeOwned>(mut reply: reqwest::Response) -> Result<T, CoreError> {
     let status = reply.status();
     let body = crate::http::body(&mut reply, crate::http::JSON_CAP)
@@ -640,6 +728,104 @@ mod tests {
             .mount(&server)
             .await;
         assert_eq!(telegram(&server).download("f1").await.unwrap(), b"fresh");
+    }
+
+    /// A file server answering one ranged request the way `reply` says.
+    async fn ranged(reply: ResponseTemplate) -> Result<Vec<u8>, CoreError> {
+        let server = MockServer::start().await;
+        get_file(&server, "f", "f", 1).await;
+        Mock::given(path(format!("/file/bot{TOKEN}/f")))
+            .and(wiremock::matchers::header("range", "bytes=10-19"))
+            .respond_with(reply)
+            .expect(1)
+            .mount(&server)
+            .await;
+        telegram(&server).download_range("f", 10, 19, 100).await
+    }
+
+    fn partial(content_range: &str, body: &[u8]) -> ResponseTemplate {
+        ResponseTemplate::new(206)
+            .insert_header("content-range", content_range)
+            .set_body_bytes(body.to_vec())
+    }
+
+    #[tokio::test]
+    async fn a_range_is_read_only_when_telegram_answers_exactly_it() {
+        let ten: Vec<u8> = (10..20).collect();
+        assert_eq!(ranged(partial("bytes 10-19/100", &ten)).await.unwrap(), ten);
+        for (header, body) in [
+            ("bytes 0-9/100", &ten[..]),    // another range
+            ("bytes 10-19/101", &ten[..]),  // another total than the index's
+            ("bytes 10-19/*", &ten[..]),    // no total
+            ("bytes 10-19/100", &ten[..9]), // short
+        ] {
+            assert!(
+                matches!(
+                    ranged(partial(header, body)).await,
+                    Err(CoreError::Corrupt(_))
+                ),
+                "{header} {}",
+                body.len()
+            );
+        }
+        let whole: Vec<u8> = (0..100).collect();
+        assert_eq!(
+            ranged(ResponseTemplate::new(200).set_body_bytes(whole.clone()))
+                .await
+                .unwrap(),
+            ten,
+            "a whole file of exactly the recorded length is cut"
+        );
+        assert!(matches!(
+            ranged(ResponseTemplate::new(200).set_body_bytes(whole[..99].to_vec())).await,
+            Err(CoreError::Corrupt(_))
+        ));
+        assert!(matches!(
+            ranged(ResponseTemplate::new(416)).await,
+            Err(CoreError::Corrupt(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_range_outside_the_file_is_never_asked_for() {
+        let server = MockServer::start().await;
+        let tg = telegram(&server);
+        for (start, end, len) in [(5, 4, 10), (0, 10, 10), (0, 1, MAX_DOWNLOAD as u64 + 1)] {
+            assert!(matches!(
+                tg.download_range("f", start, end, len).await,
+                Err(CoreError::Internal(_))
+            ));
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_range_on_a_stale_path_is_asked_for_once_more() {
+        let server = MockServer::start().await;
+        Mock::given(path(format!("/bot{TOKEN}/getFile")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"ok": true, "result": {"file_path": "old"}})),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        get_file(&server, "f", "new", 1).await;
+        Mock::given(path(format!("/file/bot{TOKEN}/old")))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(path(format!("/file/bot{TOKEN}/new")))
+            .respond_with(partial("bytes 0-1/3", b"ab"))
+            .mount(&server)
+            .await;
+        assert_eq!(
+            telegram(&server)
+                .download_range("f", 0, 1, 3)
+                .await
+                .unwrap(),
+            b"ab"
+        );
     }
 
     #[tokio::test]
@@ -1036,7 +1222,10 @@ mod tests {
             "-1".to_owned(),
         )
         .unwrap();
-        assert!(matches!(tg.fetch("big").await, Err(CoreError::Server(_))));
+        assert!(matches!(
+            tg.fetch("big", None).await,
+            Err(CoreError::Server(_))
+        ));
     }
 
     #[tokio::test]
@@ -1063,7 +1252,7 @@ mod tests {
             .respond_with(ResponseTemplate::new(429))
             .mount(&server)
             .await;
-        let err = telegram(&server).fetch("busy").await.unwrap_err();
+        let err = telegram(&server).fetch("busy", None).await.unwrap_err();
         assert!(
             matches!(err, CoreError::RateLimited { retry_after: 5 }),
             "{err}"

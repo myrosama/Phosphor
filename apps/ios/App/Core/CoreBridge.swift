@@ -15,6 +15,7 @@ enum CoreBridge {
         let cache = fm.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("core")
         do {
             let core = try Core(dataDir: data.path, cacheDir: cache.path)
+            core.setSecretStore(store: KeychainSecrets())
             // the library index (dates, places, tiny previews) and the upload journal stay off iCloud and computer
             // backups, like the offline store: a backup must not keep them after sign-out
             var d = data; var v = URLResourceValues(); v.isExcludedFromBackup = true; try? d.setResourceValues(v)
@@ -38,8 +39,10 @@ enum CoreBridge {
     static func restore() -> Bool {
         // Unreadable before the first unlock after a reboot (like UserDefaults): then nothing is wiped.
         guard let core, let s = stored() else { return false }
-        // The Keychain outlives a deleted app, UserDefaults does not: a session from an earlier install is dropped.
-        guard UserDefaults.standard.bool(forKey: installKey) else { save(nil); return false }
+        // The Keychain outlives a deleted app, UserDefaults does not: a session from an earlier install is dropped,
+        // and the core signs out so the master key it kept goes too (K4 Gate 3). Not in the guard above: before the
+        // first unlock nothing may be wiped.
+        guard UserDefaults.standard.bool(forKey: installKey) else { save(nil); try? core.signOut(); return false }
         // a session the core refuses is dropped, and with it whatever the core kept for it (the library index)
         do { try core.restore(session: s) } catch { save(nil); try? core.signOut(); return false }
         adopt(s); sessionInCore = true
@@ -115,6 +118,13 @@ enum CoreBridge {
         do { try core.assetRemoved(assetId: id) } catch { PerfLog.mark("Index: Objekt nicht entfernt: \(message(error))") }
     }
 
+    /// Whether this video plays from the core's media server (a v2 video, K4.4); every v1 video stays on the worker
+    /// for good (D38). The core decides, from the phone only.
+    static func videoFromCore(_ id: String) -> Bool {
+        guard let core, sessionInCore else { return false }
+        return core.videoFromCore(assetId: id)
+    }
+
     /// In the user's language by kind; otherwise the core's own words (the generated `errorDescription` shows the
     /// type name).
     static func message(_ error: Error) -> String {
@@ -166,4 +176,11 @@ private final class CoreLog: LogSink {
     #else
     func line(line: String) { log.info("\(line, privacy: .private)") }
     #endif
+}
+
+/// The core keeps an opened master key here between launches, so the slow key derivation runs once per device
+/// (K4; the operator's heat concern). The Keychain, this device only: never in iCloud or a computer backup.
+final class KeychainSecrets: SecretStore {
+    func get(name: String) -> Data? { Keychain.get("core." + name).flatMap { Data(base64Encoded: $0) } }
+    func set(name: String, value: Data?) { Keychain.set(value?.base64EncodedString(), for: "core." + name) }
 }

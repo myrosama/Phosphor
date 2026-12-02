@@ -27,6 +27,8 @@ struct State {
     used: u64,
     /// Bumped by `clear`: a write whose read began before it is dropped.
     generation: u64,
+    /// Keys removed for a deleted photo: a read still running never writes them back (D36).
+    removed: std::collections::HashSet<String>,
 }
 
 impl DiskCache {
@@ -39,6 +41,7 @@ impl DiskCache {
             state: Mutex::new(State {
                 used: 0,
                 generation: 0,
+                removed: std::collections::HashSet::new(),
             }),
             next_tmp: AtomicU64::new(0),
         };
@@ -54,6 +57,27 @@ impl DiskCache {
     /// Taken before a read; handed back to `put` with what the read gave.
     pub(crate) fn generation(&self) -> u64 {
         self.lock().generation
+    }
+
+    /// Forgets `key` (a deleted photo's pictures, D36).
+    pub(crate) fn remove(&self, key: &str) {
+        let path = self.path(key);
+        let mut state = self.lock();
+        // shortcut: forgets the oldest marks wholesale past 4,096 deletes; a read outliving that many is not expected
+        if state.removed.len() >= 4096 {
+            state.removed.clear();
+        }
+        state.removed.insert(key.to_owned());
+        if let Ok(meta) = std::fs::metadata(&path)
+            && std::fs::remove_file(&path).is_ok()
+        {
+            state.used = state.used.saturating_sub(meta.len());
+        }
+    }
+
+    /// Whether `key` is kept, without reading it or marking it used.
+    pub(crate) fn contains(&self, key: &str) -> bool {
+        self.path(key).exists()
     }
 
     pub(crate) fn get(&self, key: &str) -> Option<Bytes> {
@@ -78,7 +102,10 @@ impl DiskCache {
         }
         // Renamed under the lock, so a `clear` cannot slip in between.
         let mut state = self.lock();
-        if state.generation != generation || std::fs::rename(&tmp, &path).is_err() {
+        if state.generation != generation
+            || state.removed.contains(key)
+            || std::fs::rename(&tmp, &path).is_err()
+        {
             let _ = std::fs::remove_file(&tmp);
             return;
         }
@@ -151,6 +178,20 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_removed_picture_is_never_written_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DiskCache::open(dir.path().to_path_buf(), 1 << 20).unwrap();
+        let generation = cache.generation();
+        cache.put("a", b"x", generation);
+        // a delete while another read of it is still under way
+        cache.remove("a");
+        cache.put("a", b"x", generation);
+        assert!(!cache.contains("a"));
+        cache.put("b", b"y", generation);
+        assert!(cache.contains("b"));
+    }
     use std::path::Path;
 
     fn names(dir: &Path) -> Vec<String> {

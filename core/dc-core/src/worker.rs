@@ -31,6 +31,12 @@ impl Worker {
         read_json(reply, cap).await
     }
 
+    /// The library row's `kdf` and `masterKeyWrap` (WORKER_V2 §5). `NotFound`
+    /// from a worker without contract v2.
+    pub async fn library_keys(&self) -> Result<LibraryKeys, CoreError> {
+        self.get("/api/v2/library", JSON_CAP).await
+    }
+
     /// The bot and channel; `NotProvisioned` when either is missing.
     pub async fn telegram_config(&self) -> Result<TelegramConfig, CoreError> {
         let raw: RawTelegramConfig = self.get("/api/server/telegram-config", JSON_CAP).await?;
@@ -328,6 +334,39 @@ pub struct AssetManifest {
     pub file_size: u64,
     #[serde(default)]
     pub is_heic: bool,
+    /// `2`: the v2 container (K3); absent or `1`: today's format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption_version: Option<u32>,
+    /// v2: `wrapped` (K3 plan K3.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_source: Option<String>,
+    /// v2: the photo's key wrapped by the master, `[{keyId, masterId, wrap}]` (opaque to the worker).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_key: Option<String>,
+    /// v2: the preview's plaintext length (the reader takes lengths from the index, never the storage).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_size: Option<u64>,
+    /// v2 video: where its `moov` box is (D37).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moov_offset: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moov_length: Option<u64>,
+}
+
+impl AssetManifest {
+    pub fn is_v2(&self) -> bool {
+        self.encryption_version == Some(2)
+    }
+}
+
+/// The library row's keys (`GET /api/v2/library`, WORKER_V2 §5): opaque to the worker.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LibraryKeys {
+    #[serde(default)]
+    pub kdf: Option<String>,
+    #[serde(default)]
+    pub master_key_wrap: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

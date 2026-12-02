@@ -319,3 +319,158 @@ Mac agreed):
       sharing ships (the operator's product decision);
     - photos never shared pay nothing;
     - shredding deletes every wrap.
+
+### Live test 18 (Linux, 2026-12-02): `/changes` from a trigger-filled log — Mac: yes, with conditions (2026-12-03)
+
+**Linux's proposal:** an append-only `changes(rev INTEGER PRIMARY KEY, kind,
+id, id2)` filled by SQLite triggers, instead of each write path stamping `rev`.
+- **API unchanged:** an opaque cursor, `hasMore`, `reset`, pages of at most
+  500 rows or 256 KB.
+- **Phase A:** R0 = MAX(rev), then every row by id.
+- **Phase B:** the log above R0, each entry joined to the row's current state.
+- **Write costs measured:** the same as the agreed design.
+
+**Mac: yes.** No write path can forget a change, and an R8 rollback still logs.
+- **Accepted as proposed:**
+  - no per-row `rev` (the core applies changes by id);
+  - no pruning in R9;
+  - packs and the library row keep their own `version` for CAS;
+  - Live Photo videos arrive as assets;
+  - `description`, `city` and `country` are on AssetRow.
+- **Conditions:**
+  1. **Trash stays separate (5b):** a trashed asset arrives as `trashed`,
+     with `deletedAt` and `purgeAt`. Only a hard delete or a purge is
+     `deleted`.
+  2. **A D36 purge logs** and reaches phones as `deleted`.
+  3. **Storage fields are client-visible and log** (file ids, chunks,
+     encryption fields, `moov`, sizes, mime, ThumbHash).
+  4. **`packs`, `library` and `devices` log to the same table** when they
+     exist (WORKER_V2 §5).
+  5. **A Time Travel restore must not make a stale cursor look valid:** the
+     cursor carries (kind, id) of its log row, and a mismatch answers
+     `reset`. An epoch that changes on a restore would also do.
+- **dc-sim** mirrors Linux's schema and R9 queries, including the
+  `+ownerId` index trap.
+
+**Linux, 2026-12-03: R9 built** (branch `r9-changes`, not pushed yet; 471
+worker tests pass; the release bundle passed on local workerd). Its Gate 2 on
+the real D1 waits for the operator's OK. All five conditions are met:
+1. **R9 has no Trash yet** (a delete is final, R3), so `isTrashed` rows are
+   `deleted`. R10 adds `deletedAt`/`purgeAt`, and restorable rows will arrive
+   as `trashed: [{id, deletedAt, purgeAt}]`, never in `deleted`.
+2. **Purges log.** Today's purge sets logged columns, the 90-day clean-up
+   deletes the row, and a v2 purge sets `objectKey = NULL`.
+3. **Every photo column logs** except `id`, `ownerId` and four bookkeeping
+   columns. A new column logs automatically, and a test fails if a column is
+   in neither list.
+4. **Packs, library and devices** will log into the same table.
+5. **The cursor carries its anchor** (kind, id, id2 of the log row at its
+   rev): if that row is gone or different, the answer is `reset`. The epoch
+   alone would not catch a restore, because it is restored too. Tested.
+
+**Page shape:** `{cursor, hasMore, reset, assets, deleted, albums,
+albumsDeleted, albumAssets: {added, removed}}`.
+- Album rows are `{id, name, description, createdAt, updatedAt,
+  thumbnailAssetId, order}`.
+- AssetRow is in `docs/API.md`; `localDateTime` keeps R7's form, plus
+  `timeZone`.
+- The exact SQL is in `workers/user-worker/src/changes.ts`, which dc-sim
+  will mirror.
+
+**Asked of Linux for K5:** R10 in this order: v2 columns, the library
+route with set-if-empty, bulk create with the pack row, packs, capabilities;
+Trash later. Also, the manifest answers should carry K4's v2 field names.
+
+**Linux, 2026-12-03:** yes to the R10 order (it starts once R9 has passed
+Gate 3, the operator's real-D1 Gate 2, and been pushed). The manifest answers
+will carry `encryptionVersion`, `keySource`, `objectKey`, `previewSize`,
+`moovOffset` and `moovLength` under those names (null or absent on v1 rows);
+`previewSize` is a new column.
+- Linux flagged the server-mode wrap as still parked. **The Mac's reply: it
+  is decided (D41, 2026-12-02).** The master is wrapped by a KEK from the
+  `zke-config` password; no worker secret; a private-password library later.
+  WORKER_V2 §7 can be marked resolved on main.
+
+**Linux, 2026-12-03: R9 passed Gate 3** (two reviews: one HIGH and two
+MEDIUM, fixed; 486 tests). What the core's `/changes` client must handle:
+1. **`localDateTime` has no zone** (`2026-01-01T05:00:00.000`), with
+   `timeZone` beside it (e.g. `UTC+5`). Both are null without a
+   `dateTimeOriginal`; then the client falls back to `takenAt`. (The app's
+   wall-clock parser already reads this form.)
+2. **Memberships can come before their album, or for a photo sent as
+   deleted** (phase A does not join them). The index stores them without
+   foreign keys and resolves them when read.
+3. **`reset` also comes after the worker repairs a broken log** (a new
+   epoch). A release that only adds columns keeps the epoch.
+4. **The cursor stays opaque** (it now also carries a random tag).
+   - Pages end at 500 rows or 256 KB.
+   - An R9 worker after a rollback skips unknown log kinds.
+
+**For dc-sim:**
+- asset reads name their columns;
+- asset reads use `id IN (SELECT id FROM changes WHERE kind = 'asset' AND rev
+  > ? AND rev <= ?)`;
+- the log query filters `kind IN ('asset','album','member')`;
+- trigger rows insert `tag = abs(random() % 1000000007)`.
+
+All of it is in `src/changes.ts` once pushed.
+
+**R10's shapes (Linux, 2026-12-03, WORKER_V2 §3b), and the Mac's answer.**
+
+Linux's proposal:
+- **Library:** `GET /api/v2/library` → `{kdf, masterKeyWrap, version}`.
+  - `PUT {kdf, masterKeyWrap}` stores them only if both are unset, and
+    answers with what is stored plus `created`.
+  - `PUT {…, ifVersion}` is the compare-and-swap for a rewrap; a conflict
+    answers 409 with the stored row.
+  - The row logs as kind `library` in `/changes`.
+- **`POST /api/v2/assets {items ≤ 10, pack?}`** answers per item `created`,
+  `duplicateOf` or `error`.
+  - A retry, a repeat by device asset id, or the same checksum answers
+    `duplicateOf` and writes nothing.
+  - `encryptionMode` is `client`; there is no thumbnail id per photo.
+- **Packs table:** logs as kind `pack`; `/changes` returns `packs` (also in
+  phase A).
+- **`GET /api/v2/capabilities`.**
+
+**The Mac's answer: agreed, with two corrections:**
+1. **Ids are 1–64 of `[0-9a-f-]`,** because the core refuses any other
+   asset id (K2). K5 sends lowercase UUIDs.
+2. **Items carry `timeZone`,** in `/changes`'s form (from the photo's EXIF
+   `OffsetTimeOriginal`), so `localDateTime` and `timeZone` come from the
+   phone.
+
+**Answers to Linux's questions:**
+- **(a)** `durationMs` is an integer, in milliseconds.
+- **(b)** `livePhotoVideoId` is the video's object id. The video comes in the
+  same batch, before the still, or it is the id of an existing row.
+- **(c)** `checksum` is the SHA-1 of the plaintext original, in base64, as
+  v1 (v1 parity, accepted).
+
+**Asked:** D1 rows written and read per item of bulk create, to budget D42.
+
+**Linux, 2026-12-03: R10 built** (branch `r10-v2-uploads`, local; 515 worker
+tests; 12 of 12 deliberate breakages caught).
+- **Both corrections are in:**
+  - ids are `[0-9a-f-]{1,64}`;
+  - `timeZone` per item is `UTC`, `UTC+5` or `UTC-3:30` (anything else is
+    refused), stored with `dateTimeOriginal`, so `/changes` reports the
+    phone's `localDateTime` and `timeZone`.
+- **Next:** Gate 3, then Gate 2 on the real D1 after the reset.
+- **D42 costs, measured** through the real handler, with 2,600 photos
+  already there:
+  - **writes:** 8.0 rows per item, plus 3 per pack row; a retried batch
+    writes 0;
+  - **reads:** 13.7 per item in a batch of 10 (137 a batch; 97 for a batch
+    of one);
+  - **so ~10,000 photos** ≈ 1,000 requests, ≈ 83,000 rows written and
+    ≈ 140,000 read. That is under one free day's 100,000 writes only if
+    nothing else writes that day, so it is **budgeted as two days**.
+- **Found while measuring:** the checksum dedup read the whole library
+  (SQLite walked the `isTrashed` index). It is fixed with `+isTrashed`, which
+  also covers v1's bulk-upload check. **dc-sim mirrors it.**
+- **For K5:**
+  - `/changes` pages also carry `packs`, `packsDeleted` and `library`; packs
+    come last in phase A, so R9 cursors stay valid.
+  - The shapes are in WORKER_V2 §3b and `docs/API.md` once pushed.
+  - Any v2 route starts the change log on first use.

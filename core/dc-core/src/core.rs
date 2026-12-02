@@ -12,10 +12,12 @@ use tokio::time::Instant;
 
 use bytes::Bytes;
 use tokio::sync::OnceCell;
+use zeroize::Zeroizing;
 
 use crate::chunk_plan::PartSlices;
 use crate::disk_cache::DiskCache;
 use crate::index::{Index, Month, Row};
+use crate::keys::{KeyStore, MasterKey, ObjectKey};
 use crate::media_server::{Listeners, MediaServer};
 use crate::reader::{self, Image, Layout, PartCache, RangeReader, Rendition, Stored};
 use crate::sched::{Class, Fetch, Limits, Scheduler};
@@ -83,6 +85,8 @@ pub struct Core {
     /// manifest pass at a time behind them.
     syncing: Arc<tokio::sync::Mutex<()>>,
     fetching: Arc<tokio::sync::Mutex<()>>,
+    /// Where opened master keys are kept between launches (set once by the app).
+    key_store: std::sync::OnceLock<Arc<dyn KeyStore>>,
 }
 
 /// One signed-in session and what is made for it on first use. All of it
@@ -101,7 +105,54 @@ struct Account {
     encryption: Arc<Mutex<Option<(String, Encryption)>>>,
     /// False once this account is signed out or replaced: work still running for it (a sync) stops.
     alive: Arc<AtomicBool>,
+    ahead: Arc<Ahead>,
+    /// The library's master key, opened on the first v2 read (K4.3): a v1 library never runs the KDF.
+    master: Arc<tokio::sync::Mutex<MasterState>>,
+    /// v2 photos' keys, opened as they are read; dropped when a photo goes (D36).
+    object_keys: Arc<Mutex<HashMap<String, Arc<ObjectKey>>>>,
+    /// v2 parts' headers by file id, so a range costs one request, not two.
+    headers: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    /// v2 videos whose start and `moov` were already fetched ahead.
+    warmed: Arc<Mutex<std::collections::HashSet<String>>>,
 }
+
+/// Videos remembered as fetched ahead; past it the set starts again.
+const WARMED_MAX: usize = 256;
+
+/// The account's master key once opened, and the last attempt that failed (so
+/// the same password, settings and wrap do not run the KDF again).
+#[derive(Default)]
+struct MasterState {
+    key: Option<Arc<MasterKey>>,
+    failed: Option<[u8; 32]>,
+}
+
+/// Opened photo keys kept per account; past it one is dropped (it is opened again when read).
+const OBJECT_KEYS_MAX: usize = 4096;
+/// v2 headers kept per account (89 bytes each).
+const HEADERS_MAX: usize = 4096;
+
+/// Telegram file paths fetched ahead (K4.2): every cold read waits ~0.45 s for
+/// `getFile`, so the paths around what is on screen are asked for early, never
+/// their bytes.
+struct Ahead {
+    /// File ids already asked for (reset when large: the path cache keeps them 55 minutes anyway).
+    asked: Mutex<std::collections::HashSet<String>>,
+    /// At most `PATHS_AT_ONCE` `getFile` calls at a time.
+    slots: Arc<tokio::sync::Semaphore>,
+    /// The latest picture asked for on screen, its rendition and how far around it.
+    centre: Mutex<Option<(String, Rendition, usize)>>,
+    /// A pass is running (one per account).
+    running: AtomicBool,
+}
+
+/// Paths fetched ahead on each side of a thumbnail on screen, and of the photo opened.
+const PATHS_AHEAD_GRID: usize = 150;
+const PATHS_AHEAD_VIEWER: usize = 3;
+const PATHS_AT_ONCE: usize = 16;
+/// Lets the rest of a screen's reads mark their own pictures first, so the paths fetched ahead are beyond them.
+const PATHS_SETTLE: Duration = Duration::from_millis(200);
+const PATHS_ASKED_MAX: usize = 8192;
 
 /// Whether the library is encrypted, and its Photos key when it can be made
 /// (on without a key: unfinished settings — nothing may be uploaded).
@@ -109,6 +160,8 @@ struct Account {
 pub(crate) struct Encryption {
     pub(crate) enabled: bool,
     pub(crate) key: Option<Arc<crate::crypto::Key>>,
+    /// The library password: the master key's KEK is derived from it (D41).
+    pub(crate) password: Option<Secret<String>>,
 }
 
 /// Asset id → manifest and when it was fetched.
@@ -167,6 +220,7 @@ impl Core {
             manifest_gate: Arc::new(tokio::sync::Semaphore::new(MANIFEST_GATE)),
             syncing: Arc::default(),
             fetching: Arc::default(),
+            key_store: std::sync::OnceLock::new(),
         })
     }
 
@@ -232,7 +286,16 @@ impl Core {
             let _ = std::fs::remove_dir_all(self.config.data_dir.join("uploads"));
         }
         if let Some(old) = account.as_ref() {
-            old.alive.store(false, Ordering::Relaxed); // a sync still running for it stops before its next batch
+            old.alive.store(false, Ordering::SeqCst); // a sync still running for it stops before its next batch
+        }
+        // a master kept for another account never outlives it
+        if let Some(store) = self.key_store.get()
+            && store
+                .get(MASTER_SLOT)
+                .map(Zeroizing::new)
+                .is_some_and(|kept| !kept.starts_with(&account_tag(&session)))
+        {
+            store.set(MASTER_SLOT, None);
         }
         let path = self.index_path(&session);
         // only this account's index stays: also one left by another account before this launch
@@ -253,6 +316,16 @@ impl Core {
             ))),
             encryption: Arc::default(),
             alive: Arc::new(AtomicBool::new(true)),
+            ahead: Arc::new(Ahead {
+                asked: Mutex::default(),
+                slots: Arc::new(tokio::sync::Semaphore::new(PATHS_AT_ONCE)),
+                centre: Mutex::default(),
+                running: AtomicBool::new(false),
+            }),
+            master: Arc::default(),
+            object_keys: Arc::default(),
+            headers: Arc::default(),
+            warmed: Arc::default(),
         });
         Ok(())
     }
@@ -265,7 +338,11 @@ impl Core {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         if let Some(gone) = gone {
-            gone.alive.store(false, Ordering::Relaxed);
+            gone.alive.store(false, Ordering::SeqCst);
+        }
+        // also with no account loaded (signed out before any restore): the one slot goes
+        if let Some(store) = self.key_store.get() {
+            store.set(MASTER_SLOT, None);
         }
         // every account's index, also with no account loaded (signed out before any restore)
         remove_indexes(&self.config.data_dir, None);
@@ -344,8 +421,65 @@ impl Core {
     }
 
     /// The app took an asset out of the timeline (hidden, deleted): see `Index::remove_asset`.
+    /// Also forgets what the phone holds of it: its key and its pictures on
+    /// disk, so a deleted photo leaves nothing readable behind (D36).
     pub fn asset_removed(&self, asset_id: &str) -> Result<(), CoreError> {
-        self.index()?.remove_asset(asset_id)
+        let index = self.index()?;
+        let stored = index
+            .manifest(asset_id, 0)?
+            .and_then(|json| serde_json::from_str::<AssetManifest>(&json).ok());
+        let (cached, headers) = {
+            let account = self.account.read().map_err(|_| poisoned())?;
+            let a = account.as_ref().ok_or(CoreError::SignedOut)?;
+            lock(&a.object_keys).remove(asset_id);
+            lock(&a.parts).remove_asset(asset_id);
+            (
+                lock(&a.manifests).remove(asset_id).map(|(m, _)| m),
+                a.headers.clone(),
+            )
+        };
+        if let Some(m) = stored.map(Arc::new).or(cached) {
+            let mut headers = lock(&headers);
+            for file_id in m
+                .chunks
+                .iter()
+                .map(|c| &c.file_id)
+                .chain([&m.preview_id, &m.original_id])
+            {
+                headers.remove(file_id);
+            }
+            drop(headers);
+            let session = self.worker()?.session().clone();
+            if m.is_v2() {
+                self.media
+                    .remove(&v2_cache_name(&session, asset_id, &m.preview_id));
+            }
+            for rendition in [Rendition::Thumbnail, Rendition::Preview] {
+                if let Ok((_, file_id, stored, true)) = image_file(&m, rendition) {
+                    self.media.remove(&cache_name(&session, &file_id, stored));
+                }
+            }
+        }
+        index.remove_asset(asset_id)
+    }
+
+    /// Where opened master keys are kept between launches: the app's Keychain.
+    /// Set once, before the first v2 read; later calls change nothing.
+    pub fn set_key_store(&self, store: Arc<dyn KeyStore>) {
+        let _ = self.key_store.set(store);
+    }
+
+    /// Whether a video plays from the core (a v2 video, K4.4) or from the
+    /// worker: v1 videos stay on the worker for good (D38), so the worker
+    /// route is a permanent fallback. From the phone's stored manifest only:
+    /// an asset never seen is v1 until the index says otherwise.
+    pub fn video_from_core(&self, asset_id: &str) -> bool {
+        // any stored manifest, however old: an asset written as v2 never becomes v1
+        self.index()
+            .ok()
+            .and_then(|index| index.manifest(asset_id, 0).ok().flatten())
+            .and_then(|json| serde_json::from_str::<AssetManifest>(&json).ok())
+            .is_some_and(|m| m.is_v2())
     }
 
     /// One month's assets, in the order the worker sent them: no network.
@@ -370,33 +504,9 @@ impl Core {
             let account = account.as_ref().ok_or(CoreError::SignedOut)?;
             (account.worker.clone(), account.telegram.clone())
         };
-        // Per account: a restart within a minute of a send must not spend a
-        // fresh burst (Task 1.9).
-        let session = worker.session().clone();
+        let make = self.telegram_maker(worker);
         let telegram = cell
-            .get_or_try_init(|| async {
-                let config = self
-                    .run(async move { worker.telegram_config().await })
-                    .await??;
-                let account = <sha2::Sha256 as sha2::Digest>::digest(format!(
-                    "{}\n{}",
-                    session.worker_url, session.user_id
-                ));
-                let mark = self.config.data_dir.join(format!(
-                    "sent-{}",
-                    crate::disk_cache::hex(account.get(..8).unwrap_or_default())
-                ));
-                Ok::<_, CoreError>(Arc::new(
-                    Telegram::new(
-                        self.http.clone(),
-                        self.config.telegram_api.clone(),
-                        config.bot_token,
-                        config.channel_id,
-                    )?
-                    .paced(self.config.limits.send_every, self.config.limits.send_burst)
-                    .remembering(mark),
-                ))
-            })
+            .get_or_try_init(|| async { self.run(make).await? })
             .await?
             .clone();
         self.still_signed_in(|a| Arc::ptr_eq(&a.telegram, &cell))?;
@@ -430,10 +540,12 @@ impl Core {
         {
             return Ok(encryption.clone());
         }
+        let password = zke.password.clone().filter(|p| !p.expose().is_empty());
         let (enabled, key) = self.run(crate::worker::key_from(zke)).await??;
         let encryption = Encryption {
             enabled,
             key: key.map(Arc::new),
+            password,
         };
         *lock(&cache) = Some((digest, encryption.clone()));
         self.still_signed_in(|a| Arc::ptr_eq(&a.encryption, &cache))?;
@@ -464,9 +576,18 @@ impl Core {
             .get_or_try_init(|| async {
                 let telegram = self.telegram().await?;
                 let key = self.encryption().await?.key;
+                let (object_keys, headers) = {
+                    let account = self.account.read().map_err(|_| poisoned())?;
+                    let a = account.as_ref().ok_or(CoreError::SignedOut)?;
+                    (a.object_keys.clone(), a.headers.clone())
+                };
                 let fetch: Fetch = Arc::new(move |job: String| {
                     let (telegram, key) = (telegram.clone(), key.clone());
+                    let (object_keys, headers) = (object_keys.clone(), headers.clone());
                     Box::pin(async move {
+                        if let Some(read) = reader::V2Read::parse(&job) {
+                            return read_v2(&telegram, &object_keys, &headers, read).await;
+                        }
                         let (file_id, how) = reader::parse_job_key(&job)
                             .ok_or_else(|| CoreError::Internal("a malformed read".to_owned()))?;
                         let key = match (how, key) {
@@ -585,6 +706,7 @@ impl Core {
         rendition: Rendition,
         class: Class,
     ) -> Result<Image, CoreError> {
+        self.paths_ahead(asset_id, rendition, class);
         let image = self.image_once(asset_id, rendition, class).await;
         // a file id the storage refuses: the stored manifest may be out of date (a damaged file is not: asking
         // the worker again would not mend it, only cost a call on every try)
@@ -603,26 +725,21 @@ impl Core {
         // Taken first: a sign-out or another account from here on drops the write.
         let generation = self.media.generation();
         let manifest = self.manifest(asset_id, class <= Class::Visible).await?;
-        let picture = |s: &reader::Selection| s.mime.starts_with("image/");
-        let selection = match reader::select(&manifest, rendition)? {
-            s if picture(&s) => s,
-            _ => reader::select(&manifest, Rendition::Thumbnail)?,
-        };
-        if !picture(&selection) {
-            return Err(CoreError::NotFound);
+        if manifest.is_v2() {
+            return self.image_v2(asset_id, &manifest, class, generation).await;
         }
-        let [file_id] = selection.file_ids.as_slice() else {
-            return Err(CoreError::Internal(
-                "an image is one stored file".to_owned(),
-            ));
-        };
-        // Real thumbnails and previews only; originals are never kept (SPEC §4.7).
-        let keep = *file_id == manifest.thumb_id || *file_id == manifest.preview_id;
-        let stored = match Stored::of(&manifest) {
-            Stored::Encrypted if keep => Stored::Picture,
-            other => other,
-        };
-        let name = cache_name(self.worker()?.session(), file_id, stored);
+        let (selection, file_id, stored, keep) = image_file(&manifest, rendition)?;
+        // this read fetches its own path: the paths fetched ahead skip it
+        if let Ok(account) = self.account.read()
+            && let Some(a) = account.as_ref()
+        {
+            let mut asked = lock(&a.ahead.asked);
+            if asked.len() > PATHS_ASKED_MAX {
+                asked.clear();
+            }
+            asked.insert(file_id.clone());
+        }
+        let name = cache_name(self.worker()?.session(), &file_id, stored);
         if keep {
             let (media, name) = (self.media.clone(), name.clone());
             if let Ok(Some(bytes)) = self.handle.spawn_blocking(move || media.get(&name)).await {
@@ -648,10 +765,432 @@ impl Core {
         })
     }
 
+    /// A v2 photo's picture (K4.3). Until packs exist (K5) its thumbnail is its
+    /// preview, as v1 does for a photo without one.
+    async fn image_v2(
+        &self,
+        asset_id: &str,
+        manifest: &AssetManifest,
+        class: Class,
+        generation: u64,
+    ) -> Result<Image, CoreError> {
+        let len = manifest
+            .preview_size
+            .filter(|_| !manifest.preview_id.is_empty())
+            .ok_or(CoreError::NotFound)?;
+        let file_id = manifest.preview_id.clone();
+        let name = v2_cache_name(self.worker()?.session(), asset_id, &file_id);
+        let image = |bytes| Image {
+            bytes,
+            mime: "image/jpeg".to_owned(),
+        };
+        let (media, cached) = (self.media.clone(), name.clone());
+        if let Ok(Some(bytes)) = self.handle.spawn_blocking(move || media.get(&cached)).await {
+            return Ok(image(bytes));
+        }
+        self.object_key(asset_id, manifest).await?;
+        let read = reader::V2Read {
+            file_id,
+            asset_id: asset_id.to_owned(),
+            role: crate::v2::Role::Preview,
+            tier: 0,
+            part: 0,
+            parts: 1,
+            len,
+            first: 0,
+            last: crate::v2::block_count(len) - 1,
+        };
+        let scheduler = self.scheduler().await?;
+        let bytes = scheduler.read(read.key(), class).wait().await?;
+        if bytes.len() <= MAX_KEPT {
+            let (media, kept) = (self.media.clone(), bytes.clone());
+            let _ = self
+                .handle
+                .spawn_blocking(move || media.put(&name, &kept, generation))
+                .await;
+        }
+        Ok(image(bytes))
+    }
+
+    /// A v2 video's first chunk and the chunks holding its `moov` box, asked
+    /// for at once when a player opens it (K4.4): a player reads both before
+    /// its first frame, and `moov` is usually at the end (RESEARCH R-4). They
+    /// land in the account's memory cache, where the player's ranges find them.
+    async fn video_ahead(
+        &self,
+        asset_id: &str,
+        manifest: &AssetManifest,
+        selection: &reader::Selection,
+    ) -> Result<(), CoreError> {
+        let mut wanted = vec![(0usize, 0u64)];
+        if let (Some(offset), Some(len)) = (manifest.moov_offset, manifest.moov_length)
+            && len > 0
+            && offset < selection.size
+        {
+            let last = offset.saturating_add(len - 1).min(selection.size - 1);
+            // shortcut: a `moov` over 4 chunks is read when asked for; recordings keep it far smaller (6–87 KB measured)
+            for at in [offset, last] {
+                let part = at / crate::chunk_plan::PART_SIZE;
+                let chunk = reader::v2_chunk_of(at % crate::chunk_plan::PART_SIZE);
+                if let Ok(part) = usize::try_from(part)
+                    && !wanted.contains(&(part, chunk))
+                {
+                    wanted.push((part, chunk));
+                }
+            }
+        }
+        let scheduler = self.scheduler().await?;
+        let parts = {
+            let account = self.account.read().map_err(|_| poisoned())?;
+            account.as_ref().ok_or(CoreError::SignedOut)?.parts.clone()
+        };
+        for (part, chunk) in wanted {
+            let Ok(read) = reader::v2_chunk(selection, asset_id, part, chunk) else {
+                continue;
+            };
+            let key = read.key();
+            if lock(&parts).contains(&key) {
+                continue;
+            }
+            // what the tapped video needs before its first frame: the opened class, like the playhead
+            let ticket = scheduler.read(key.clone(), Class::Opened);
+            let parts = Arc::downgrade(&parts);
+            // the ticket is held until the chunk is in, or the read would be dropped
+            self.handle.spawn(async move {
+                if let (Ok(bytes), Some(parts)) = (ticket.wait().await, parts.upgrade()) {
+                    lock(&parts).put(key, bytes);
+                }
+            });
+        }
+        Ok(())
+    }
+
+    /// The library's master key, opened once per account on the first v2
+    /// read. Reads never create one (K4 plan): a v2 photo in a library with
+    /// no stored master is damage. The KDF runs off the async threads.
+    async fn master(&self) -> Result<Arc<MasterKey>, CoreError> {
+        let (worker, state, alive) = {
+            let account = self.account.read().map_err(|_| poisoned())?;
+            let a = account.as_ref().ok_or(CoreError::SignedOut)?;
+            (a.worker.clone(), a.master.clone(), a.alive.clone())
+        };
+        // one open at a time: the tiles of a screen wait for it instead of each running the KDF
+        let mut st = state.lock().await;
+        if let Some(key) = &st.key {
+            return Ok(key.clone());
+        }
+        let tag = account_tag(worker.session());
+        let store = self.key_store.get().cloned();
+        // kept for this account only: the tag in front names it
+        if let Some(kept) = store
+            .as_ref()
+            .and_then(|s| s.get(MASTER_SLOT))
+            .map(Zeroizing::new)
+            .and_then(|bytes| bytes.strip_prefix(tag.as_slice()).and_then(MasterKey::kept))
+        {
+            let key = Arc::new(kept);
+            st.key = Some(key.clone());
+            return Ok(key);
+        }
+        let password = self
+            .encryption()
+            .await?
+            .password
+            .ok_or(CoreError::NotProvisioned)?;
+        let keys = self
+            .run(async move { worker.library_keys().await })
+            .await??;
+        let (Some(kdf), Some(blob)) = (keys.kdf, keys.master_key_wrap) else {
+            return Err(CoreError::Corrupt(
+                "a v2 photo in a library with no master key".to_owned(),
+            ));
+        };
+        // the same password, settings and wrap that failed before fail again: not another KDF for it
+        let attempt: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(
+            [
+                password.expose().as_bytes(),
+                b"\0",
+                kdf.as_bytes(),
+                b"\0",
+                blob.as_bytes(),
+            ]
+            .concat(),
+        )
+        .into();
+        if st.failed == Some(attempt) {
+            return Err(CoreError::Corrupt(
+                "the library's password does not open its master key".to_owned(),
+            ));
+        }
+        let opened = self
+            .run(async move {
+                tokio::task::spawn_blocking(move || {
+                    crate::keys::open_master(password.expose(), &kdf, &blob)
+                })
+                .await
+            })
+            .await?
+            .map_err(|_| CoreError::Internal("key work stopped".to_owned()))?;
+        let opened = match opened {
+            Ok(opened) => opened,
+            Err(e) => {
+                st.failed = Some(attempt);
+                return Err(e.into());
+            }
+        };
+        if let Some(store) = &store {
+            let mut value = Zeroizing::new(tag.to_vec());
+            value.extend_from_slice(opened.0.bytes());
+            store.set(MASTER_SLOT, Some(&value));
+            // a sign-out between the open and this store erased the slot first: erase what it missed
+            if !alive.load(Ordering::SeqCst) {
+                store.set(MASTER_SLOT, None);
+            }
+        }
+        let key = Arc::new(opened.0);
+        st.key = Some(key.clone());
+        drop(st);
+        self.still_signed_in(|a| Arc::ptr_eq(&a.master, &state))?;
+        Ok(key)
+    }
+
+    /// A photo's key names another master than the one in hand. Only if the
+    /// library row names another one too (one request, no KDF) was the kept
+    /// copy wrong: then it goes, and the next read opens the row's. A single
+    /// damaged photo key changes nothing.
+    async fn master_changed(&self, held: &MasterKey) -> Result<(), CoreError> {
+        let (worker, state) = {
+            let account = self.account.read().map_err(|_| poisoned())?;
+            let a = account.as_ref().ok_or(CoreError::SignedOut)?;
+            (a.worker.clone(), a.master.clone())
+        };
+        let keys = self
+            .run(async move { worker.library_keys().await })
+            .await??;
+        let row_id = keys
+            .master_key_wrap
+            .as_deref()
+            .and_then(crate::keys::blob_master_id);
+        if row_id.is_some_and(|id| id != held.id()) {
+            if let Some(store) = self.key_store.get() {
+                store.set(MASTER_SLOT, None);
+            }
+            let mut st = state.lock().await;
+            st.key = None;
+            st.failed = None;
+        }
+        Ok(())
+    }
+
+    /// A v2 photo's key, opened once and kept for the scheduler's reads.
+    async fn object_key(&self, asset_id: &str, manifest: &AssetManifest) -> Result<(), CoreError> {
+        let keys = {
+            let account = self.account.read().map_err(|_| poisoned())?;
+            account
+                .as_ref()
+                .ok_or(CoreError::SignedOut)?
+                .object_keys
+                .clone()
+        };
+        if lock(&keys).contains_key(asset_id) {
+            return Ok(());
+        }
+        let (Some(source), Some(wrapped)) = (
+            manifest.key_source.as_deref(),
+            manifest.object_key.as_deref(),
+        ) else {
+            return Err(CoreError::Corrupt("a v2 photo without its key".to_owned()));
+        };
+        let master = self.master().await?;
+        let key = match crate::keys::open_object_key(&master, asset_id, source, wrapped) {
+            Ok(key) => Arc::new(key),
+            Err(crate::keys::KeyError::OtherMaster) => {
+                self.master_changed(&master).await?;
+                return Err(crate::keys::KeyError::OtherMaster.into());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let mut keys = lock(&keys);
+        if keys.len() >= OBJECT_KEYS_MAX {
+            // one no read holds (a read under way holds its key); shortcut: any such one, not the least used
+            if let Some(unused) = keys
+                .iter()
+                .find(|(_, k)| Arc::strong_count(k) == 1)
+                .map(|(id, _)| id.clone())
+            {
+                keys.remove(&unused);
+            }
+        }
+        keys.insert(asset_id.to_owned(), key);
+        Ok(())
+    }
+
+    /// What makes an account's Telegram client from its worker's settings
+    /// (`telegram`, and the paths fetched ahead before any read made it).
+    fn telegram_maker(
+        &self,
+        worker: Arc<Worker>,
+    ) -> impl Future<Output = Result<Arc<Telegram>, CoreError>> + Send + 'static {
+        let (http, api) = (self.http.clone(), self.config.telegram_api.clone());
+        let (every, burst) = (self.config.limits.send_every, self.config.limits.send_burst);
+        // Per account: a restart within a minute of a send must not spend a fresh burst (Task 1.9).
+        let session = worker.session().clone();
+        let account = <sha2::Sha256 as sha2::Digest>::digest(format!(
+            "{}\n{}",
+            session.worker_url, session.user_id
+        ));
+        let mark = self.config.data_dir.join(format!(
+            "sent-{}",
+            crate::disk_cache::hex(account.get(..8).unwrap_or_default())
+        ));
+        async move {
+            let config = worker.telegram_config().await?;
+            Ok(Arc::new(
+                Telegram::new(http, api, config.bot_token, config.channel_id)?
+                    .paced(every, burst)
+                    .remembering(mark),
+            ))
+        }
+    }
+
+    /// Asks Telegram for the file paths of the pictures around `asset_id`
+    /// (K4.2), in the background: from the phone's index and stored manifests
+    /// only (never a worker call), skipping pictures already on disk, a few at
+    /// a time. Only a thumbnail on screen or the photo opened starts it.
+    fn paths_ahead(&self, asset_id: &str, rendition: Rendition, class: Class) {
+        let n = match (rendition, class) {
+            (Rendition::Thumbnail, Class::Visible) => PATHS_AHEAD_GRID,
+            (Rendition::Preview, Class::Opened) => PATHS_AHEAD_VIEWER,
+            _ => return,
+        };
+        let Ok(account) = self.account.read() else {
+            return;
+        };
+        let Some(a) = account.as_ref() else { return };
+        {
+            let mut centre = lock(&a.ahead.centre);
+            if centre.as_ref().is_some_and(|(id, ..)| id == asset_id) {
+                return; // nothing moved
+            }
+            *centre = Some((asset_id.to_owned(), rendition, n));
+        }
+        // one pass at a time per account (Gate 3): a running pass takes the latest centre when it ends
+        if a.ahead.running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // the screen's own reads may not have made the Telegram client yet: whoever is first makes it
+        let (cell, make) = (a.telegram.clone(), self.telegram_maker(a.worker.clone()));
+        let (index, ahead, alive) = (a.index.clone(), a.ahead.clone(), a.alive.clone());
+        let (session, media) = (a.worker.session().clone(), self.media.clone());
+        drop(account);
+        let mut make = Some(make);
+        self.handle.spawn(async move {
+            tokio::time::sleep(PATHS_SETTLE).await;
+            loop {
+                let Some((centre, rendition, n)) = lock(&ahead.centre).clone() else {
+                    break;
+                };
+                if !alive.load(Ordering::SeqCst) {
+                    break;
+                }
+                let (index, ahead_b, session, media, from) = (
+                    index.clone(),
+                    ahead.clone(),
+                    session.clone(),
+                    media.clone(),
+                    centre.clone(),
+                );
+                let wanted = tokio::task::spawn_blocking(move || {
+                    let fresh =
+                        crate::env::now_unix().saturating_sub(crate::index::MANIFEST_KEEP_SECS);
+                    let wanted: Vec<String> = index
+                        .neighbours(&from, n)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|id| {
+                            let json = index.manifest(&id, fresh).ok().flatten()?;
+                            let m = serde_json::from_str::<AssetManifest>(&json).ok()?;
+                            if m.is_v2() {
+                                let on_disk =
+                                    media.contains(&v2_cache_name(&session, &id, &m.preview_id));
+                                return (!on_disk && !m.preview_id.is_empty())
+                                    .then(|| m.preview_id.clone());
+                            }
+                            let (_, file_id, stored, keep) = image_file(&m, rendition).ok()?;
+                            (!(keep && media.contains(&cache_name(&session, &file_id, stored))))
+                                .then_some(file_id)
+                        })
+                        .collect();
+                    let mut asked = lock(&ahead_b.asked);
+                    if asked.len() > PATHS_ASKED_MAX {
+                        asked.clear();
+                    }
+                    wanted
+                        .into_iter()
+                        .filter(|f| asked.insert(f.clone()))
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .unwrap_or_default();
+                // before any worker call (the Telegram settings): a signed-out account asks for nothing
+                if !wanted.is_empty() && alive.load(Ordering::SeqCst) {
+                    let telegram = match (cell.get(), make.take()) {
+                        (Some(t), _) => t.clone(),
+                        (None, Some(make)) => match cell.get_or_try_init(|| make).await {
+                            Ok(t) => t.clone(),
+                            Err(_) => break,
+                        },
+                        (None, None) => break,
+                    };
+                    let mut lookups = tokio::task::JoinSet::new();
+                    for file_id in wanted {
+                        let Ok(slot) = ahead.slots.clone().acquire_owned().await else {
+                            break;
+                        };
+                        if !alive.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        let telegram = telegram.clone();
+                        lookups.spawn(async move {
+                            // a failure costs nothing: the real read asks again
+                            let _ = telegram.get_file(&file_id).await;
+                            drop(slot);
+                        });
+                    }
+                    while lookups.join_next().await.is_some() {}
+                }
+                // the centre moved while this pass ran: one more for the latest, else done
+                if lock(&ahead.centre)
+                    .as_ref()
+                    .is_some_and(|(c, ..)| *c == centre)
+                {
+                    break;
+                }
+            }
+            ahead.running.store(false, Ordering::SeqCst);
+        });
+    }
+
     /// The size, part count and type of an original or of a video's playback.
     pub async fn layout(&self, asset_id: &str, rendition: Rendition) -> Result<Layout, CoreError> {
         let manifest = self.manifest(asset_id, false).await?;
         let selection = reader::select(&manifest, rendition)?;
+        if manifest.is_v2() && selection.mime.starts_with("video/") {
+            self.object_key(asset_id, &manifest).await?;
+            // once per video while it is open: the player asks for its layout on every request (Gate 3)
+            let first = {
+                let account = self.account.read().map_err(|_| poisoned())?;
+                let a = account.as_ref().ok_or(CoreError::SignedOut)?;
+                let mut warmed = lock(&a.warmed);
+                if warmed.len() >= WARMED_MAX {
+                    warmed.clear();
+                }
+                warmed.insert(asset_id.to_owned())
+            };
+            if first {
+                self.video_ahead(asset_id, &manifest, &selection).await?;
+            }
+        }
         let mut size = selection.size;
         if size == 0 {
             // An older upload whose size was never stored: one file, measured.
@@ -692,6 +1231,9 @@ impl Core {
                 "the file changed while it was being read".to_owned(),
             ));
         }
+        if manifest.is_v2() {
+            self.object_key(asset_id, &manifest).await?;
+        }
         let scheduler = Arc::downgrade(&self.scheduler().await?);
         let parts = {
             let account = self.account.read().map_err(|_| poisoned())?;
@@ -705,6 +1247,9 @@ impl Core {
             class,
             ahead: None,
             parts,
+            v2: manifest.is_v2().then(|| asset_id.to_owned()),
+            pending: None,
+            ahead_v2: None,
         })
     }
 
@@ -780,6 +1325,137 @@ fn remove_index(path: &std::path::Path) {
 
 /// A cached picture's name: whose it is, and whether it was decrypted —
 /// so no other account, and no other reading of the same file, can get it.
+/// The stored file that answers an image request: its selection, its id, how
+/// it is read, and whether it is kept on disk (real thumbnails and previews
+/// only; originals never are, SPEC §4.7).
+fn image_file(
+    manifest: &AssetManifest,
+    rendition: Rendition,
+) -> Result<(reader::Selection, String, Stored, bool), CoreError> {
+    let picture = |s: &reader::Selection| s.mime.starts_with("image/");
+    let selection = match reader::select(manifest, rendition)? {
+        s if picture(&s) => s,
+        _ => reader::select(manifest, Rendition::Thumbnail)?,
+    };
+    if !picture(&selection) {
+        return Err(CoreError::NotFound);
+    }
+    let [file_id] = selection.file_ids.as_slice() else {
+        return Err(CoreError::Internal(
+            "an image is one stored file".to_owned(),
+        ));
+    };
+    let file_id = file_id.clone();
+    let keep = file_id == manifest.thumb_id || file_id == manifest.preview_id;
+    let stored = match Stored::of(manifest) {
+        Stored::Encrypted if keep => Stored::Picture,
+        other => other,
+    };
+    Ok((selection, file_id, stored, keep))
+}
+
+/// One v2 read (K4.3): the whole part in one download, or its header (kept)
+/// and the blocks wanted in ranged requests at once. Only checked plaintext
+/// leaves: the commitment before any block, every block on its own.
+async fn read_v2(
+    telegram: &Telegram,
+    object_keys: &Mutex<HashMap<String, Arc<ObjectKey>>>,
+    headers: &Mutex<HashMap<String, Vec<u8>>>,
+    read: reader::V2Read,
+) -> Result<Bytes, CoreError> {
+    let key = lock(object_keys)
+        .get(&read.asset_id)
+        .cloned()
+        .ok_or_else(|| CoreError::Internal("a v2 read without its key".to_owned()))?;
+    let stored_len = crate::v2::sealed_len(read.len)
+        .ok_or_else(|| CoreError::Corrupt("a v2 part over the part size".to_owned()))?;
+    if read.is_whole() {
+        let stored = telegram.download(&read.file_id).await?;
+        return tokio::task::spawn_blocking(move || {
+            let ctx = read.context();
+            crate::v2::open_part(&key, &ctx, stored, read.len)
+        })
+        .await
+        .map_err(|_| CoreError::Internal("decryption stopped".to_owned()))?
+        .map(Bytes::from)
+        .map_err(CoreError::from);
+    }
+    let first = crate::v2::block_range_of(read.len, read.first);
+    let last = crate::v2::block_range_of(read.len, read.last);
+    let known = lock(headers).get(&read.file_id).cloned();
+    let header_len = crate::v2::HEADER_LEN as u64;
+    let (header, blocks) = tokio::join!(
+        async {
+            match known {
+                Some(h) => Ok(h),
+                None => {
+                    telegram
+                        .download_range(&read.file_id, 0, header_len - 1, stored_len)
+                        .await
+                }
+            }
+        },
+        telegram.download_range(&read.file_id, first.start, last.end - 1, stored_len)
+    );
+    let (header, blocks) = (header?, blocks?);
+    let file_id = read.file_id.clone();
+    tokio::task::spawn_blocking(move || {
+        let ctx = read.context();
+        let opened = crate::v2::Opened::open(&header, &key, &ctx, read.len)?;
+        let mut blocks = blocks;
+        let mut plain = Vec::with_capacity(blocks.len());
+        let mut at = 0usize;
+        for i in read.first..=read.last {
+            let r = opened.block_range(i);
+            let n = usize::try_from(r.end - r.start).unwrap_or(usize::MAX);
+            let block = blocks
+                .get_mut(at..at.saturating_add(n))
+                .ok_or(crate::v2::V2Error::Block(i))?;
+            let got = opened.block(i, block)?;
+            plain.extend_from_slice(block.get(..got).unwrap_or_default());
+            at += n;
+        }
+        Ok::<_, crate::v2::V2Error>((plain, header))
+    })
+    .await
+    .map_err(|_| CoreError::Internal("decryption stopped".to_owned()))?
+    .map_err(CoreError::from)
+    .map(|(plain, header)| {
+        let mut headers = lock(headers);
+        if headers.len() >= HEADERS_MAX {
+            headers.clear();
+        }
+        headers.insert(file_id, header);
+        Bytes::from(plain)
+    })
+}
+
+/// The key store's one slot for a kept master: one account is signed in at a
+/// time, so a sign-out erases it whatever is loaded. Its value is the
+/// account's tag, then the key.
+const MASTER_SLOT: &str = "master";
+
+/// Names an account (worker and user) without saying which.
+fn account_tag(session: &Session) -> [u8; 8] {
+    let id = <sha2::Sha256 as sha2::Digest>::digest(format!(
+        "{}\n{}",
+        session.worker_url, session.user_id
+    ));
+    let mut tag = [0u8; 8];
+    tag.copy_from_slice(id.get(..8).unwrap_or(&[0; 8]));
+    tag
+}
+
+/// Where a v2 picture is kept on disk: its own namespace beside v1's.
+/// Named by the photo too: a manifest for another photo naming the same file
+/// never gets this one's picture without its own key (Gate 3).
+fn v2_cache_name(session: &Session, asset_id: &str, file_id: &str) -> String {
+    format!(
+        "{}\n{}\nv2:{asset_id}:{file_id}",
+        session.user_id, session.worker_url
+    )
+}
+
 fn cache_name(session: &Session, file_id: &str, stored: Stored) -> String {
     format!(
         "{}\n{}\n{}",
@@ -1070,6 +1746,206 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(read_all(&mut reader).await.unwrap(), b"\x07\x07\x07012");
+    }
+
+    /// A file server that answers `Range` as Telegram does (`206` with `Content-Range`).
+    struct Ranged(Vec<u8>);
+
+    impl wiremock::Respond for Ranged {
+        fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let len = self.0.len();
+            let spec = request
+                .headers
+                .get("range")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("bytes="));
+            let Some((a, b)) = spec.and_then(|s| s.split_once('-')) else {
+                return wiremock::ResponseTemplate::new(200).set_body_bytes(self.0.clone());
+            };
+            let (a, b): (usize, usize) = (a.parse().unwrap(), b.parse().unwrap());
+            wiremock::ResponseTemplate::new(206)
+                .insert_header("content-range", format!("bytes {a}-{b}/{len}"))
+                .set_body_bytes(self.0[a..=b].to_vec())
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::cast_possible_truncation)] // test sizes are small
+    async fn a_v2_original_is_read_in_chunks_across_blocks_and_parts() {
+        use wiremock::matchers::{path, query_param};
+        use wiremock::{Mock, ResponseTemplate};
+        let (master, kdf, blob) = crate::keys::test_library(PASSWORD);
+        let (key, object_key) = crate::keys::new_object_key(&master, "a1").unwrap();
+        let size = PART_SIZE + 1000;
+        let plain: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+        let sealed: Vec<Vec<u8>> = plain
+            .chunks(PART_SIZE as usize)
+            .enumerate()
+            .map(|(i, chunk)| {
+                let ctx = crate::v2::Context {
+                    object_id: "a1",
+                    role: crate::v2::Role::Original,
+                    tier: 0,
+                    part: i as u32,
+                    parts: 2,
+                };
+                crate::v2::seal_part(&key, &ctx, chunk).unwrap()
+            })
+            .collect();
+        let manifest = photo(serde_json::json!({
+            "fileSize": size, "mimeType": "video/mp4",
+            "chunks": [{"index": 0, "file_id": "p0"}, {"index": 1, "file_id": "p1"}],
+            "encryptionVersion": 2, "keySource": "wrapped", "objectKey": object_key,
+        }));
+        let (server, core, _dir) = library(manifest, true, vec![], 1).await;
+        Mock::given(path("/api/v2/library"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"kdf": kdf, "masterKeyWrap": blob})),
+            )
+            .mount(&server)
+            .await;
+        for (id, bytes) in [("p0", &sealed[0]), ("p1", &sealed[1])] {
+            Mock::given(path("/bot1:A/getFile"))
+                .and(query_param("file_id", id))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"ok": true, "result": {"file_path": format!("p/{id}")}}),
+                ))
+                .mount(&server)
+                .await;
+            Mock::given(path(format!("/file/bot1:A/p/{id}")))
+                .respond_with(Ranged(bytes.clone()))
+                .mount(&server)
+                .await;
+        }
+        let layout = core.layout("a1", Rendition::Original).await.unwrap();
+        assert_eq!((layout.size, layout.parts), (size, 2));
+        let read = |start: u64, end: u64| {
+            let core = &core;
+            async move {
+                let RangePlan::Partial(slices) = plan_range(size, start, end) else {
+                    panic!("no range")
+                };
+                let mut reader = core
+                    .range("a1", Rendition::Original, size, slices, Class::Opened)
+                    .await
+                    .unwrap();
+                read_all(&mut reader).await.unwrap()
+            }
+        };
+        let mib = 1024 * 1024;
+        for (start, end) in [
+            (0, 1),
+            (mib - 10, mib + 10),           // across a chunk
+            (65_530, 65_545),               // across a block inside a chunk
+            (PART_SIZE - 5, PART_SIZE + 5), // across the parts
+            (size - 100, size - 1),         // the end
+            (0, size - 1),                  // the whole file
+        ] {
+            let got = read(start, end).await;
+            assert!(
+                got == plain[start as usize..=end as usize],
+                "{start}..={end}"
+            );
+        }
+        // a chunk already read is not downloaded again
+        async fn downloads(server: &wiremock::MockServer) -> usize {
+            let requests = server.received_requests().await.unwrap();
+            requests
+                .iter()
+                .filter(|r| r.url.path().starts_with("/file/"))
+                .count()
+        }
+        let before = downloads(&server).await;
+        assert_eq!(
+            read(size - 50, size - 1).await,
+            plain[(size - 50) as usize..]
+        );
+        assert_eq!(downloads(&server).await, before);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::cast_possible_truncation)] // test sizes are small
+    async fn opening_a_v2_video_fetches_its_start_and_its_moov_at_once() {
+        use wiremock::matchers::{path, query_param};
+        use wiremock::{Mock, ResponseTemplate};
+        let (master, kdf, blob) = crate::keys::test_library(PASSWORD);
+        let (key, object_key) = crate::keys::new_object_key(&master, "a1").unwrap();
+        let size: u64 = 3 * 1024 * 1024 + 200;
+        let plain: Vec<u8> = (0..size).map(|i| (i % 249) as u8).collect();
+        let ctx = crate::v2::Context {
+            object_id: "a1",
+            role: crate::v2::Role::Original,
+            tier: 0,
+            part: 0,
+            parts: 1,
+        };
+        let sealed = crate::v2::seal_part(&key, &ctx, &plain).unwrap();
+        let moov = (size - 50_000, 50_000);
+        let manifest = photo(serde_json::json!({
+            "fileSize": size, "mimeType": "video/mp4", "originalId": "v0",
+            "chunks": [{"index": 0, "file_id": "v0"}],
+            "encryptionVersion": 2, "keySource": "wrapped", "objectKey": object_key,
+            "moovOffset": moov.0, "moovLength": moov.1,
+        }));
+        let (server, core, _dir) = library(manifest, true, vec![], 1).await;
+        Mock::given(path("/api/v2/library"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"kdf": kdf, "masterKeyWrap": blob})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(path("/bot1:A/getFile"))
+            .and(query_param("file_id", "v0"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"ok": true, "result": {"file_path": "p/v0"}}),
+                ),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(path("/file/bot1:A/p/v0"))
+            .respond_with(Ranged(sealed))
+            .mount(&server)
+            .await;
+        async fn downloads(server: &wiremock::MockServer) -> usize {
+            let requests = server.received_requests().await.unwrap();
+            requests
+                .iter()
+                .filter(|r| r.url.path().starts_with("/file/"))
+                .count()
+        }
+        core.layout("a1", Rendition::Original).await.unwrap();
+        // the first chunk and moov's two (it spans the 3 MiB line): wait until they are all in
+        // (the scheduler queues some of them behind the others: settled means unchanged for 0.5 s)
+        let (mut fetched, mut still) = (0, 0);
+        for _ in 0..200 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let now = downloads(&server).await;
+            still = if now == fetched { still + 1 } else { 0 };
+            fetched = now;
+            if still >= 10 && now >= 3 {
+                break;
+            }
+        }
+        assert!(fetched >= 3, "{fetched}");
+        for (start, end) in [(0, 1), (moov.0, size - 1)] {
+            let RangePlan::Partial(slices) = plan_range(size, start, end) else {
+                panic!("no range")
+            };
+            let mut reader = core
+                .range("a1", Rendition::Original, size, slices, Class::Opened)
+                .await
+                .unwrap();
+            let got = read_all(&mut reader).await.unwrap();
+            assert!(got == plain[start as usize..=end as usize]);
+        }
+        assert_eq!(
+            downloads(&server).await,
+            fetched,
+            "both came from what was fetched ahead"
+        );
     }
 
     #[tokio::test]
@@ -1369,6 +2245,312 @@ pub(crate) mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, CoreError::NotProvisioned), "{err}");
+    }
+
+    #[tokio::test]
+    async fn the_paths_around_a_thumbnail_on_screen_are_fetched_ahead() {
+        use wiremock::matchers::{path, query_param};
+        use wiremock::{Mock, ResponseTemplate};
+        let thumb = photo(serde_json::json!({"thumbId": "t"}));
+        let (server, core, _dir) = library(thumb, true, vec![("t", sealed(b"jpeg"), 1)], 1).await;
+        // the timeline: a0 a1 a2 a3, plus a hidden one; each with a stored manifest
+        let index = core.index().unwrap();
+        let month = "2026-08-01T00:00:00.000Z";
+        index
+            .set_months(&[Month {
+                bucket: month.into(),
+                count: 5,
+            }])
+            .unwrap();
+        let row = |id: &str| Row {
+            id: id.into(),
+            is_image: true,
+            file_created_at: "x".into(),
+            ..Row::default()
+        };
+        let hidden = Row {
+            visibility: Some("archive".into()),
+            ..row("h")
+        };
+        index
+            .replace_month(month, &[row("a0"), row("a1"), row("a2"), row("a3"), hidden])
+            .unwrap();
+        let now = crate::env::now_unix();
+        for (id, thumb) in [("a0", "t0"), ("a2", "t2"), ("a3", "t3"), ("h", "th")] {
+            let m = photo(serde_json::json!({ "thumbId": thumb }));
+            index.set_manifest(id, &m.to_string(), now).unwrap();
+        }
+        // a3's thumbnail is already on the phone
+        let session = core.worker().unwrap().session().clone();
+        core.media.put(
+            &cache_name(&session, "t3", Stored::Picture),
+            b"kept",
+            core.media.generation(),
+        );
+        for (file_id, calls) in [("t0", 1), ("t2", 1), ("t3", 0), ("th", 0)] {
+            Mock::given(path("/bot1:A/getFile"))
+                .and(query_param("file_id", file_id))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"ok": true, "result": {"file_path": format!("p/{file_id}")}}),
+                ))
+                .expect(calls)
+                .mount(&server)
+                .await;
+        }
+        // the first read makes the Telegram client; the next ones warm what is around them
+        for _ in 0..3 {
+            core.image("a1", Rendition::Thumbnail, Class::Visible)
+                .await
+                .unwrap();
+        }
+        // a background read warms nothing
+        core.image("a1", Rendition::Thumbnail, Class::Background)
+            .await
+            .unwrap();
+        async fn asked(server: &wiremock::MockServer) -> usize {
+            let requests = server.received_requests().await.unwrap();
+            requests
+                .iter()
+                .filter(|r| r.url.path() == "/bot1:A/getFile" && r.url.query() != Some("file_id=t"))
+                .count()
+        }
+        for _ in 0..100 {
+            if asked(&server).await >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            asked(&server).await,
+            2,
+            "t0 and t2 once each; never t3 (on disk) or th (hidden)"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_v2_preview_is_opened_with_its_photo_key_and_kept() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, ResponseTemplate};
+        let (master, kdf, blob) = crate::keys::test_library(PASSWORD);
+        let (key, object_key) = crate::keys::new_object_key(&master, "a1").unwrap();
+        let jpeg = b"\xff\xd8 a preview".to_vec();
+        let ctx = crate::v2::Context {
+            object_id: "a1",
+            role: crate::v2::Role::Preview,
+            tier: 0,
+            part: 0,
+            parts: 1,
+        };
+        let sealed = crate::v2::seal_part(&key, &ctx, &jpeg).unwrap();
+        let manifest = photo(serde_json::json!({
+            "previewId": "pv", "previewSize": jpeg.len(), "encryptionVersion": 2,
+            "keySource": "wrapped", "objectKey": object_key,
+        }));
+        let (server, core, _dir) = library(manifest, true, vec![("pv", sealed, 1)], 1).await;
+        Mock::given(path("/api/v2/library"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"kdf": kdf, "masterKeyWrap": blob})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        for _ in 0..2 {
+            let image = core
+                .image("a1", Rendition::Preview, Class::Opened)
+                .await
+                .unwrap();
+            assert_eq!(
+                &image.bytes[..],
+                &jpeg[..],
+                "downloaded once, then from disk"
+            );
+        }
+        // its thumbnail is its preview until packs exist (K5)
+        let thumb = core
+            .image("a1", Rendition::Thumbnail, Class::Visible)
+            .await
+            .unwrap();
+        assert_eq!(&thumb.bytes[..], &jpeg[..]);
+        // a v2 photo plays from the core; deleting it leaves nothing readable on the phone (D36)
+        assert!(core.video_from_core("a1"));
+        let session = core.worker().unwrap().session().clone();
+        assert!(core.media.contains(&v2_cache_name(&session, "a1", "pv")));
+        core.asset_removed("a1").unwrap();
+        assert!(!core.media.contains(&v2_cache_name(&session, "a1", "pv")));
+        let keys = core
+            .account
+            .read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .object_keys
+            .clone();
+        assert!(!lock(&keys).contains_key("a1"));
+        assert!(!core.video_from_core("a1"));
+    }
+
+    #[tokio::test]
+    async fn a_deleted_v1_photo_leaves_no_picture_on_disk_and_its_video_stays_on_the_worker() {
+        let thumb = photo(serde_json::json!({"thumbId": "t"}));
+        let (_server, core, _dir) = library(thumb, true, vec![("t", sealed(b"jpeg"), 1)], 1).await;
+        core.image("a1", Rendition::Thumbnail, Class::Visible)
+            .await
+            .unwrap();
+        let session = core.worker().unwrap().session().clone();
+        let name = cache_name(&session, "t", Stored::Picture);
+        assert!(core.media.contains(&name));
+        assert!(
+            !core.video_from_core("a1"),
+            "v1 video stays on the worker (D38)"
+        );
+        core.asset_removed("a1").unwrap();
+        assert!(!core.media.contains(&name));
+    }
+
+    /// The app's Keychain, in memory.
+    #[derive(Default)]
+    struct Kept(Mutex<HashMap<String, Vec<u8>>>);
+
+    impl KeyStore for Kept {
+        fn get(&self, name: &str) -> Option<Vec<u8>> {
+            lock(&self.0).get(name).cloned()
+        }
+        fn set(&self, name: &str, value: Option<&[u8]>) {
+            match value {
+                Some(v) => lock(&self.0).insert(name.to_owned(), v.to_vec()),
+                None => lock(&self.0).remove(name),
+            };
+        }
+    }
+
+    #[tokio::test]
+    async fn the_master_is_opened_once_per_device_and_kept_until_sign_out() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, ResponseTemplate};
+        let (master, kdf, blob) = crate::keys::test_library(PASSWORD);
+        let (key, object_key) = crate::keys::new_object_key(&master, "a1").unwrap();
+        let jpeg = b"\xff\xd8 kept".to_vec();
+        let ctx = crate::v2::Context {
+            object_id: "a1",
+            role: crate::v2::Role::Preview,
+            tier: 0,
+            part: 0,
+            parts: 1,
+        };
+        let sealed = crate::v2::seal_part(&key, &ctx, &jpeg).unwrap();
+        let manifest = photo(serde_json::json!({
+            "previewId": "pv", "previewSize": jpeg.len(), "encryptionVersion": 2,
+            "keySource": "wrapped", "objectKey": object_key,
+        }));
+        let (server, core, dir) = library(manifest, true, vec![("pv", sealed, 1)], 1).await;
+        Mock::given(path("/api/v2/library"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"kdf": kdf, "masterKeyWrap": blob})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let kept = Arc::new(Kept::default());
+        core.set_key_store(kept.clone());
+        core.image("a1", Rendition::Preview, Class::Opened)
+            .await
+            .unwrap();
+        assert_eq!(lock(&kept.0).len(), 1, "kept after the KDF");
+        // the next launch: no KDF, no library call (the mock expects one in all)
+        let session = core.worker().unwrap().session().clone();
+        let session_again = session.clone();
+        drop(core);
+        let mut config = config_in(&dir);
+        config.telegram_api = server.uri();
+        let core = Core::start(config).unwrap();
+        core.set_key_store(kept.clone());
+        core.restore(session).unwrap();
+        let reopened = core.master().await.unwrap();
+        assert_eq!(reopened.bytes(), master.bytes(), "the kept master");
+        core.sign_out().unwrap();
+        assert!(lock(&kept.0).is_empty(), "signing out erases it");
+        // also with no account loaded, and a key kept for another account is never used and goes
+        kept.set(MASTER_SLOT, Some(&[7u8; 40]));
+        core.sign_out().unwrap();
+        assert!(lock(&kept.0).is_empty(), "signed out with nothing loaded");
+        kept.set(MASTER_SLOT, Some(&[7u8; 40]));
+        core.restore(session_again).unwrap();
+        assert!(
+            lock(&kept.0).is_empty(),
+            "another account's key went at restore"
+        );
+    }
+
+    #[tokio::test]
+    async fn one_photo_key_of_another_master_keeps_a_good_kept_master() {
+        use wiremock::matchers::path;
+        use wiremock::{Mock, ResponseTemplate};
+        let (master, kdf, blob) = crate::keys::test_library(PASSWORD);
+        let (other, ..) = crate::keys::test_library(PASSWORD);
+        // a photo key wrapped by another master (damage, or a worker's trick); the row still names ours
+        let (_, object_key) = crate::keys::new_object_key(&other, "a1").unwrap();
+        let manifest = photo(serde_json::json!({
+            "previewId": "pv", "previewSize": 3, "encryptionVersion": 2,
+            "keySource": "wrapped", "objectKey": object_key,
+        }));
+        let (server, core, _dir) = library(manifest, true, vec![("pv", vec![0; 108], 0)], 1).await;
+        Mock::given(path("/api/v2/library"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"kdf": kdf, "masterKeyWrap": blob})),
+            )
+            .expect(1) // only the check, no open: the master is kept
+            .mount(&server)
+            .await;
+        let kept = Arc::new(Kept::default());
+        let tag = account_tag(core.worker().unwrap().session());
+        kept.set(MASTER_SLOT, Some(&[&tag[..], master.bytes()].concat()));
+        core.set_key_store(kept.clone());
+        let err = core
+            .image("a1", Rendition::Preview, Class::Opened)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Corrupt(_)), "{err}");
+        assert_eq!(lock(&kept.0).len(), 1, "the kept master stays");
+        // and a v2 video keeps playing from the core however old its stored manifest
+        core.index()
+            .unwrap()
+            .set_manifest(
+                "v9",
+                &photo(serde_json::json!({"encryptionVersion": 2})).to_string(),
+                1,
+            )
+            .unwrap();
+        assert!(core.video_from_core("v9"));
+    }
+
+    #[tokio::test]
+    async fn a_v2_photo_in_a_library_without_a_master_is_damage_never_a_new_master() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (master, ..) = crate::keys::test_library(PASSWORD);
+        let (_, object_key) = crate::keys::new_object_key(&master, "a1").unwrap();
+        let manifest = photo(serde_json::json!({
+            "previewId": "pv", "previewSize": 3, "encryptionVersion": 2,
+            "keySource": "wrapped", "objectKey": object_key,
+        }));
+        let (server, core, _dir) = library(manifest, true, vec![("pv", vec![0; 108], 0)], 1).await;
+        Mock::given(path("/api/v2/library"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let err = core
+            .image("a1", Rendition::Preview, Class::Opened)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, CoreError::Corrupt(_)), "{err}");
     }
 
     #[tokio::test]

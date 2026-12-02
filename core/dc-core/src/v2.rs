@@ -126,6 +126,10 @@ pub fn block_span(part_len: u64, start: u64, end_inclusive: u64) -> Option<Block
 }
 
 /// Stored bytes of block `i` (plaintext and tag) inside a part of `part_len` bytes.
+pub fn block_range_of(part_len: u64, i: u64) -> Range<u64> {
+    block_range(part_len, i)
+}
+
 fn block_range(part_len: u64, i: u64) -> Range<u64> {
     // saturating: an index past the part (refused by callers) never wraps around
     let start = (HEADER_LEN as u64).saturating_add(i.saturating_mul(BLOCK + TAG_LEN));
