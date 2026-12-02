@@ -346,33 +346,56 @@ impl Index {
         manifest: &AssetManifest,
         now_unix: u64,
     ) -> Result<(), CoreError> {
-        let json = serde_json::to_string(manifest)
-            .map_err(|e| CoreError::Internal(format!("manifest: {e}")))?;
-        if json.len() > crate::worker::MANIFEST_CAP {
-            return Ok(()); // never kept: asked for again when shown, under the single route's cap
-        }
-        let life = if manifest.thumb_id.is_empty() {
-            THUMBLESS_KEEP_SECS
-        } else if manifest.mime_type.starts_with("video/") {
-            VIDEO_KEEP_SECS
-        } else {
-            MANIFEST_KEEP_SECS
-        };
-        self.set_manifest(
-            id,
-            &json,
-            now_unix.saturating_sub(MANIFEST_KEEP_SECS - life),
-        )
+        self.keep_manifests(&[(id, manifest)], &[], now_unix)
     }
 
     /// The bulk route did not return this id: an empty mark for `MISSING_KEEP_SECS`, so it is not asked for on every
     /// sync (opening it still asks the single route: an empty mark is no manifest).
     pub fn keep_missing(&self, id: &str, now_unix: u64) -> Result<(), CoreError> {
-        self.set_manifest(
-            id,
-            "",
-            now_unix.saturating_sub(MANIFEST_KEEP_SECS - MISSING_KEEP_SECS),
-        )
+        self.keep_manifests(&[], &[id], now_unix)
+    }
+
+    /// `keep_manifest` and `keep_missing` for one answer of the bulk route, in one transaction: a commit per asset
+    /// held the index through a whole first sync, and the launch's reads waited behind it (K2 Gate 2, 50,000 items).
+    pub fn keep_manifests(
+        &self,
+        found: &[(&str, &AssetManifest)],
+        missing: &[&str],
+        now_unix: u64,
+    ) -> Result<(), CoreError> {
+        let missing_at = now_unix.saturating_sub(MANIFEST_KEEP_SECS - MISSING_KEEP_SECS);
+        // serialised before the lock, so the UI's reads wait only for the inserts
+        let mut rows = Vec::with_capacity(found.len() + missing.len());
+        for (id, manifest) in found {
+            let json = serde_json::to_string(manifest)
+                .map_err(|e| CoreError::Internal(format!("manifest: {e}")))?;
+            if json.len() > crate::worker::MANIFEST_CAP {
+                // never kept (opening it asks the single route), but marked so the bulk step waits a day for it
+                rows.push((*id, String::new(), missing_at));
+                continue;
+            }
+            let life = if manifest.thumb_id.is_empty() {
+                THUMBLESS_KEEP_SECS
+            } else if manifest.mime_type.starts_with("video/") {
+                VIDEO_KEEP_SECS
+            } else {
+                MANIFEST_KEEP_SECS
+            };
+            rows.push((
+                *id,
+                json,
+                now_unix.saturating_sub(MANIFEST_KEEP_SECS - life),
+            ));
+        }
+        rows.extend(missing.iter().map(|id| (*id, String::new(), missing_at)));
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(failed)?;
+        for (id, json, at) in &rows {
+            put_manifest(&tx, id, json, *at)?;
+        }
+        tx.commit().map_err(failed)
     }
 
     /// The assets with no manifest fetched at or after `fresh_since`, newest month first.
@@ -401,15 +424,18 @@ impl Index {
     }
 
     pub fn set_manifest(&self, id: &str, json: &str, fetched_at: u64) -> Result<(), CoreError> {
-        self.conn()
-            .execute(
-                "INSERT INTO manifests (id, json, fetched_at) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(id) DO UPDATE SET json = excluded.json, fetched_at = excluded.fetched_at",
-                params![id, json, i64::try_from(fetched_at).unwrap_or(i64::MAX)],
-            )
-            .map(|_| ())
-            .map_err(failed)
+        put_manifest(&self.conn(), id, json, fetched_at)
     }
+}
+
+fn put_manifest(conn: &Connection, id: &str, json: &str, fetched_at: u64) -> Result<(), CoreError> {
+    conn.execute(
+        "INSERT INTO manifests (id, json, fetched_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(id) DO UPDATE SET json = excluded.json, fetched_at = excluded.fetched_at",
+        params![id, json, i64::try_from(fetched_at).unwrap_or(i64::MAX)],
+    )
+    .map(|_| ())
+    .map_err(failed)
 }
 
 #[cfg(test)]
@@ -763,10 +789,24 @@ mod tests {
         let now = 2_000_000_000;
         let video: AssetManifest =
             serde_json::from_str(r#"{"thumbId":"t","mimeType":"video/quicktime"}"#).unwrap();
-        index.keep_manifest("v", &video, now).unwrap();
-        index.keep_missing("m", now).unwrap();
+        // under the bulk route's cap as sent, over it once the defaults are written back
+        let big = AssetManifest {
+            thumb_id: "x".repeat(crate::worker::MANIFEST_CAP),
+            ..serde_json::from_str("{}").unwrap()
+        };
+        let photo: AssetManifest = serde_json::from_str(r#"{"thumbId":"t"}"#).unwrap();
+        // one bulk answer: every rule in one transaction
+        index
+            .keep_manifests(&[("big", &big), ("v", &video), ("p", &photo)], &["m"], now)
+            .unwrap();
         let fresh_at = |t: u64| t.saturating_sub(MANIFEST_KEEP_SECS);
-        for id in ["v", "m"] {
+        assert!(
+            index
+                .manifest("p", fresh_at(now + 29 * 24 * 3600))
+                .unwrap()
+                .is_some()
+        );
+        for id in ["v", "m", "big"] {
             assert!(
                 index
                     .manifest(id, fresh_at(now + 23 * 3600))
@@ -782,11 +822,13 @@ mod tests {
                 "{id}"
             );
         }
-        assert_eq!(
-            index.manifest("m", 0).unwrap().as_deref(),
-            Some(""),
-            "an empty mark, never a manifest"
-        );
+        for id in ["m", "big"] {
+            assert_eq!(
+                index.manifest(id, 0).unwrap().as_deref(),
+                Some(""),
+                "an empty mark, never a manifest"
+            );
+        }
     }
 
     #[test]

@@ -246,7 +246,30 @@ enum DateParsing {
         var str = s
         if let z = str.firstIndex(where: { $0 == "Z" || $0 == "+" }) { str = String(str[..<z]) }
         if let dot = str.firstIndex(of: ".") { str = String(str[..<dot]) }
-        return isoWall.date(from: str)
+        return fastWall(str) ?? isoWall.date(from: str)
+    }
+
+    /// "yyyy-MM-ddTHH:mm:ss" read by hand: the shared formatter is slow and locks, so months read in parallel queued
+    /// on it (6 s for 50,000 items, K2 Gate 2). Anything else, and years before 1600 (Julian dates), go to the formatter.
+    static func fastWall(_ s: String) -> Date? {
+        let b = Array(s.utf8)
+        guard b.count == 19, b[4] == 45, b[7] == 45, b[10] == 84, b[13] == 58, b[16] == 58 else { return nil }
+        func num(_ from: Int, _ len: Int) -> Int? {
+            var n = 0
+            for c in b[from..<from + len] { guard c >= 48, c <= 57 else { return nil }; n = n * 10 + Int(c - 48) }
+            return n
+        }
+        guard let y = num(0, 4), let m = num(5, 2), let d = num(8, 2), let h = num(11, 2), let mi = num(14, 2),
+              let sec = num(17, 2), y >= 1600, (1...12).contains(m), h < 24, mi < 60, sec < 60 else { return nil }
+        let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)
+        let monthDays = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m - 1]
+        guard (1...monthDays).contains(d) else { return nil }
+        // days since 1970-01-01 (H. Hinnant's days_from_civil; y >= 1600, so no negative eras)
+        let yy = m <= 2 ? y - 1 : y
+        let era = yy / 400, yoe = yy - era * 400
+        let doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1
+        let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+        return Date(timeIntervalSince1970: TimeInterval(days * 86_400 + h * 3600 + mi * 60 + sec))
     }
 
     static func day(_ s: String) -> Date? {

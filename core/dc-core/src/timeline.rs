@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::CoreError;
 use crate::index::{Index, Month, Row};
-use crate::worker::Worker;
+use crate::worker::{AssetManifest, Worker};
 
 /// When the last sync fetched every month (UTC seconds), in the index's meta table.
 const FULL_SYNC: &str = "fullSyncAt";
@@ -123,14 +123,15 @@ pub async fn fetch_manifests(
             Err(CoreError::NotFound) => return Ok(()),
             other => other?,
         };
-        let mut returned = std::collections::HashSet::new();
-        for (id, manifest) in manifests {
-            index.keep_manifest(&id, &manifest, now_unix)?;
-            returned.insert(id);
-        }
-        for id in ids.iter().filter(|id| !returned.contains(*id)) {
-            index.keep_missing(id, now_unix)?;
-        }
+        let found: Vec<(&str, &AssetManifest)> =
+            manifests.iter().map(|(id, m)| (id.as_str(), m)).collect();
+        let returned: std::collections::HashSet<&str> = found.iter().map(|(id, _)| *id).collect();
+        let left_out: Vec<&str> = ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !returned.contains(id))
+            .collect();
+        index.keep_manifests(&found, &left_out, now_unix)?;
     }
     Ok(())
 }
