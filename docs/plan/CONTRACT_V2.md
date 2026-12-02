@@ -390,3 +390,27 @@ will carry `encryptionVersion`, `keySource`, `objectKey`, `previewSize`,
   is decided (D41, 2026-12-02).** The master is wrapped by a KEK from the
   `zke-config` password; no worker secret; a private-password library later.
   WORKER_V2 §7 can be marked resolved on main.
+
+**Linux, 2026-12-03: R9 passed Gate 3** (two reviews: one HIGH and two
+MEDIUM, fixed; 486 tests). What the core's `/changes` client must handle:
+1. **`localDateTime` has no zone** (`2026-01-01T05:00:00.000`), with
+   `timeZone` beside it (e.g. `UTC+5`). Both are null without a
+   `dateTimeOriginal`; then the client falls back to `takenAt`. (The app's
+   wall-clock parser already reads this form.)
+2. **Memberships can come before their album, or for a photo sent as
+   deleted** (phase A does not join them). The index stores them without
+   foreign keys and resolves them when read.
+3. **`reset` also comes after the worker repairs a broken log** (a new
+   epoch). A release that only adds columns keeps the epoch.
+4. **The cursor stays opaque** (it now also carries a random tag).
+   - Pages end at 500 rows or 256 KB.
+   - An R9 worker after a rollback skips unknown log kinds.
+
+**For dc-sim:**
+- asset reads name their columns;
+- asset reads use `id IN (SELECT id FROM changes WHERE kind = 'asset' AND rev
+  > ? AND rev <= ?)`;
+- the log query filters `kind IN ('asset','album','member')`;
+- trigger rows insert `tag = abs(random() % 1000000007)`.
+
+All of it is in `src/changes.ts` once pushed.
