@@ -12,6 +12,31 @@ struct TimeBucket: Decodable, Hashable, Identifiable, Sendable {
 }
 
 /// Spaltenformat von GET /timeline/bucket: jedes Feld ist ein Array, Index i = Asset i.
+/// A video's length in ms. The worker sends a number, but older rows still carry Immich's "H:MM:SS.mmm" text: a
+/// strict `[Int?]` let one such row blank its whole month (2026-11-26: 14 rows hid 880 photos on the test account).
+/// Parses "0:00:05.500" and "5000"; other text is nil.
+struct Millis: Decodable {
+    let value: Int?
+    init(_ value: Int?) { self.value = value }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if c.decodeNil() { value = nil }
+        else if let i = try? c.decode(Int.self) { value = i }
+        else if let x = try? c.decode(Double.self) { value = Self.whole(x) }
+        else if let s = try? c.decode(String.self) { value = Self.parse(s) }
+        else { value = nil }
+    }
+    static func parse(_ s: String) -> Int? {
+        guard !s.contains("-") else { return nil }
+        let parts = s.split(separator: ":", omittingEmptySubsequences: false)
+        if parts.count == 1 { return Int(s) }
+        let nums = parts.compactMap { Double($0) }
+        guard nums.count == parts.count else { return nil }
+        return whole(nums.reduce(0) { $0 * 60 + $1 } * 1000)
+    }
+    private static func whole(_ x: Double) -> Int? { x.isFinite && abs(x) < 1e15 ? Int(x) : nil }
+}
+
 struct BucketColumns: Decodable {
     let id: [String]
     let isImage: [Bool]
@@ -19,16 +44,23 @@ struct BucketColumns: Decodable {
     let fileCreatedAt: [String]          // UTC, ohne "Z"
     let localOffsetHours: [Double?]?     // + Offset = Ortszeit der Aufnahme
     let ratio: [Double?]
-    let duration: [Int?]?                // Millisekunden, nur Videos
+    let duration: [Millis]?              // Millisekunden, nur Videos
     let livePhotoVideoId: [String?]
     let city: [String?]?
     let country: [String?]?
     let thumbhash: [String?]?
     let createdAt: [String]?             // Upload-Zeitpunkt (für „Nach zuletzt hinzugefügt“)
     let ownerId: [String]?
+    let visibility: [String?]?           // "timeline" | "archive" (Ausgeblendet) | …
 
-    func assets() -> [Asset] {
-        id.indices.map { i in
+    /// nil when a column's length differs from `id`'s (a worker bug must not crash the app on every launch).
+    func assets() -> [Asset]? {
+        let n = id.count
+        let required: [Int] = [isImage.count, isFavorite.count, fileCreatedAt.count, ratio.count, livePhotoVideoId.count]
+        let optional: [Int?] = [localOffsetHours?.count, duration?.count, city?.count, country?.count,
+                                thumbhash?.count, createdAt?.count, ownerId?.count, visibility?.count]
+        guard required.allSatisfy({ $0 == n }), optional.allSatisfy({ $0 == nil || $0 == n }) else { return nil }
+        return id.indices.map { i in
             ImageCache.shared.setHash(id[i], thumbhash?[i] ?? nil, video: !isImage[i])
             let utc = DateParsing.wallClock(fileCreatedAt[i]) ?? .distantPast
             let offset = (localOffsetHours?[i] ?? nil) ?? 0
@@ -37,12 +69,13 @@ struct BucketColumns: Decodable {
                   isFavorite: isFavorite[i],
                   date: utc.addingTimeInterval(offset * 3600),
                   ratio: ratio[i] ?? 1,
-                  durationMs: duration?[i] ?? nil,
+                  durationMs: duration?[i].value,
                   livePhotoVideoId: livePhotoVideoId[i],
                   city: city?[i] ?? nil,
                   country: country?[i] ?? nil,
                   addedAt: createdAt.flatMap { DateParsing.wallClock($0[i]) },
-                  ownerId: ownerId?[i])
+                  ownerId: ownerId?[i],
+                  isHidden: (visibility?[i] ?? nil).map { $0 != "timeline" } ?? false)
         }
     }
 }
@@ -92,7 +125,7 @@ struct AssetDTO: Decodable {
     let isFavorite: Bool
     let localDateTime: String?       // Ortszeit der Aufnahme (mit falschem "Z")
     let fileCreatedAt: String
-    let duration: Int?               // Millisekunden (v3), null bei Fotos
+    let duration: Millis?               // Millisekunden (v3), null bei Fotos
     let livePhotoVideoId: String?
     let originalFileName: String?
     let originalMimeType: String?
@@ -107,7 +140,6 @@ struct AssetDTO: Decodable {
     let stack: StackDTO?
     let visibility: String?          // timeline | hidden | archive | locked
     let isTrashed: Bool?
-    let people: [PersonDTO]?         // erkannte Personen auf dem Foto (GET /assets/{id})
     let updatedAt: String?           // bei Gelöschtem ≈ Zeitpunkt des Löschens (eigenes Feld gibt die API nicht her)
     struct StackDTO: Decodable { let id: String; let primaryAssetId: String?; let assetCount: Int? }
 
@@ -138,22 +170,13 @@ struct AssetDTO: Decodable {
         return Asset(id: id, isImage: type == "IMAGE", isFavorite: isFavorite,
                      date: DateParsing.wallClock(localDateTime ?? fileCreatedAt) ?? .distantPast,
                      ratio: (w > 0 && h > 0) ? w / h : 1,
-                     durationMs: (duration ?? 0) > 0 ? duration : nil,
+                     durationMs: (duration?.value ?? 0) > 0 ? duration?.value : nil,
                      livePhotoVideoId: livePhotoVideoId,
                      city: exifInfo?.city, country: exifInfo?.country,
                      addedAt: createdAt.flatMap(DateParsing.wallClock), ownerId: ownerId,
                      isHidden: visibility == "archive",
                      trashedAt: isTrashed == true ? (updatedAt.flatMap(DateParsing.wallClock) ?? Date()) : nil)
     }
-}
-
-struct MemoryDTO: Decodable, Identifiable {
-    let id: String
-    let type: String
-    let memoryAt: String
-    let data: MemoryData
-    let assets: [AssetDTO]
-    struct MemoryData: Decodable { let year: Int? }
 }
 
 struct AlbumDTO: Decodable, Identifiable, Hashable {
@@ -168,30 +191,6 @@ struct AlbumDTO: Decodable, Identifiable, Hashable {
     var shared: Bool? = nil           // mit anderen geteilt (dann gibt es Kommentare/Likes)
 }
 
-/// Kommentar oder „Gefällt mir“ in einem geteilten Album (Immich: /activities).
-struct ActivityDTO: Decodable, Identifiable, Hashable {
-    struct User: Decodable, Hashable { let id: String; let name: String }
-    let id: String
-    let createdAt: String
-    let type: String                  // comment | like
-    let assetId: String?
-    let comment: String?
-    let user: User
-}
-
-struct PersonDTO: Decodable, Identifiable, Hashable {
-    let id: String
-    let name: String
-    let isHidden: Bool?
-    var isFavorite: Bool? = nil
-    var birthDate: String? = nil      // JJJJ-MM-TT (Geburtstags-Rückblicke)
-}
-
-struct PeopleDTO: Decodable {
-    let people: [PersonDTO]
-    let total: Int
-}
-
 struct MapMarkerDTO: Decodable, Identifiable {
     let id: String
     let lat: Double
@@ -200,36 +199,10 @@ struct MapMarkerDTO: Decodable, Identifiable {
     let country: String?
 }
 
-struct TagDTO: Decodable {
-    let id: String
-    let value: String                // voller Pfad, z. B. „Kategorie/Belege“
-}
-
-struct DuplicateGroupDTO: Decodable, Identifiable {
-    let duplicateId: String
-    let assets: [AssetDTO]
-    let suggestedKeepAssetIds: [String]?
-    var id: String { duplicateId }
-}
-
-struct SearchResponseDTO: Decodable {
-    let assets: Page
-    struct Page: Decodable {
-        let items: [AssetDTO]
-        let nextCursor: String?
-        let nextPage: String?
-    }
-}
-
 struct UserDTO: Decodable {
     let id: String
     let name: String
     let email: String
-}
-
-struct ServerStatsDTO: Decodable {
-    let images: Int?
-    let videos: Int?
 }
 
 // MARK: - Datum

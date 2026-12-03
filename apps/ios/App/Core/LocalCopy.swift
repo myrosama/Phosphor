@@ -76,7 +76,7 @@ enum LocalCopy {
                                   (video ? PHAssetMediaType.video : .image).rawValue)
         var found: PHAsset?
         PHAsset.fetchAssets(with: o).enumerateObjects { a, _, stop in
-            if video, let ms = dto.duration, abs(a.duration - Double(ms) / 1000) > 1 { return }
+            if video, let ms = dto.duration?.value, abs(a.duration - Double(ms) / 1000) > 1 { return }
             guard PHAssetResource.assetResources(for: a).contains(where: { $0.originalFilename.lowercased() == name }) else { return }
             found = a; stop.pointee = true
         }

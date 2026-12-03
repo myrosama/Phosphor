@@ -85,8 +85,19 @@ final class SignInTests: XCTestCase {
 
     private func signOutIfSignedIn(_ app: XCUIApplication) {
         guard app.staticTexts["Library"].waitForExistence(timeout: 8) else { return }
-        app.buttons["More"].firstMatch.tap()
-        app.buttons["Sign Out"].firstMatch.tap()
-        app.sheets.buttons["Sign Out"].firstMatch.tap()
+        // the first-run backup question covers the library until it is answered
+        if app.buttons["Not Now"].waitForExistence(timeout: 3) { app.buttons["Not Now"].tap(); sleep(1) }
+        // menu entries are buttons or menu items depending on the iOS version: match any element
+        let entry = app.descendants(matching: .any).matching(identifier: "Sign Out").firstMatch
+        for _ in 0..<3 where !entry.exists {
+            app.buttons["More"].firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+            _ = entry.waitForExistence(timeout: 3)
+        }
+        XCTAssert(entry.exists, app.debugDescription)
+        entry.tap()
+        // then the confirmation (an action sheet or a popover)
+        let confirm = app.descendants(matching: .button).matching(identifier: "Sign Out").firstMatch
+        XCTAssert(confirm.waitForExistence(timeout: 5), app.debugDescription)
+        confirm.tap()
     }
 }
