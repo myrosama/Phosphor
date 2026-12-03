@@ -33,7 +33,7 @@ const ASSET_READ_COLUMNS = [
   'duration', 'fileCreatedAt', 'uploadedAt', 'dateTimeOriginal', 'isFavorite', 'visibility',
   'livePhotoVideoId', 'thumbhash', 'telegramThumbId', 'thumbEncrypted', 'telegramPreviewId',
   'previewEncrypted', 'make', 'model', 'lensModel', 'fNumber', 'focalLength', 'iso', 'exposureTime',
-  'orientation', 'latitude', 'longitude', 'description', 'city', 'country',
+  'orientation', 'latitude', 'longitude', 'description', 'city', 'country', 'encryptionVersion',
 ];
 
 const MAX_PAGE_ROWS = 500;
@@ -228,6 +228,8 @@ export function assetRow(p: any): Record<string, unknown> {
     description: p.description || null,
     city: p.city || null,
     country: p.country || null,
+    // 2: the v2 format (its storage fields come from dc-manifest); null: v1.
+    encryptionVersion: p.encryptionVersion ?? null,
   };
 }
 
@@ -278,9 +280,9 @@ async function logEnd(db: any): Promise<Anchor> {
   return top ? anchorOf(top) : { r: 0 };
 }
 
-async function changes(env: Env, uid: string, url: URL): Promise<Response> {
+async function changes(env: Env, uid: string, url: URL, setup: { epoch: string; cols: string }): Promise<Response> {
   const db: any = env.DB!; // as elsewhere: rows are read by column name
-  const { epoch, cols } = await ensureChangeLog(db);
+  const { epoch, cols } = setup;
   const n = Number(url.searchParams.get('limit'));
   const limit = Number.isInteger(n) && n >= 1 && n <= MAX_PAGE_ROWS ? n : MAX_PAGE_ROWS;
   const raw = url.searchParams.get('cursor');
@@ -328,7 +330,12 @@ async function changes(env: Env, uid: string, url: URL): Promise<Response> {
       budget -= taken;
       if (budget === 0 && table < 4) return json(page.body({ ...c, a: [table, '', ''] }, true));
     }
-    // Phase A is done; phase B starts after R0.
+    // Phase A is done: the library row rides on this page; phase B starts after R0.
+    const lib = await db.prepare('SELECT kdf, masterKeyWrap, version FROM library WHERE id = 1').first();
+    if (lib && (lib.kdf || lib.masterKeyWrap)) {
+      const item = { kdf: lib.kdf ?? null, masterKeyWrap: lib.masterKeyWrap ?? null, version: lib.version };
+      if (page.add([], item)) page.library = item;
+    }
     const { a: _done, ...b } = c;
     c = b;
     if (page.count > 0) return json(page.body(c, (await logEnd(db)).r > c.r));
@@ -402,8 +409,8 @@ export async function handleV2(request: Request, env: Env, path: string, url: UR
   if (!env.DB) return json({ message: 'Needs the worker database' }, 501);
   const db: any = env.DB;
   // Every v2 route needs the log, its triggers and the v2 tables first.
-  await ensureChangeLog(db);
-  if (route === 'GET /api/v2/changes') return changes(env, session.uid, url);
+  const setup = await ensureChangeLog(db);
+  if (route === 'GET /api/v2/changes') return changes(env, session.uid, url, setup);
   if (route === 'GET /api/v2/library') return getLibrary(db);
   if (route === 'PUT /api/v2/library') return putLibrary(request, db);
   return postAssets(request, db, session.uid);

@@ -314,6 +314,7 @@ export async function handleAssets(request: Request, env: Env, path: string, url
   // not yet a preview), instead of rescanning the whole timeline.
   if (path === '/api/assets/pending-thumbnail-fix' && request.method === 'GET') {
     if (!env.DB) return json({ ids: [] });
+    await ensureDeduplicationSchema(env.DB); // the v2 columns the filters below name
     const qp = new URL(request.url).searchParams;
     // ?type=video — returns video assets that have no thumbnail yet (used by the
     // "Fix video thumbnails" utility). Kept separate from the default (images) so
@@ -322,7 +323,7 @@ export async function handleAssets(request: Request, env: Env, path: string, url
       // Exclude live-photo partners — they're paired MOVs, not standalone videos
       const rows = await env.DB.prepare(
         `SELECT id FROM photos
-           WHERE ownerId = ? AND (isTrashed = 0 OR isTrashed IS NULL)
+           WHERE ownerId = ? AND (isTrashed = 0 OR isTrashed IS NULL) AND encryptionVersion IS NULL
              AND mimeType LIKE 'video/%'
              AND (telegramThumbId IS NULL OR telegramThumbId = '')
              AND id NOT IN (SELECT livePhotoVideoId FROM photos WHERE livePhotoVideoId IS NOT NULL AND ownerId = ?)
@@ -350,6 +351,7 @@ export async function handleAssets(request: Request, env: Env, path: string, url
     const rows = await env.DB.prepare(
       `SELECT id FROM photos
          WHERE ownerId = ? AND (isTrashed = 0 OR isTrashed IS NULL) AND mimeType LIKE 'image/%'
+           AND encryptionVersion IS NULL
            AND ( ${where} )
          LIMIT 5000`
     ).bind(uid).all();
@@ -580,19 +582,20 @@ export async function handleAssets(request: Request, env: Env, path: string, url
 
     // Per-user media-fix counts (requires D1).
     if (env.DB) {
+      await ensureDeduplicationSchema(env.DB); // the v2 columns the filters below name
       // Use exactly the same WHERE as pending-thumbnail-fix default so the count
       // matches what the HEIC fixer and video fixer actually process.
       const [heicRow, videoRow] = await Promise.all([
         env.DB.prepare(
           `SELECT COUNT(*) as c FROM photos WHERE ownerId = ? AND (isTrashed = 0 OR isTrashed IS NULL)
-           AND mimeType LIKE 'image/%'
+           AND mimeType LIKE 'image/%' AND encryptionVersion IS NULL
            AND ((isHeic = 1 OR mimeType LIKE '%hei%') AND (telegramPreviewId IS NULL OR telegramPreviewId = ''))`
         ).bind(uid).first<{ c: number }>(),
         // Exclude live-photo partner MOVs — those are paired stills, not standalone videos.
         // A video is a live-photo partner when another photo's livePhotoVideoId points to it.
         env.DB.prepare(
           `SELECT COUNT(*) as c FROM photos WHERE ownerId = ? AND (isTrashed = 0 OR isTrashed IS NULL)
-           AND mimeType LIKE 'video/%' AND (telegramThumbId IS NULL OR telegramThumbId = '')
+           AND mimeType LIKE 'video/%' AND (telegramThumbId IS NULL OR telegramThumbId = '') AND encryptionVersion IS NULL
            AND id NOT IN (SELECT livePhotoVideoId FROM photos WHERE livePhotoVideoId IS NOT NULL AND ownerId = ?)`
         ).bind(uid, uid).first<{ c: number }>(),
       ]);
@@ -780,7 +783,7 @@ async function handleDeleteAssets(request: Request, env: Env, uid: string, idTok
   // Leave the library first: a photo whose messages are gone must never stay
   // visible. Sync tells every device (AssetDeleteV1). Its parts are forgotten
   // only once Telegram confirmed the delete; until then Empty Trash retries.
-  await updateOwnRows(env.DB, uid, all.map((r) => r.id), 'isTrashed = 1');
+  await updateOwnRows(env.DB, uid, all.map((r) => r.id), 'isTrashed = 1, objectKey = NULL');
   // Earlier deletions Telegram hasn't confirmed ride along, so they finish
   // without anyone pressing Empty Trash (the phone has no such button).
   const taken = new Set(all.map((r) => r.id));
@@ -1944,6 +1947,7 @@ async function loadPhotoById(env: Env, uid: string, assetId: string, idToken: st
 async function handleReplaceVideo(request: Request, env: Env, uid: string, assetId: string, idToken: string): Promise<Response> {
   const photo = await loadPhotoById(env, uid, assetId, idToken);
   if (!photo) return json({ message: 'Asset not found' }, 404);
+  if (photo.encryptionVersion != null) return json({ message: 'A photo in the v2 format is changed by the app' }, 409);
   if (!env.DB) return json({ message: 'Not supported without D1' }, 400);
 
   const config = await getCachedConfig<any>(env, uid, idToken, 'telegram');
@@ -2013,6 +2017,7 @@ async function handleReplaceVideo(request: Request, env: Env, uid: string, asset
 async function handlePlaybackRendition(request: Request, env: Env, uid: string, assetId: string, idToken: string): Promise<Response> {
   const photo = await loadPhotoById(env, uid, assetId, idToken);
   if (!photo) return json({ message: 'Asset not found' }, 404);
+  if (photo.encryptionVersion != null) return json({ message: 'A photo in the v2 format is changed by the app' }, 409);
   if (!env.DB) return json({ message: 'Not supported without D1' }, 400);
   await ensureDeduplicationSchema(env.DB); // guarantee telegramPlaybackChunks column exists
 
@@ -2065,6 +2070,7 @@ async function handlePlaybackRendition(request: Request, env: Env, uid: string, 
 async function handleThumbnailUpload(request: Request, env: Env, uid: string, assetId: string, idToken: string): Promise<Response> {
   const photo = await loadPhotoById(env, uid, assetId, idToken);
   if (!photo) return json({ message: 'Asset not found' }, 404);
+  if (photo.encryptionVersion != null) return json({ message: 'A photo in the v2 format is changed by the app' }, 409);
 
   const config = await getCachedConfig<any>(env, uid, idToken, 'telegram');
   if (!config) return json({ message: 'No config' }, 500);
@@ -2945,7 +2951,7 @@ export async function backfillExifBatch(env: Env, uid: string, idToken: string, 
     // stamped to the current version so a genuinely GPS-less photo isn't retried.
     const rows = (await env.DB.prepare(
       `SELECT * FROM photos
-       WHERE ownerId = ? AND mimeType LIKE 'image/%'
+       WHERE ownerId = ? AND mimeType LIKE 'image/%' AND encryptionVersion IS NULL
          AND latitude IS NULL
          AND (exifChecked IS NULL OR exifChecked < ?)
          AND (make IS NOT NULL OR exifChecked IS NULL OR exifChecked = 0)

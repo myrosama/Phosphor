@@ -101,7 +101,7 @@ describe('bulk create', () => {
     expect(body.results).toEqual([{ id: a.id, created: true }, { id: b.id, created: true }]);
     expect(body.pack).toEqual({ id: p.id, created: true });
     const row = DB.rows('SELECT * FROM photos WHERE id = ?', b.id)[0];
-    expect(row).toMatchObject({ encryptionMode: 'client', encryptionVersion: 2, duration: '12500', exifChecked: 2, checksumChecked: 1, telegramThumbId: null });
+    expect(row).toMatchObject({ encryptionMode: 'client', encryptionVersion: 2, duration: '00:00:12.500000', exifChecked: 2, checksumChecked: 1, telegramThumbId: null });
     const manifest = (await call(DB, 'GET', `/api/assets/${b.id}/dc-manifest`)).body;
     expect(manifest).toMatchObject({ encryptionVersion: 2, keySource: 'wrapped', objectKey: b.objectKey, previewSize: 120_000, moovOffset: 100, moovLength: 2000 });
     const sync = (await call(DB, 'GET', '/api/v2/changes')).body;
@@ -205,6 +205,8 @@ describe('upgrading a library that R9 set up', () => {
     __forgetSetup(DB);
     const next = (await call(DB, 'GET', `/api/v2/changes?cursor=${encodeURIComponent(s.cursor)}`)).body;
     expect(next.reset).toBe(false);
+    // and the v2 tables really came back: the library route answers
+    expect((await call(DB, 'GET', '/api/v2/library')).status).toBe(200);
   });
 
   it('a pack trigger lost while its table exists is a gap: phones start again', async () => {
@@ -215,3 +217,173 @@ describe('upgrading a library that R9 set up', () => {
     expect((await call(DB, 'GET', `/api/v2/changes?cursor=${encodeURIComponent(s.cursor)}`)).body.reset).toBe(true);
   });
 });
+
+describe('R10 review findings (Gate 3)', () => {
+  it('an id twice in one request: the second is refused, never reported stored', async () => {
+    const DB = library();
+    const a = item();
+    const { body } = await call(DB, 'POST', '/api/v2/assets', { items: [a, { ...a, deviceAssetId: 'another', checksum: 'another' }] });
+    expect(body.results[0]).toEqual({ id: a.id, created: true });
+    expect(body.results[1].error).toMatch(/repeated/);
+  });
+
+  it('a still listed before its video links to the row its video turned out to copy', async () => {
+    const DB = library();
+    const first = item({ mimeType: 'video/quicktime' });
+    await call(DB, 'POST', '/api/v2/assets', { items: [first] });
+    const video = item({ mimeType: 'video/quicktime', checksum: first.checksum });
+    const still = item({ livePhotoVideoId: video.id });
+    await call(DB, 'POST', '/api/v2/assets', { items: [still, video] });
+    expect(DB.rows('SELECT livePhotoVideoId FROM photos WHERE id = ?', still.id)[0].livePhotoVideoId).toBe(first.id);
+  });
+
+  it.each([
+    ['its video was refused', (v: any) => ({ ...v, encryptionVersion: 1 })],
+    ['its video does not exist', null],
+  ])('a still whose link can\'t be kept is refused (%s)', async (_n, broken: any) => {
+    const DB = library();
+    const video = item({ mimeType: 'video/quicktime' });
+    const still = item({ livePhotoVideoId: video.id });
+    const items = broken ? [broken(video), still] : [still];
+    const { body } = await call(DB, 'POST', '/api/v2/assets', { items });
+    expect(body.results.at(-1).error).toMatch(/livePhotoVideoId/);
+    expect(DB.rows('SELECT COUNT(*) AS n FROM photos WHERE id = ?', still.id)[0].n).toBe(0);
+  });
+
+  it.each([
+    ['a link on a video', () => { const v = item({ mimeType: 'video/quicktime' }); return { ...v, livePhotoVideoId: item().id }; }],
+    ['a still linked to itself', () => { const s = item(); return { ...s, livePhotoVideoId: s.id }; }],
+  ])('refuses %s', async (_n, make) => {
+    const { body } = await call(library(), 'POST', '/api/v2/assets', { items: [make()] });
+    expect(body.results[0].error).toMatch(/livePhotoVideoId/);
+  });
+
+  it('a still linked to a still (not a video) is refused', async () => {
+    const DB = library();
+    const other = item();
+    await call(DB, 'POST', '/api/v2/assets', { items: [other] });
+    const { body } = await call(DB, 'POST', '/api/v2/assets', { items: [item({ livePhotoVideoId: other.id })] });
+    expect(body.results[0].error).toMatch(/livePhotoVideoId/);
+  });
+
+  it('a pack is stored only with a photo; a retry of the same request still answers created', async () => {
+    const DB = library();
+    const v1 = item();
+    await call(DB, 'POST', '/api/v2/assets', { items: [v1] });
+    const p = pack();
+    const onlyCopies = (await call(DB, 'POST', '/api/v2/assets', { items: [{ ...item(), checksum: v1.checksum }], pack: p })).body;
+    expect(onlyCopies.pack).toMatchObject({ id: p.id, created: false });
+    expect(DB.rows('SELECT COUNT(*) AS n FROM packs')[0].n).toBe(0);
+    const req = { items: [item()], pack: pack() };
+    await call(DB, 'POST', '/api/v2/assets', req);
+    expect((await call(DB, 'POST', '/api/v2/assets', req)).body.pack).toEqual({ id: req.pack.id, created: true });
+  });
+
+  it('a pack id already holding another pack refuses the whole request and writes nothing', async () => {
+    const DB = library();
+    const p = pack();
+    await call(DB, 'POST', '/api/v2/assets', { items: [item()], pack: p });
+    const fresh = item();
+    const res = await call(DB, 'POST', '/api/v2/assets', { items: [fresh], pack: { ...p, fileId: 'other-file' } });
+    expect(res.status).toBe(409);
+    expect(DB.rows('SELECT COUNT(*) AS n FROM photos WHERE id = ?', fresh.id)[0].n).toBe(0);
+  });
+
+  it('a retry whose id is now deleted is told so, never that the photo is stored', async () => {
+    const DB = library();
+    const a = item();
+    await call(DB, 'POST', '/api/v2/assets', { items: [a] });
+    DB.rows('UPDATE photos SET isTrashed = 1 WHERE id = ?', a.id);
+    expect((await call(DB, 'POST', '/api/v2/assets', { items: [a] })).body.results[0]).toEqual({ id: a.id, error: 'deleted' });
+  });
+
+  it('the phone\'s time zone wins over a Z, and with no time zone /changes reports none', async () => {
+    const DB = library();
+    const z = item({ fileCreatedAt: '2026-01-01T00:00:00.000Z', dateTimeOriginal: '2026-01-01T09:00:00Z', timeZone: 'UTC+5' });
+    const none = item({ fileCreatedAt: '2026-01-01T00:00:00.000Z', dateTimeOriginal: '2026-01-01T09:00:00Z', timeZone: null });
+    await call(DB, 'POST', '/api/v2/assets', { items: [z, none] });
+    const rows = (await call(DB, 'GET', '/api/v2/changes')).body.assets;
+    expect(rows.find((r: any) => r.id === z.id)).toMatchObject({ localDateTime: '2026-01-01T09:00:00.000', timeZone: 'UTC+5' });
+    expect(rows.find((r: any) => r.id === none.id)).toMatchObject({ localDateTime: null, timeZone: null });
+  });
+
+  it('dates: an unreadable capture time is refused; the upload time is stored as ISO', async () => {
+    const DB = library();
+    const bad = item({ dateTimeOriginal: '2026:01:01 09:00:00' });
+    const odd = item({ fileCreatedAt: 'Thu, 01 Jan 2026 00:00:00 GMT' });
+    const { body } = await call(DB, 'POST', '/api/v2/assets', { items: [bad, odd] });
+    expect(body.results[0].error).toMatch(/dateTimeOriginal/);
+    expect(DB.rows('SELECT fileCreatedAt FROM photos WHERE id = ?', odd.id)[0].fileCreatedAt).toBe('2026-01-01T00:00:00.000Z');
+  });
+
+  it('refuses an id of dashes only, and opaque fields that are not printable ASCII', async () => {
+    const DB = library();
+    const { body } = await call(DB, 'POST', '/api/v2/assets', { items: [item({ id: '---' }), item({ objectKey: 'é'.repeat(10) })] });
+    expect(body.results[0].error).toMatch(/^id/);
+    expect(body.results[1].error).toMatch(/objectKey/);
+    expect((await call(DB, 'POST', '/api/v2/assets', { items: [item()], pack: pack({ entries: '€'.repeat(100) }) })).status).toBe(400);
+    expect((await call(DB, 'PUT', '/api/v2/library', { kdf: 'k', masterKeyWrap: 'wrap-ü' })).status).toBe(400);
+  });
+
+  it('a body declared over 2 MB is refused before it is read', async () => {
+    const req = new Request('https://worker.test/api/v2/assets', {
+      method: 'POST', body: '{}',
+      headers: { Authorization: `Bearer ${await testSessionToken()}`, 'Content-Type': 'application/json', 'Content-Length': String(3 * 1024 * 1024) },
+    });
+    const url = new URL(req.url);
+    const res = await handleV2(req, testAuthEnv({ DB: library() }) as any, url.pathname, url);
+    expect(res.status).toBe(413);
+  });
+
+  it('a rewrap that names another master is refused and changes nothing', async () => {
+    const DB = library();
+    await call(DB, 'PUT', '/api/v2/library', { kdf: 'k', masterKeyWrap: '{"v":1,"id":"master-A","master":"x"}' });
+    const res = await call(DB, 'PUT', '/api/v2/library', { kdf: 'k2', masterKeyWrap: '{"v":1,"id":"master-B","master":"y"}', ifVersion: 1 });
+    expect(res.status).toBe(409);
+    expect((await call(DB, 'GET', '/api/v2/library')).body).toMatchObject({ masterKeyWrap: '{"v":1,"id":"master-A","master":"x"}', version: 1 });
+    const same = await call(DB, 'PUT', '/api/v2/library', { kdf: 'k2', masterKeyWrap: '{"v":1,"id":"master-A","master":"z"}', ifVersion: 1 });
+    expect(same.status).toBe(200);
+  });
+
+  it('a first sync carries the library row', async () => {
+    const DB = library();
+    await call(DB, 'PUT', '/api/v2/library', { kdf: 'k', masterKeyWrap: 'w' });
+    expect((await call(DB, 'GET', '/api/v2/changes')).body.library).toEqual({ kdf: 'k', masterKeyWrap: 'w', version: 1 });
+  });
+
+  it('packs come through phase B, and a removed pack as packsDeleted', async () => {
+    const DB = library();
+    const s = (await call(DB, 'GET', '/api/v2/changes')).body;
+    const p = pack();
+    await call(DB, 'POST', '/api/v2/assets', { items: [item()], pack: p });
+    const next = (await call(DB, 'GET', `/api/v2/changes?cursor=${encodeURIComponent(s.cursor)}`)).body;
+    expect(next.packs.map((x: any) => x.id)).toEqual([p.id]);
+    DB.rows('DELETE FROM packs WHERE id = ?', p.id);
+    const gone = (await call(DB, 'GET', `/api/v2/changes?cursor=${encodeURIComponent(next.cursor)}`)).body;
+    expect(gone.packsDeleted).toEqual([p.id]);
+  });
+
+  it('AssetRow says which format a photo is in', async () => {
+    const DB = library();
+    await new D1Adapter(DB).savePhoto({ id: 'old', ownerId: 'u1', fileName: 'x', fileSize: 1, mimeType: 'image/jpeg', fileCreatedAt: T, uploadedAt: T } as any);
+    const v2 = item();
+    await call(DB, 'POST', '/api/v2/assets', { items: [v2] });
+    const rows = (await call(DB, 'GET', '/api/v2/changes')).body.assets;
+    expect(rows.find((r: any) => r.id === 'old').encryptionVersion).toBeNull();
+    expect(rows.find((r: any) => r.id === v2.id).encryptionVersion).toBe(2);
+  });
+
+  it('the website\'s fixers never touch a v2 photo: not listed, not counted, refused if named', async () => {
+    const DB = library();
+    const video = item({ mimeType: 'video/quicktime' });
+    await call(DB, 'POST', '/api/v2/assets', { items: [video] });
+    expect((await call(DB, 'GET', '/api/assets/pending-thumbnail-fix?type=video')).body.ids).toEqual([]);
+    const form = new FormData();
+    form.append('thumbData_base64', 'aGVsbG8=');
+    const req = new Request(`https://worker.test/api/assets/${video.id}/thumbnail`, { method: 'POST', body: form, headers: { Authorization: `Bearer ${await testSessionToken()}` } });
+    const url = new URL(req.url);
+    const res = await handleAssets(req, testAuthEnv({ DB, waitUntil: () => {} }) as any, url.pathname, url);
+    expect(res.status).toBe(409);
+  });
+});
+
