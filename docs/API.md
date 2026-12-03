@@ -198,7 +198,7 @@ Never emitted, though mobile asks for them: `AlbumV1`, `PartnerV1`, `MemoryV1`,
 
 | Route | Does |
 |---|---|
-| `GET /api/v2/capabilities` | `{ changes: 1, library: 1, assets: 1, packs: 1 }`; a worker without R9 answers 404 |
+| `GET /api/v2/capabilities` | `{ changes: 1, library: 1, assets: 1, packs: 1 }`. A worker before R9 answers `{}` with 200 (its catch-all route), so check for the names, never the status |
 | `GET /api/v2/changes?cursor=&limit=` | one page: `{ cursor, hasMore, reset, assets, deleted, albums, albumsDeleted, albumAssets: { added, removed }, packs, packsDeleted, library }` |
 | `GET /api/v2/library` | `{ kdf, masterKeyWrap, version }`, nulls when unset (R10) |
 | `PUT /api/v2/library` | `{ kdf, masterKeyWrap }` set only when both are unset, answering what is stored with `created`; with `ifVersion`, a compare-and-swap (409 and the stored row when stale) (R10) |
