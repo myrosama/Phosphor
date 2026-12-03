@@ -198,8 +198,11 @@ Never emitted, though mobile asks for them: `AlbumV1`, `PartnerV1`, `MemoryV1`,
 
 | Route | Does |
 |---|---|
-| `GET /api/v2/capabilities` | `{ changes: 1 }`; a worker without R9 answers 404 |
-| `GET /api/v2/changes?cursor=&limit=` | one page: `{ cursor, hasMore, reset, assets, deleted, albums, albumsDeleted, albumAssets: { added, removed } }` |
+| `GET /api/v2/capabilities` | `{ changes: 1, library: 1, assets: 1, packs: 1 }`; a worker without R9 answers 404 |
+| `GET /api/v2/changes?cursor=&limit=` | one page: `{ cursor, hasMore, reset, assets, deleted, albums, albumsDeleted, albumAssets: { added, removed }, packs, packsDeleted, library }` |
+| `GET /api/v2/library` | `{ kdf, masterKeyWrap, version }`, nulls when unset (R10) |
+| `PUT /api/v2/library` | `{ kdf, masterKeyWrap }` set only when both are unset, answering what is stored with `created`; with `ifVersion`, a compare-and-swap (409 and the stored row when stale) (R10) |
+| `POST /api/v2/assets` | bulk create, at most 10 v2 photos and one pack: `{ items, pack }` → `{ results: [{ id, created } \| { id, duplicateOf } \| { id, error }], pack }` (R10; shapes in WORKER_V2 §3b) |
 
 No `cursor` starts a first sync. Store `cursor` as it comes and send it back;
 call again while `hasMore` is true. `reset: true` means start again with no

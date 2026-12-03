@@ -167,6 +167,132 @@ The Trash and restore follow. `dc-manifest` and the bulk `dc-manifests` carry
 `moovLength` under those names. The library route stores `masterKeyWrap` as an
 opaque value (D41, §7).
 
+## 3b. R10: what the worker takes for v2 uploads (agreed 2026-12-03, built)
+
+In the MacBook's order. The MacBook agreed the shapes below with two
+corrections, both applied: ids are lowercase hex and dashes only (the core's
+own rule), and each item carries its capture `timeZone`.
+
+**1. The v2 columns** on `photos`, added on first use like the others:
+`encryptionVersion`, `keySource`, `objectKey`, `previewSize`, `moovOffset`,
+`moovLength`, `ext`. They are in `PHOTO_COLUMNS`, so a change to them logs
+(R9). `dc-manifest` and the bulk `dc-manifests` carry the first six under those
+names; on a v1 row they are absent.
+
+**2. The library row and its route.**
+
+```sql
+CREATE TABLE library (id INTEGER PRIMARY KEY CHECK (id = 1),
+  kdf TEXT, masterKeyWrap TEXT, version INTEGER NOT NULL DEFAULT 0, updatedAt TEXT);
+```
+
+- `GET /api/v2/library` → `{ kdf, masterKeyWrap, version }`, nulls when unset.
+- `PUT /api/v2/library { kdf, masterKeyWrap }` sets them **only if both are
+  unset**, and answers with what is stored, so two phones creating a master
+  at once both get the one that won (`created: true` for the winner).
+- `PUT /api/v2/library { kdf, masterKeyWrap, ifVersion }` replaces them only
+  when `version` still equals `ifVersion` (a password change rewraps the same
+  master, D41), else `409` with what is stored.
+- Both values are opaque strings, at most 16 KB each. The row logs as kind
+  `library`, so a rewrap on one phone reaches the others through `/changes`
+  (`library: { kdf, masterKeyWrap, version }` on the page that carries it).
+
+**3. `POST /api/v2/assets`: bulk create** (CONTRACT_V2 §5), one D1 batch:
+
+```json
+{ "items": [ {
+    "id": "client-made object id (the key wrap is bound to it)",
+    "deviceAssetId": "…", "deviceId": "…", "checksum": "base64 SHA-1",
+    "fileName": "…", "fileSize": 123, "mimeType": "image/heic",
+    "fileCreatedAt": "ISO", "width": 4032, "height": 3024, "durationMs": null,
+    "livePhotoVideoId": null, "isFavorite": false, "visibility": "timeline",
+    "thumbhash": "…", "dateTimeOriginal": "…", "latitude": null, "longitude": null,
+    "exif": { "make": "…", "model": "…", "lensModel": "…", "fNumber": 1.8,
+              "focalLength": 6.9, "iso": 50, "exposureTime": "1/120", "orientation": "1" },
+    "encryptionVersion": 2, "keySource": "wrapped", "objectKey": "opaque",
+    "telegramChunks": [ { "index": 0, "message_id": 1, "file_id": "…" } ],
+    "telegramPreviewId": "…", "previewSize": 12345,
+    "moovOffset": null, "moovLength": null, "ext": null } ],
+  "pack": { "id": "…", "fileId": "…", "messageId": 1, "size": 123, "entries": "opaque base64" } }
+→ { "results": [ { "id": "…", "created": true } | { "id": "…", "duplicateOf": "…" } | { "id": "…", "error": "…" } ],
+    "pack": { "id": "…", "created": true } }
+```
+
+- At most 10 items and one pack (a Telegram album).
+- **Ids are the phone's** (CORE_PLAN §5: the object key's wrap is bound to
+  its object id): 1 to 64 characters of `[0-9a-f-]`, the only ids the core
+  accepts (K2's `valid_asset_id`). A retried request finds its own rows and
+  answers `duplicateOf` with the same id; an id another owner holds answers
+  `id taken`.
+- **`timeZone`** ("UTC", "UTC+5", "UTC-3:30", from EXIF OffsetTimeOriginal, or
+  null) is stored with `dateTimeOriginal` as the photo's wall clock and offset,
+  so `/changes` reports the phone's `localDateTime` and `timeZone` rather than a
+  guess from the UTC time.
+- `durationMs` is a number; `livePhotoVideoId` is the video's object id (the
+  video comes first in the batch), mapped to the existing row when the video
+  turned out to be a copy; `checksum` is the SHA-1 of the plaintext original,
+  as v1 (MacBook, 2026-12-03).
+- Stored with `exifChecked` and `checksumChecked` set, so the worker's
+  backfills, which download and parse bytes, never touch a photo they can't
+  read; the EXIF backfill, the website's fix lists and counts also filter on
+  `encryptionVersion IS NULL`, and the v1 routes that rewrite bytes (replace
+  video, playback copy, thumbnail upload) answer 409 for a v2 photo.
+- **Refused per item** (the rest of the request still goes in): an id twice in
+  one request; a retry whose id is now deleted (`deleted`); a Live Photo link
+  that won't hold (the link is resolved after every item is sorted, and only
+  to a video in the request that is stored or is a copy of a stored video, or
+  to a live video of the owner; never on a video, never to itself); an
+  unreadable `dateTimeOriginal`. Opaque fields (`objectKey`, `ext`, file ids,
+  `kdf`, `masterKeyWrap`, pack entries) must be printable ASCII, so their
+  length is their size; a body declared over 2 MB is refused before it is read.
+- **The pack goes in only with at least one stored photo**; a pack id that
+  already holds another pack refuses the whole request before anything is
+  written.
+- **Time zone:** given, it is applied to the wall clock even when
+  `dateTimeOriginal` ends in `Z`; not given, the time is stored with no zone and
+  `/changes` reports `localDateTime` and `timeZone` as null.
+- `duration` is stored in Immich's text form, which every reader understands.
+- **A rewrap keeps the master:** a compare-and-swap whose `masterKeyWrap` names
+  another master (the blob's `id`) answers 409; the swap decides from the
+  update itself.
+- **A delete shreds a v2 photo's `objectKey` at once** (D36), whatever Telegram
+  does with its old messages.
+- The first sync carries the library row; AssetRow carries `encryptionVersion`.
+- **Never doubles:** an item whose `(deviceId, deviceAssetId)` and media kind
+  (video or not, as v1 does for Live Photo pairs), or whose checksum, already
+  belongs to a row answers `duplicateOf` that row's id. It writes nothing, and
+  the phone forgets the copy it sent (the orphan sweep).
+- An item that fails validation answers `error`; the others still go in.
+- `encryptionMode` is `client`; there is no per-photo thumbnail file (the
+  thumbnail is in the pack).
+- **Cost, measured on local workerd with 2,600 photos already in the library:**
+  8.0 rows written per item plus 3 for the pack row; 13.7 rows read per item
+  in a 10-item batch (97 for a batch of one); a retried batch 0 written. So the
+  operator's ~10,000 photos (D42) are about 1,000 requests, **~83,000 rows
+  written and ~140,000 read**: inside one free day's 100,000 writes only if
+  nothing else writes that day.
+- **Found while measuring:** the checksum lookup read the whole library (2,734
+  rows for 10 items) because, with several checksums, SQLite walks the trash
+  index; `+isTrashed` fixes it, for v1's `bulk-upload-check` too (a test pins
+  the plan).
+
+**4. The `packs` table:**
+
+```sql
+CREATE TABLE packs (id TEXT PRIMARY KEY, fileId TEXT NOT NULL, messageId INTEGER NOT NULL,
+  size INTEGER NOT NULL, entries TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'live',
+  version INTEGER NOT NULL DEFAULT 0, createdAt TEXT NOT NULL, retiredAt TEXT);
+```
+
+- `entries` is opaque, at most 1 MB (D1's documented row limit is 2 MB).
+- Packs log as kind `pack`. `/changes` returns `packs: [ { id, fileId,
+  messageId, size, entries, state, version } ]` and lists them in phase A after
+  the assets. Retiring a pack, and the fenced swaps of §4, come with K6.
+
+**5. `GET /api/v2/capabilities`** → `{ changes: 1, library: 1, assets: 1,
+packs: 1 }`. A phone checks a name before using its route; a worker without
+R10 answers without the new names.
+
 ## 4. Fenced swaps (compare-and-swap plus the lease) (test 9 passed)
 
 D1's Worker API runs a `batch()` as one transaction: when a statement throws,
@@ -503,4 +629,48 @@ test.
   measured 8 rows written.
 - Items are turned into JSON twice (once for the size, once for the reply);
   measured CPU stays well under budget.
+
+### R10's Gate 3 (two independent reviews, 2026-12-03)
+
+No HIGH. Every MEDIUM and LOW above was fixed (commit `9c9d4ce`), and each
+fix was broken on purpose: all fourteen breakages fail a test. Not fixed, and
+why:
+- Two uploads of one device asset racing under different ids can make two
+  rows: there is no unique index, and adding one to existing libraries is a
+  write per row (test 17). The phone uploads one album at a time.
+- The preview message is not deleted with the photo (its message id isn't
+  stored); with the key shredded it is unreadable.
+- A rewrap keeps no earlier wrap. D1's point-in-time history (7 days) is the
+  recovery.
+- The device lookups in bulk create run one after another (time, not rows).
+- One older timeline test falls through to Firestore over the network when no
+  database is bound, and times out on a slow connection (it does so on the
+  committed code too).
+
+### R9 and R10 on a real D1 (Gate 2, 2026-12-03)
+
+A throwaway database and worker in the operator's account, made-up rows only
+(300 v1 photos), deleted afterwards. **R9 first, then the same worker upgraded
+to R10**, as a fleet update would. Nineteen checks, all passed:
+- R9: capabilities; no library route yet; the first sync (300 photos, 4
+  pages); a favourite and a new album made through today's routes came back.
+- **The upgrade:** the phone's R9 cursor carried on after R10 went live (no
+  reset) and returned an edit made before the upgrade; the library route
+  answered at once.
+- R10: set-if-empty (the second phone got the first master); the rewrap
+  compare-and-swap, a stale one and one naming another master refused; bulk
+  create of 10 photos and a pack (2.2 s including this laptop's slow link); a
+  retry never doubled; a v1 photo matched by checksum; a repeated id refused;
+  the manifests carry the v2 fields on v2 rows only; a v1 byte-rewriting route
+  refused a v2 photo; `/changes` returned the photos, the pack and the library
+  row; the Live Photo link held with the still listed before its video, with
+  the phone's time zone; an idle poll was empty; a new phone's first sync had
+  310 photos, the pack and the library row.
+- **Cost on the real D1** (Cloudflare's query analytics, a partial sample): a
+  photo insert writes **9 rows** (8 on local workerd); a library update 2.
+  So the operator's ~10,000 photos (D42) are about **93,000 rows written**:
+  budget two free days.
+- Seen in the same analytics: each fresh worker instance re-runs the ~25
+  self-healing `ALTER`s (no rows, but a query each). Older than R10; worth a
+  check of `pragma_table_info` first, later.
 
