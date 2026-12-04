@@ -257,7 +257,9 @@ until K3). It decides who can read photos that are *not* deleted:
   point of loss across every deploy path. It can come later if Linux can
   make that path safe.
 
-## A daily cap on backups (K5b, 2026-12-04) — OPEN
+## A daily cap on backups (K5b, 2026-12-04) — DECIDED (D45): no cap
+
+**The operator, 2026-12-04:** "lets dont limit the backups, no ordinary user uploads like 10k photos in a day." A write Cloudflare refuses waits for the daily reset; there is no fixed number.
 
 **Why:** each uploaded photo writes about 9 rows to the user's Cloudflare
 database (measured on a real D1). The free plan allows 100,000 writes a day
