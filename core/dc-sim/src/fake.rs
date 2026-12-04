@@ -38,12 +38,18 @@ pub struct Faults {
     pub old_worker: bool,
     /// Every Nth `/api/v2/changes` call fails (500): a sync cut short at any page; 0 = never.
     pub changes_fail_every: u64,
+    /// `/api/v2/capabilities` answers 500: an offline launch, a worker hiccup.
+    pub capabilities_fail: bool,
+    /// `/api/v2/changes` answers 501: a worker that advertises the feed without D1 behind it.
+    pub changes_unserved: bool,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Stats {
     /// `/api/v2/changes` calls answered (the feed's cost, counted offline).
     pub changes_calls: u64,
+    /// `/api/timeline/buckets` calls: the months route, which reads the whole library.
+    pub timeline_calls: u64,
     pub sends: usize,
     pub albums: usize,
     pub refused_429: usize,
@@ -526,6 +532,14 @@ impl State {
     ) -> Reply {
         match (method.as_str(), path) {
             // a worker before R9 answers its catch-all `{}` with 200 (docs/API.md)
+            ("GET", "/api/v2/capabilities") if self.faults.capabilities_fail => reply(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"message": "injected"}),
+            ),
+            ("GET", "/api/v2/changes") if self.faults.changes_unserved => reply(
+                StatusCode::NOT_IMPLEMENTED,
+                json!({"message": "no database"}),
+            ),
             ("GET", "/api/v2/capabilities") => reply(
                 StatusCode::OK,
                 if self.feed.is_some() {
@@ -625,6 +639,7 @@ impl State {
             }
             // as the worker: a month's count is what the timeline shows; its columns include hidden items too
             ("GET", "/api/timeline/buckets") => {
+                self.stats.timeline_calls += 1;
                 let mut months: BTreeMap<String, u32> = BTreeMap::new();
                 for a in self.assets.iter().filter(|a| shown(a)) {
                     *months.entry(month_of(a)).or_default() += 1;

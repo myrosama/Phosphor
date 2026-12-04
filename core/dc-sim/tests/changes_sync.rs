@@ -47,13 +47,15 @@ fn taken(rng: &mut Rng) -> String {
     )
 }
 
-/// What the worker's library is, as the phone must show it: months (UTC
-/// capture month) of the rows not trashed, Live Photo videos left out, newest
-/// first; `archive` rows are in their month but not counted.
+/// What the worker's library is, as the phone must show it, written from
+/// K2's months route (`visibility=timeline`), not from the core's rule: months
+/// (UTC capture month) of the timeline rows not trashed, Live Photo videos left
+/// out, newest first.
 fn expected(fake: &Fake) -> (BTreeMap<String, u32>, BTreeMap<String, Vec<String>>) {
     fake.with_feed(|feed| {
         let rows = feed.rows(
-            "SELECT id, fileCreatedAt, visibility FROM photos WHERE ownerId = ?1 AND isTrashed = 0
+            "SELECT id, fileCreatedAt FROM photos WHERE ownerId = ?1 AND isTrashed = 0
+               AND COALESCE(visibility, 'timeline') = 'timeline'
                AND id NOT IN (SELECT livePhotoVideoId FROM photos WHERE livePhotoVideoId IS NOT NULL AND isTrashed = 0)
              ORDER BY fileCreatedAt DESC, id",
             params![OWNER],
@@ -61,13 +63,30 @@ fn expected(fake: &Fake) -> (BTreeMap<String, u32>, BTreeMap<String, Vec<String>
         let (mut counts, mut months) = (BTreeMap::new(), BTreeMap::<String, Vec<String>>::new());
         for r in rows {
             let bucket = format!("{}-01T00:00:00.000Z", &r["fileCreatedAt"].as_str().unwrap()[..7]);
-            if r["visibility"].as_str() != Some("archive") {
-                *counts.entry(bucket.clone()).or_insert(0) += 1;
-            }
+            *counts.entry(bucket.clone()).or_insert(0) += 1;
             months.entry(bucket).or_default().push(r["id"].as_str().unwrap().to_owned());
         }
         (counts, months)
     })
+}
+
+/// The core's own index file, read beside it (no API for tests).
+fn index_db(dir: &std::path::Path) -> rusqlite::Connection {
+    let file = std::fs::read_dir(dir.join("data"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            let name = p.file_name().unwrap().to_str().unwrap();
+            name.starts_with("library-") && name.ends_with(".sqlite") // not its -wal and -shm
+        })
+        .unwrap();
+    rusqlite::Connection::open(file).unwrap()
+}
+
+fn queued_purges(dir: &std::path::Path) -> i64 {
+    index_db(dir)
+        .query_row("SELECT COUNT(*) FROM purges", [], |r| r.get(0))
+        .unwrap()
 }
 
 fn check(core: &Core, fake: &Fake, seed: u64, round: usize) {
@@ -84,6 +103,8 @@ fn check(core: &Core, fake: &Fake, seed: u64, round: usize) {
             .month(bucket)
             .unwrap()
             .into_iter()
+            // the app's `isHidden`: anything but `timeline` stays out of the grid
+            .filter(|r| r.visibility.as_deref().is_none_or(|v| v == "timeline"))
             .map(|r| r.id)
             .collect();
         assert_eq!(&rows, ids, "seed {seed} round {round}: {bucket}");
@@ -101,6 +122,7 @@ fn change(fake: &Fake, rng: &mut Rng, ids: &mut Vec<String>, albums: &mut Vec<St
                 let vis = match rng.below(20) {
                     0 => "archive",
                     1 => "hidden",
+                    2 => "locked",
                     _ => "timeline",
                 };
                 let video = rng.chance(0.1);
@@ -198,7 +220,14 @@ async fn the_index_follows_the_feed_through_cut_syncs_and_resets() {
                 change(&fake, &mut rng, &mut ids, &mut albums);
             }
             // a sync cut short by a failed page resumes next time; until one finishes, nothing is checked
-            if core.sync_library().await.is_ok() {
+            let ok = core.sync_library().await.is_ok();
+            // but the removals it committed are purged either way (D36)
+            assert_eq!(
+                queued_purges(dir.path()),
+                0,
+                "seed {seed} round {round}: purges left"
+            );
+            if ok {
                 check(&core, &fake, seed, round);
             }
         }
@@ -214,4 +243,68 @@ async fn the_index_follows_the_feed_through_cut_syncs_and_resets() {
             "seed {seed}: an idle sync is one page"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_on_the_feed_stays_on_it_and_a_feed_gone_falls_back_cleanly() {
+    let mut rng = Rng::new(77);
+    let fake = Fake::start(77, Faults::default()).await;
+    fake.enable_feed();
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = CoreConfig::new(dir.path().join("data"), dir.path().join("cache"));
+    c.telegram_api = fake.url.clone();
+    let core = Core::start(c).unwrap();
+    let session = core
+        .sign_in(&fake.url, Deployment::SelfHosted, "sim@example.com", "pw")
+        .await
+        .unwrap();
+    let (mut ids, mut albums) = (Vec::new(), Vec::new());
+    for _ in 0..200 {
+        change(&fake, &mut rng, &mut ids, &mut albums);
+    }
+    core.sync_library().await.unwrap();
+    check(&core, &fake, 77, 0);
+    let timeline = || fake.snapshot().stats.timeline_calls;
+    assert_eq!(timeline(), 0);
+
+    // the next launch cannot read the capabilities: the feed, never the months route (it would drop archived rows)
+    fake.set_faults(Faults {
+        capabilities_fail: true,
+        ..Faults::default()
+    });
+    core.restore(session.clone()).unwrap();
+    for _ in 0..20 {
+        change(&fake, &mut rng, &mut ids, &mut albums);
+    }
+    core.sync_library().await.unwrap();
+    assert_eq!(
+        timeline(),
+        0,
+        "a failed capabilities read sent the phone to the months route"
+    );
+    check(&core, &fake, 77, 1);
+
+    // a worker that advertises the feed but cannot serve it: the months route, and the cursor goes
+    fake.set_faults(Faults {
+        changes_unserved: true,
+        ..Faults::default()
+    });
+    core.restore(session.clone()).unwrap();
+    core.sync_library().await.unwrap();
+    assert!(timeline() > 0, "the months route answered");
+    let cursor: Option<String> = index_db(dir.path())
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'changes_cursor'",
+            [],
+            |r| r.get(0),
+        )
+        .ok();
+    assert_eq!(cursor, None, "the feed starts over when it comes back");
+
+    // the feed back: a full sync puts the phone where the worker is
+    fake.set_faults(Faults::default());
+    core.restore(session).unwrap();
+    core.sync_library().await.unwrap();
+    check(&core, &fake, 77, 2);
+    assert_eq!(queued_purges(dir.path()), 0);
 }

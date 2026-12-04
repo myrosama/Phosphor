@@ -25,18 +25,12 @@ pub struct Synced {
     pub refused: Vec<String>,
 }
 
-/// What a change-feed sync did beyond the months (K5a).
-#[derive(Debug, Default)]
-pub struct FeedSynced {
-    pub synced: Synced,
-    /// Photos gone, each with its stored manifest, for the purge of what the phone kept (D36).
-    pub deleted: Vec<(String, Option<String>)>,
-    /// The library row, when it changed (another master, a rewrap).
-    pub library: Option<crate::worker::LibraryKeys>,
-}
-
 /// Pages one feed sync may take before stopping (500 rows each); the rest come next time.
 const MAX_PAGES: usize = 1000;
+/// The cursor goes back in a URL: longer than this the worker could never be reached again.
+const CURSOR_CAP: usize = 4096;
+/// One page, end to end: the HTTP read timeout restarts with every chunk.
+const PAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The change feed into the index (K5a). Pages until `hasMore` is false, each
 /// page and its cursor in one transaction, so an interrupted sync resumes; a
@@ -46,19 +40,31 @@ pub async fn sync_changes(
     index: Arc<Index>,
     worker: Arc<Worker>,
     alive: Arc<AtomicBool>,
-) -> Result<FeedSynced, CoreError> {
+) -> Result<Synced, CoreError> {
     let mut cursor = index.changes_cursor()?;
     if cursor.is_none() {
         index.begin_full_sync()?;
     }
-    let mut out = FeedSynced::default();
     let mut months = std::collections::BTreeSet::new();
     let mut resets = 0;
     for _ in 0..MAX_PAGES {
         if !alive.load(Ordering::Relaxed) {
             return Err(CoreError::SignedOut);
         }
-        let page = worker.changes(cursor.as_deref()).await?;
+        let page = tokio::time::timeout(PAGE_TIMEOUT, worker.changes(cursor.as_deref()))
+            .await
+            .map_err(|_| CoreError::Network("the change feed timed out".to_owned()))??;
+        if page.items() > crate::worker::PAGE_LIST_CAP
+            || page.cursor.as_ref().is_some_and(|c| c.len() > CURSOR_CAP)
+        {
+            return Err(CoreError::Server("a change page out of bounds".to_owned()));
+        }
+        // a page that neither starts over nor says where to go on is not a page (an old worker's `{}`)
+        if !page.reset && page.cursor.is_none() {
+            return Err(CoreError::Server(
+                "a change page without its cursor".to_owned(),
+            ));
+        }
         if page.reset {
             resets += 1;
             if resets > 3 {
@@ -70,25 +76,24 @@ pub async fn sync_changes(
             cursor = None;
             continue;
         }
-        let applied = index.apply_changes(&page)?;
-        months.extend(applied.months);
-        out.deleted.extend(applied.deleted);
-        if applied.library.is_some() {
-            out.library = applied.library;
+        // more to come at the same cursor would ask for the same page forever
+        if page.has_more && page.cursor == cursor {
+            return Err(CoreError::Server(
+                "the change feed does not move on".to_owned(),
+            ));
         }
+        months.extend(index.apply_changes(&page)?.months);
         if !page.has_more {
-            out.deleted.extend(index.finish_full_sync()?);
+            index.finish_full_sync()?;
             break;
         }
-        // a page with more to come but no cursor would ask for the same page forever
-        cursor = Some(
-            page.cursor
-                .ok_or_else(|| CoreError::Server("a change page without its cursor".to_owned()))?,
-        );
+        cursor = page.cursor;
     }
     index.rebuild_months()?;
-    out.synced.fetched = months.into_iter().collect();
-    Ok(out)
+    Ok(Synced {
+        fetched: months.into_iter().collect(),
+        refused: Vec::new(),
+    })
 }
 
 /// The app's rule (TimelineStore.reload): a month is fetched again when it was never stored, its count changed,
@@ -197,7 +202,7 @@ pub async fn fetch_manifests(
             .map(String::as_str)
             .filter(|id| !returned.contains(id))
             .collect();
-        index.keep_manifests(&found, &left_out, now_unix)?;
+        index.keep_listed_manifests(&found, &left_out, now_unix)?;
     }
     Ok(())
 }

@@ -34,16 +34,27 @@ impl Worker {
     /// Which contract v2 routes this worker serves. An old worker's `{}` (or a
     /// 404) is none of them.
     pub async fn capabilities(&self) -> Result<Capabilities, CoreError> {
-        let v: serde_json::Value = match self.get("/api/v2/capabilities", JSON_CAP).await {
+        #[derive(Deserialize)]
+        struct Answer {
+            #[serde(default, deserialize_with = "lenient_number")]
+            changes: Option<f64>,
+            #[serde(default, deserialize_with = "lenient_number")]
+            library: Option<f64>,
+            #[serde(default, deserialize_with = "lenient_number")]
+            assets: Option<f64>,
+            #[serde(default, deserialize_with = "lenient_number")]
+            packs: Option<f64>,
+        }
+        let a: Answer = match self.get("/api/v2/capabilities", JSON_CAP).await {
             Err(CoreError::NotFound) => return Ok(Capabilities::default()),
             other => other?,
         };
-        let has = |name: &str| v.get(name).and_then(serde_json::Value::as_u64).unwrap_or(0) >= 1;
+        let has = |v: Option<f64>| v.unwrap_or(0.0) >= 1.0;
         Ok(Capabilities {
-            changes: has("changes"),
-            library: has("library"),
-            assets: has("assets"),
-            packs: has("packs"),
+            changes: has(a.changes),
+            library: has(a.library),
+            assets: has(a.assets),
+            packs: has(a.packs),
         })
     }
 
@@ -64,7 +75,12 @@ impl Worker {
             .bearer_auth(self.session.token.expose())
             .send()
             .await?;
-        read_json(reply, TIMELINE_CAP).await
+        // a real page is at most 256 KB, plus one row of up to 2 MB (a pack's entry list): never a 32 MiB tree
+        match read_json(reply, CHANGES_CAP).await {
+            // a worker without D1 advertises the feed but cannot serve it
+            Err(CoreError::Server(text)) if text.starts_with("501") => Err(CoreError::NotFound),
+            other => other,
+        }
     }
 
     /// The library row's `kdf` and `masterKeyWrap` (WORKER_V2 §5). `NotFound`
@@ -286,6 +302,11 @@ use crate::http::JSON_CAP;
 pub(crate) const MANIFEST_CAP: usize = 1024 * 1024;
 /// A month of 50,000 items is ~10 MB of columns.
 const TIMELINE_CAP: usize = 32 * 1024 * 1024;
+/// One change-feed page: under 256 KB, or one row alone (a pack's entries, up to 1 MB). K5a Gate 3: 31 MiB
+/// of tiny rows decoded to 1.3 GB.
+const CHANGES_CAP: usize = 2 * 1024 * 1024;
+/// Items one list of a page may hold (a real page has at most 500 rows); counted while reading.
+pub const PAGE_LIST_CAP: usize = 2000;
 
 /// A worker reply as `T`: `401` → `SignedOut`, `404` → `NotFound`, any other
 /// failure → `Server` with the reply's own `message`, scrubbed and short.
@@ -396,15 +417,15 @@ impl AssetManifest {
 }
 
 /// The library row's keys (`GET /api/v2/library`, WORKER_V2 §5): opaque to the worker.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Default, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LibraryKeys {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_string")]
     pub kdf: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_string")]
     pub master_key_wrap: Option<String>,
-    #[serde(default)]
-    pub version: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_number")]
+    pub version: Option<f64>,
 }
 
 /// What a worker serves of contract v2 (`GET /api/v2/capabilities`). A worker
@@ -419,112 +440,120 @@ pub struct Capabilities {
 }
 
 /// One page of `GET /api/v2/changes` (K5a), decoded straight into types: a
-/// hostile answer never becomes a JSON tree.
+/// hostile answer never becomes a JSON tree. Every field is read leniently: a
+/// value of the wrong type is absent, never the end of the whole page.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChangesPage {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_string")]
     pub cursor: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_bool")]
     pub has_more: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_bool")]
     pub reset: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_list")]
     pub assets: Vec<ChangedAsset>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_strings")]
     pub deleted: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_list")]
     pub albums: Vec<ChangedAlbum>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_strings")]
     pub albums_deleted: Vec<String>,
     #[serde(default)]
     pub album_assets: Memberships,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_list")]
     pub packs: Vec<ChangedPack>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_strings")]
     pub packs_deleted: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_one")]
     pub library: Option<LibraryKeys>,
 }
 
-/// A photo as the change feed sends it (CONTRACT_V2 §4, AssetRow).
+impl ChangesPage {
+    /// Rows of every kind on the page (a real page holds at most 500).
+    pub fn items(&self) -> usize {
+        self.assets.len()
+            + self.deleted.len()
+            + self.albums.len()
+            + self.albums_deleted.len()
+            + self.album_assets.added.len()
+            + self.album_assets.removed.len()
+            + self.packs.len()
+            + self.packs_deleted.len()
+    }
+}
+
+/// A photo as the change feed sends it (CONTRACT_V2 §4, AssetRow). Without a string id it is skipped.
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChangedAsset {
-    pub id: String,
-    #[serde(default, rename = "type")]
-    pub kind: String,
-    #[serde(default)]
-    pub mime_type: String,
-    #[serde(default)]
-    pub file_size: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_string")]
+    pub id: Option<String>,
+    #[serde(default, rename = "type", deserialize_with = "lenient_string")]
+    pub kind: Option<String>,
+    #[serde(default, deserialize_with = "lenient_number")]
     pub width: Option<f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_number")]
     pub height: Option<f64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_number")]
     pub duration_ms: Option<f64>,
     /// UTC, as the worker groups months by it.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_string")]
     pub taken_at: Option<String>,
-    /// The wall clock, no zone; null with `time_zone` when the photo has no capture time.
-    #[serde(default)]
-    pub local_date_time: Option<String>,
-    /// `UTC`, `UTC+5`, `UTC-3:30`.
-    #[serde(default)]
+    /// `UTC`, `UTC+5`, `UTC-3:30`; null when the photo has no capture time.
+    #[serde(default, deserialize_with = "lenient_string")]
     pub time_zone: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_bool")]
     pub is_favorite: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_string")]
     pub visibility: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_string")]
     pub live_photo_video_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_string")]
     pub thumbhash: Option<String>,
-    #[serde(default)]
-    pub thumb: Option<FileRef>,
-    #[serde(default)]
-    pub preview: Option<FileRef>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_file_id")]
+    pub thumb: Option<String>,
+    #[serde(default, deserialize_with = "lenient_file_id")]
+    pub preview: Option<String>,
+    #[serde(default, deserialize_with = "lenient_string")]
     pub city: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_string")]
     pub country: Option<String>,
-    #[serde(default)]
-    pub encryption_version: Option<u32>,
+    #[serde(default, deserialize_with = "lenient_number")]
+    pub encryption_version: Option<f64>,
 }
 
-#[derive(Debug, Default, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FileRef {
-    pub file_id: String,
-    #[serde(default)]
-    pub encrypted: bool,
+impl ChangedAsset {
+    pub fn is_v2(&self) -> bool {
+        self.encryption_version == Some(2.0)
+    }
 }
 
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChangedAlbum {
+    #[serde(default, deserialize_with = "lenient_string_or_empty")]
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_string_or_empty")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_string")]
     pub description: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_string")]
     pub created_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_string")]
     pub updated_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_string")]
     pub thumbnail_asset_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_string")]
     pub order: Option<String>,
 }
 
-/// Album memberships as `[albumId, assetId]` pairs.
+/// Album memberships as `[albumId, assetId]` pairs; anything else in the lists is skipped.
 #[derive(Debug, Default, Deserialize)]
 pub struct Memberships {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_pairs")]
     pub added: Vec<(String, String)>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_pairs")]
     pub removed: Vec<(String, String)>,
 }
 
@@ -532,15 +561,97 @@ pub struct Memberships {
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChangedPack {
+    #[serde(default, deserialize_with = "lenient_string_or_empty")]
     pub id: String,
+    #[serde(default, deserialize_with = "lenient_string_or_empty")]
     pub file_id: String,
-    pub message_id: i64,
-    pub size: u64,
+    #[serde(default, deserialize_with = "lenient_number")]
+    pub message_id: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_number")]
+    pub size: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_string_or_empty")]
     pub entries: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_string_or_empty")]
     pub state: String,
-    #[serde(default)]
-    pub version: i64,
+    #[serde(default, deserialize_with = "lenient_number")]
+    pub version: Option<f64>,
+}
+
+// The feed's lenient readers: a field of the wrong type reads as absent.
+fn lenient_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::String(s) => Some(s),
+        _ => None,
+    })
+}
+fn lenient_string_or_empty<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(lenient_string(d)?.unwrap_or_default())
+}
+fn lenient_bool<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Bool(b) => b,
+        serde_json::Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+        _ => false,
+    })
+}
+/// Finite numbers only.
+fn lenient_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    Ok(serde_json::Value::deserialize(d)?
+        .as_f64()
+        .filter(|f| f.is_finite()))
+}
+/// `{fileId, encrypted}` → the file id.
+fn lenient_file_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(serde_json::Value::deserialize(d)?
+        .get("fileId")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned))
+}
+fn lenient_strings<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    lenient_list(d)
+}
+fn lenient_pairs<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Vec<(String, String)>, D::Error> {
+    lenient_list(d)
+}
+/// A list read one item at a time, never as a whole tree: past `PAGE_LIST_CAP` items the page is refused, and
+/// an item of the wrong shape is skipped. `null` is an empty list.
+fn lenient_list<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    struct Items<T>(std::marker::PhantomData<T>);
+    impl<'de, T: serde::de::DeserializeOwned> serde::de::Visitor<'de> for Items<T> {
+        type Value = Vec<T>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a list")
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Vec<T>, E> {
+            Ok(Vec::new())
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
+            let mut out = Vec::new();
+            let mut seen = 0;
+            while let Some(item) = seq.next_element::<serde_json::Value>()? {
+                seen += 1;
+                if seen > PAGE_LIST_CAP {
+                    return Err(serde::de::Error::custom("a change page out of bounds"));
+                }
+                out.extend(serde_json::from_value(item).ok());
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_any(Items(std::marker::PhantomData))
+}
+fn lenient_one<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).ok())
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

@@ -377,32 +377,35 @@ impl Core {
     /// fetched again.
     pub async fn sync_library(&self) -> Result<Synced, CoreError> {
         let (worker, index, alive) = self.library()?;
-        let syncing = self.syncing.clone();
-        let synced = if self.capabilities().await.changes {
-            // the change feed (K5a): only what changed; the months route reads the whole library on every call
-            let feed = self
+        // the change feed (K5a): only what changed; the months route reads the whole library on every call.
+        // A phone already on the feed stays on it when the capabilities cannot be read: the months route would
+        // drop rows it does not keep (archived ones), which the feed never sends again.
+        let feed = match self.capabilities().await {
+            Some(caps) => caps.changes,
+            None => index.changes_cursor()?.is_some(),
+        };
+        let synced = if feed {
+            let syncing = self.syncing.clone();
+            let (i, w, a) = (index.clone(), worker.clone(), alive.clone());
+            let result = self
                 .run(async move {
                     let _one = syncing.lock().await;
-                    crate::timeline::sync_changes(index, worker, alive).await
+                    crate::timeline::sync_changes(i, w, a).await
                 })
-                .await??;
-            for (id, json) in &feed.deleted {
-                let manifest = json
-                    .as_deref()
-                    .and_then(|j| serde_json::from_str::<AssetManifest>(j).ok())
-                    .map(Arc::new);
-                self.purge_kept(id, manifest)?;
+                .await
+                .and_then(|r| r);
+            // removals committed before a failed page are purged all the same (D36)
+            self.settle_feed(&index, &alive).await?;
+            match result {
+                // a worker that stopped serving the feed (rolled back, no D1)
+                Err(CoreError::NotFound) => {
+                    self.forget_capabilities();
+                    self.months_sync(worker, index, alive).await?
+                }
+                other => other?,
             }
-            if let Some(keys) = &feed.library {
-                self.library_row_changed(keys).await?;
-            }
-            feed.synced
         } else {
-            self.run(async move {
-                let _one = syncing.lock().await;
-                crate::timeline::sync(index, worker, crate::env::now_unix(), alive).await
-            })
-            .await??
+            self.months_sync(worker, index, alive).await?
         };
         // the storage fields in bulk, behind: the grid does not wait for them; a failure waits for the next sync
         if let Ok((worker, index, alive)) = self.library() {
@@ -428,6 +431,45 @@ impl Core {
             crate::timeline::fetch_manifests(&index, &worker, crate::env::now_unix(), &alive).await
         })
         .await?
+    }
+
+    /// K2's months route. The feed starts over if it comes back: its cursor would skip what this route dropped.
+    async fn months_sync(
+        &self,
+        worker: Arc<Worker>,
+        index: Arc<Index>,
+        alive: Arc<AtomicBool>,
+    ) -> Result<Synced, CoreError> {
+        index.forget_changes_cursor()?;
+        let syncing = self.syncing.clone();
+        self.run(async move {
+            let _one = syncing.lock().await;
+            crate::timeline::sync(index, worker, crate::env::now_unix(), alive).await
+        })
+        .await?
+    }
+
+    /// After a feed sync, finished or not: purges what the phone keeps of the photos the index removed
+    /// (queued with each removal, D36), and lets the stored library row reset a master it no longer names.
+    /// Stops when the account changed meanwhile: the queue belongs to the index it came from.
+    async fn settle_feed(&self, index: &Index, alive: &AtomicBool) -> Result<(), CoreError> {
+        for (id, json) in index.pending_purges()? {
+            if !alive.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let manifest = json
+                .as_deref()
+                .and_then(|j| serde_json::from_str::<AssetManifest>(j).ok())
+                .map(Arc::new);
+            self.purge_kept(&id, manifest)?;
+            index.purged(&id)?;
+        }
+        if let Some(keys) = index.library_row()?
+            && alive.load(Ordering::Relaxed)
+        {
+            self.library_row_changed(&keys).await?;
+        }
+        Ok(())
     }
 
     fn library(&self) -> Result<Library, CoreError> {
@@ -504,28 +546,33 @@ impl Core {
     /// Which contract v2 routes the account's worker serves, asked at most once
     /// an hour (the fleet rolls releases out over time). A failure answers none:
     /// today's routes still work.
-    async fn capabilities(&self) -> crate::worker::Capabilities {
-        let Ok((worker, cache)) = self.account.read().map_err(|_| ()).and_then(|account| {
+    /// `None` when they could not be read: a failure is never kept, so one bad launch does not decide the hour.
+    async fn capabilities(&self) -> Option<crate::worker::Capabilities> {
+        let (worker, cache) = self.account.read().ok().and_then(|account| {
             account
                 .as_ref()
                 .map(|a| (a.worker.clone(), a.capabilities.clone()))
-                .ok_or(())
-        }) else {
-            return Default::default();
-        };
+        })?;
         if let Some((caps, at)) = *lock(&cache)
             && at.elapsed() < CAPABILITIES_TTL
         {
-            return caps;
+            return Some(caps);
         }
         let caps = self
             .run(async move { worker.capabilities().await })
             .await
             .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default();
+            .and_then(Result::ok)?;
         *lock(&cache) = Some((caps, Instant::now()));
-        caps
+        Some(caps)
+    }
+
+    fn forget_capabilities(&self) {
+        if let Ok(account) = self.account.read()
+            && let Some(a) = account.as_ref()
+        {
+            *lock(&a.capabilities) = None;
+        }
     }
 
     /// The library row changed in the feed: a master in hand that the row no
