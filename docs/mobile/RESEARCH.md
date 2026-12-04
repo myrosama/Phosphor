@@ -855,3 +855,37 @@ documents) → ok:
   - PBKDF2 with 600,000 rounds took 88–101 ms.
 - **So the 64 KiB block holds on every browser** (CORE_PLAN §5.2). The real
   iPhone's Safari was not run: WebCrypto needs HTTPS there.
+
+**Test 6 (K5b, 2026-12-04, before the upload journal is designed)** — test
+account, test supergroup, documents of random bytes named `k5b-6*`, from the
+MacBook. No D1.
+- **6a, an album of three documents, the middle one empty:**
+  `sendMediaGroup` → `400 Bad Request: file must be non-empty`, and **no
+  message of it exists** between two marker messages (counted by
+  `forwardMessages` over the ids between them, which skips missing ids).
+  **A failing album is all or nothing**, at least for a document Telegram
+  refuses.
+- **6b, an answer lost:** the whole `sendMediaGroup` request (two 4 KB
+  documents) was written to a raw TLS socket, which was closed before reading
+  the reply. The retry that followed never reached Telegram: this network
+  reset its TLS handshake. Afterwards **exactly one copy of the album
+  existed**, so it was the send whose answer was lost. **Telegram carries out
+  a request whose answer never arrives**, and the Bot API has no idempotency
+  key, so a retry after a lost answer sends a second album.
+- **So the journal must treat a lost answer as "sent, ids unknown".** It
+  keeps each attempt's random document names and the chat's last known
+  message id; a sweep finds the attempt's messages above that id and deletes
+  them within 48 hours (test 1c). Messages are found the way this test's
+  clean-up did: `editMessageReplyMarkup` with no change answers "not found"
+  for a missing id and creates nothing; `forwardMessage` of an existing one
+  shows its file name, and the forward is deleted at once.
+- **Clean-up:** the test's three markers were deleted at the end; the lost
+  album's two messages, whose ids were never returned, were found that way
+  and deleted (with the sweep's own marker). The chat holds nothing of the
+  test.
+- **On the way:** this python.org Python has no CA store (Telegram sends its
+  self-signed root in the chain): the macOS system roots, exported with
+  `security find-certificate`, fixed it. Python's connections to
+  `api.telegram.org` were reset several times in a row while curl's were not;
+  the core's sends must already expect resets (they retry).
+
