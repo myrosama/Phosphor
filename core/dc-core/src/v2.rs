@@ -40,6 +40,8 @@ pub enum Role {
     Preview = 2,
     Thumbnail = 3,
     Micro = 4,
+    /// A thumbnail pack's index (K5b.1), sealed under the pack key.
+    PackIndex = 5,
 }
 
 /// Where a part belongs. Bound into its keys, so a part read in the wrong
@@ -99,6 +101,14 @@ pub fn block_count(len: u64) -> u64 {
 /// The exact stored length of a part of `len` plaintext bytes; `None` over a part.
 pub fn sealed_len(len: u64) -> Option<u64> {
     (len <= PART_SIZE).then(|| HEADER_LEN as u64 + len + TAG_LEN * block_count(len))
+}
+
+/// The plaintext length of a part stored in `sealed` bytes, when that is a
+/// length a part can have (a pack's trailer carries no length of its own).
+pub fn plain_len_of(sealed: u64) -> Option<u64> {
+    let body = sealed.checked_sub(HEADER_LEN as u64)?;
+    let len = body.checked_sub(TAG_LEN * body.div_ceil(BLOCK + TAG_LEN))?;
+    (sealed_len(len) == Some(sealed)).then_some(len)
 }
 
 /// The blocks and stored bytes that serve plaintext bytes `start..=end_inclusive`

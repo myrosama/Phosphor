@@ -13,6 +13,7 @@ pub mod index;
 pub mod keys;
 pub mod logging;
 pub mod media_server;
+pub mod pack;
 pub mod reader;
 pub mod sched;
 mod secret;

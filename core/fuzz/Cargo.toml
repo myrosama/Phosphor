@@ -35,3 +35,9 @@ path = "fuzz_targets/keys_parse.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "pack_parse"
+path = "fuzz_targets/pack_parse.rs"
+test = false
+doc = false

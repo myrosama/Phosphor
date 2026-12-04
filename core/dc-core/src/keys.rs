@@ -96,6 +96,11 @@ impl ObjectKey {
             bytes: Zeroizing::new(raw),
         }
     }
+
+    /// A key derived in the core (a pack key from the master), never stored.
+    pub(crate) fn derived(bytes: Zeroizing<[u8; 32]>) -> Self {
+        Self { bytes }
+    }
 }
 
 /// Where the phone keeps an opened master key between launches (the iPhone's
