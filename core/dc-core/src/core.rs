@@ -114,7 +114,12 @@ struct Account {
     headers: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     /// v2 videos whose start and `moov` were already fetched ahead.
     warmed: Arc<Mutex<std::collections::HashSet<String>>>,
+    /// The worker's contract v2 capabilities and when they were asked.
+    capabilities: Arc<Mutex<Option<(crate::worker::Capabilities, Instant)>>>,
 }
+
+/// How long the worker's capabilities are trusted before they are asked again.
+const CAPABILITIES_TTL: Duration = Duration::from_secs(3600);
 
 /// Videos remembered as fetched ahead; past it the set starts again.
 const WARMED_MAX: usize = 256;
@@ -326,6 +331,7 @@ impl Core {
             object_keys: Arc::default(),
             headers: Arc::default(),
             warmed: Arc::default(),
+            capabilities: Arc::default(),
         });
         Ok(())
     }
@@ -372,12 +378,32 @@ impl Core {
     pub async fn sync_library(&self) -> Result<Synced, CoreError> {
         let (worker, index, alive) = self.library()?;
         let syncing = self.syncing.clone();
-        let synced = self
-            .run(async move {
+        let synced = if self.capabilities().await.changes {
+            // the change feed (K5a): only what changed; the months route reads the whole library on every call
+            let feed = self
+                .run(async move {
+                    let _one = syncing.lock().await;
+                    crate::timeline::sync_changes(index, worker, alive).await
+                })
+                .await??;
+            for (id, json) in &feed.deleted {
+                let manifest = json
+                    .as_deref()
+                    .and_then(|j| serde_json::from_str::<AssetManifest>(j).ok())
+                    .map(Arc::new);
+                self.purge_kept(id, manifest)?;
+            }
+            if let Some(keys) = &feed.library {
+                self.library_row_changed(keys).await?;
+            }
+            feed.synced
+        } else {
+            self.run(async move {
                 let _one = syncing.lock().await;
                 crate::timeline::sync(index, worker, crate::env::now_unix(), alive).await
             })
-            .await??;
+            .await??
+        };
         // the storage fields in bulk, behind: the grid does not wait for them; a failure waits for the next sync
         if let Ok((worker, index, alive)) = self.library() {
             let fetching = self.fetching.clone();
@@ -427,7 +453,19 @@ impl Core {
         let index = self.index()?;
         let stored = index
             .manifest(asset_id, 0)?
-            .and_then(|json| serde_json::from_str::<AssetManifest>(&json).ok());
+            .and_then(|json| serde_json::from_str::<AssetManifest>(&json).ok())
+            .map(Arc::new);
+        self.purge_kept(asset_id, stored)?;
+        index.remove_asset(asset_id)
+    }
+
+    /// Everything the phone keeps of a photo, except its index row: its key,
+    /// its chunks and headers in memory, its pictures on disk (D36).
+    fn purge_kept(
+        &self,
+        asset_id: &str,
+        stored: Option<Arc<AssetManifest>>,
+    ) -> Result<(), CoreError> {
         let (cached, headers) = {
             let account = self.account.read().map_err(|_| poisoned())?;
             let a = account.as_ref().ok_or(CoreError::SignedOut)?;
@@ -438,7 +476,7 @@ impl Core {
                 a.headers.clone(),
             )
         };
-        if let Some(m) = stored.map(Arc::new).or(cached) {
+        if let Some(m) = stored.or(cached) {
             let mut headers = lock(&headers);
             for file_id in m
                 .chunks
@@ -460,7 +498,61 @@ impl Core {
                 }
             }
         }
-        index.remove_asset(asset_id)
+        Ok(())
+    }
+
+    /// Which contract v2 routes the account's worker serves, asked at most once
+    /// an hour (the fleet rolls releases out over time). A failure answers none:
+    /// today's routes still work.
+    async fn capabilities(&self) -> crate::worker::Capabilities {
+        let Ok((worker, cache)) = self.account.read().map_err(|_| ()).and_then(|account| {
+            account
+                .as_ref()
+                .map(|a| (a.worker.clone(), a.capabilities.clone()))
+                .ok_or(())
+        }) else {
+            return Default::default();
+        };
+        if let Some((caps, at)) = *lock(&cache)
+            && at.elapsed() < CAPABILITIES_TTL
+        {
+            return caps;
+        }
+        let caps = self
+            .run(async move { worker.capabilities().await })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        *lock(&cache) = Some((caps, Instant::now()));
+        caps
+    }
+
+    /// The library row changed in the feed: a master in hand that the row no
+    /// longer names goes, with the kept copy (as `master_changed`, without the request).
+    async fn library_row_changed(
+        &self,
+        keys: &crate::worker::LibraryKeys,
+    ) -> Result<(), CoreError> {
+        let state = {
+            let account = self.account.read().map_err(|_| poisoned())?;
+            account.as_ref().ok_or(CoreError::SignedOut)?.master.clone()
+        };
+        let row_id = keys
+            .master_key_wrap
+            .as_deref()
+            .and_then(crate::keys::blob_master_id);
+        let mut st = state.lock().await;
+        if let (Some(held), Some(row_id)) = (&st.key, row_id)
+            && held.id() != row_id
+        {
+            if let Some(store) = self.key_store.get() {
+                store.set(MASTER_SLOT, None);
+            }
+            st.key = None;
+            st.failed = None;
+        }
+        Ok(())
     }
 
     /// Where opened master keys are kept between launches: the app's Keychain.

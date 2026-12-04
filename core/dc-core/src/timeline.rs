@@ -25,6 +25,72 @@ pub struct Synced {
     pub refused: Vec<String>,
 }
 
+/// What a change-feed sync did beyond the months (K5a).
+#[derive(Debug, Default)]
+pub struct FeedSynced {
+    pub synced: Synced,
+    /// Photos gone, each with its stored manifest, for the purge of what the phone kept (D36).
+    pub deleted: Vec<(String, Option<String>)>,
+    /// The library row, when it changed (another master, a rewrap).
+    pub library: Option<crate::worker::LibraryKeys>,
+}
+
+/// Pages one feed sync may take before stopping (500 rows each); the rest come next time.
+const MAX_PAGES: usize = 1000;
+
+/// The change feed into the index (K5a). Pages until `hasMore` is false, each
+/// page and its cursor in one transaction, so an interrupted sync resumes; a
+/// `reset` starts over (at most three a call). A first sync, or one after a
+/// reset, ends by removing every row it did not send.
+pub async fn sync_changes(
+    index: Arc<Index>,
+    worker: Arc<Worker>,
+    alive: Arc<AtomicBool>,
+) -> Result<FeedSynced, CoreError> {
+    let mut cursor = index.changes_cursor()?;
+    if cursor.is_none() {
+        index.begin_full_sync()?;
+    }
+    let mut out = FeedSynced::default();
+    let mut months = std::collections::BTreeSet::new();
+    let mut resets = 0;
+    for _ in 0..MAX_PAGES {
+        if !alive.load(Ordering::Relaxed) {
+            return Err(CoreError::SignedOut);
+        }
+        let page = worker.changes(cursor.as_deref()).await?;
+        if page.reset {
+            resets += 1;
+            if resets > 3 {
+                return Err(CoreError::Server(
+                    "the change feed keeps starting over".to_owned(),
+                ));
+            }
+            index.begin_full_sync()?;
+            cursor = None;
+            continue;
+        }
+        let applied = index.apply_changes(&page)?;
+        months.extend(applied.months);
+        out.deleted.extend(applied.deleted);
+        if applied.library.is_some() {
+            out.library = applied.library;
+        }
+        if !page.has_more {
+            out.deleted.extend(index.finish_full_sync()?);
+            break;
+        }
+        // a page with more to come but no cursor would ask for the same page forever
+        cursor = Some(
+            page.cursor
+                .ok_or_else(|| CoreError::Server("a change page without its cursor".to_owned()))?,
+        );
+    }
+    index.rebuild_months()?;
+    out.synced.fetched = months.into_iter().collect();
+    Ok(out)
+}
+
 /// The app's rule (TimelineStore.reload): a month is fetched again when it was never stored, its count changed,
 /// the rows it holds do not match its count, it is one of the two newest, or once a day for all of them.
 /// `alive` turns false at sign-out or another sign-in: the sync stops before its next batch.

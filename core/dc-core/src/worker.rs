@@ -31,6 +31,42 @@ impl Worker {
         read_json(reply, cap).await
     }
 
+    /// Which contract v2 routes this worker serves. An old worker's `{}` (or a
+    /// 404) is none of them.
+    pub async fn capabilities(&self) -> Result<Capabilities, CoreError> {
+        let v: serde_json::Value = match self.get("/api/v2/capabilities", JSON_CAP).await {
+            Err(CoreError::NotFound) => return Ok(Capabilities::default()),
+            other => other?,
+        };
+        let has = |name: &str| v.get(name).and_then(serde_json::Value::as_u64).unwrap_or(0) >= 1;
+        Ok(Capabilities {
+            changes: has("changes"),
+            library: has("library"),
+            assets: has("assets"),
+            packs: has("packs"),
+        })
+    }
+
+    /// One page of the change feed after `cursor` (none: a first sync).
+    pub async fn changes(&self, cursor: Option<&str>) -> Result<ChangesPage, CoreError> {
+        let mut query = vec![("limit", "500")];
+        if let Some(c) = cursor {
+            query.push(("cursor", c));
+        }
+        let url = reqwest::Url::parse_with_params(
+            &format!("{}/api/v2/changes", self.session.worker_url),
+            query,
+        )
+        .map_err(|_| CoreError::BadAddress)?;
+        let reply = self
+            .http
+            .get(url)
+            .bearer_auth(self.session.token.expose())
+            .send()
+            .await?;
+        read_json(reply, TIMELINE_CAP).await
+    }
+
     /// The library row's `kdf` and `masterKeyWrap` (WORKER_V2 §5). `NotFound`
     /// from a worker without contract v2.
     pub async fn library_keys(&self) -> Result<LibraryKeys, CoreError> {
@@ -360,13 +396,151 @@ impl AssetManifest {
 }
 
 /// The library row's keys (`GET /api/v2/library`, WORKER_V2 §5): opaque to the worker.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LibraryKeys {
     #[serde(default)]
     pub kdf: Option<String>,
     #[serde(default)]
     pub master_key_wrap: Option<String>,
+    #[serde(default)]
+    pub version: Option<i64>,
+}
+
+/// What a worker serves of contract v2 (`GET /api/v2/capabilities`). A worker
+/// before R9 answers `{}` with 200 (its catch-all), so the names decide, never
+/// the status.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Capabilities {
+    pub changes: bool,
+    pub library: bool,
+    pub assets: bool,
+    pub packs: bool,
+}
+
+/// One page of `GET /api/v2/changes` (K5a), decoded straight into types: a
+/// hostile answer never becomes a JSON tree.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangesPage {
+    #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default)]
+    pub reset: bool,
+    #[serde(default)]
+    pub assets: Vec<ChangedAsset>,
+    #[serde(default)]
+    pub deleted: Vec<String>,
+    #[serde(default)]
+    pub albums: Vec<ChangedAlbum>,
+    #[serde(default)]
+    pub albums_deleted: Vec<String>,
+    #[serde(default)]
+    pub album_assets: Memberships,
+    #[serde(default)]
+    pub packs: Vec<ChangedPack>,
+    #[serde(default)]
+    pub packs_deleted: Vec<String>,
+    #[serde(default)]
+    pub library: Option<LibraryKeys>,
+}
+
+/// A photo as the change feed sends it (CONTRACT_V2 §4, AssetRow).
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangedAsset {
+    pub id: String,
+    #[serde(default, rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub mime_type: String,
+    #[serde(default)]
+    pub file_size: u64,
+    #[serde(default)]
+    pub width: Option<f64>,
+    #[serde(default)]
+    pub height: Option<f64>,
+    #[serde(default)]
+    pub duration_ms: Option<f64>,
+    /// UTC, as the worker groups months by it.
+    #[serde(default)]
+    pub taken_at: Option<String>,
+    /// The wall clock, no zone; null with `time_zone` when the photo has no capture time.
+    #[serde(default)]
+    pub local_date_time: Option<String>,
+    /// `UTC`, `UTC+5`, `UTC-3:30`.
+    #[serde(default)]
+    pub time_zone: Option<String>,
+    #[serde(default)]
+    pub is_favorite: bool,
+    #[serde(default)]
+    pub visibility: Option<String>,
+    #[serde(default)]
+    pub live_photo_video_id: Option<String>,
+    #[serde(default)]
+    pub thumbhash: Option<String>,
+    #[serde(default)]
+    pub thumb: Option<FileRef>,
+    #[serde(default)]
+    pub preview: Option<FileRef>,
+    #[serde(default)]
+    pub city: Option<String>,
+    #[serde(default)]
+    pub country: Option<String>,
+    #[serde(default)]
+    pub encryption_version: Option<u32>,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileRef {
+    pub file_id: String,
+    #[serde(default)]
+    pub encrypted: bool,
+}
+
+#[derive(Debug, Default, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangedAlbum {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub thumbnail_asset_id: Option<String>,
+    #[serde(default)]
+    pub order: Option<String>,
+}
+
+/// Album memberships as `[albumId, assetId]` pairs.
+#[derive(Debug, Default, Deserialize)]
+pub struct Memberships {
+    #[serde(default)]
+    pub added: Vec<(String, String)>,
+    #[serde(default)]
+    pub removed: Vec<(String, String)>,
+}
+
+/// A thumbnail pack's directory row (K5); `entries` is sealed and opaque.
+#[derive(Debug, Default, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangedPack {
+    pub id: String,
+    pub file_id: String,
+    pub message_id: i64,
+    pub size: u64,
+    pub entries: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub version: i64,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

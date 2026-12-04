@@ -24,7 +24,7 @@ pub const VIDEO_KEEP_SECS: u64 = 24 * 3600;
 pub const MISSING_KEEP_SECS: u64 = 24 * 3600;
 
 /// The schema this core writes; `PRAGMA user_version`. Forward-only migrations.
-const SCHEMA: i64 = 1;
+const SCHEMA: i64 = 2;
 
 /// One asset as the grid needs it: the worker's `timeline/bucket` columns, one row.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -74,7 +74,7 @@ impl Index {
             .map_err(failed)?;
         match version {
             0 => conn
-                .execute_batch(&format!(
+                .execute_batch(
                     "BEGIN;
                      CREATE TABLE months (bucket TEXT PRIMARY KEY, count INTEGER NOT NULL,
                          loaded INTEGER NOT NULL DEFAULT 0);
@@ -100,17 +100,32 @@ impl Index {
                      );
                      CREATE INDEX assets_by_month ON assets (month, pos);
                      CREATE TABLE manifests (id TEXT PRIMARY KEY, json TEXT NOT NULL, fetched_at INTEGER NOT NULL);
-                     PRAGMA user_version = {SCHEMA};
-                     COMMIT;"
-                ))
+                     PRAGMA user_version = 1;
+                     COMMIT;",
+                )
                 .map_err(failed)?,
-            SCHEMA => {}
+            1 | SCHEMA => {}
             // Derived data: a newer app's index is refused, never rewritten; the caller rebuilds it from the worker.
             newer => {
                 return Err(CoreError::Internal(format!(
                     "the library index was written by a newer app (schema {newer}); it will be rebuilt"
                 )));
             }
+        }
+        if version < 2 {
+            // K5a: the change feed's tables. Memberships have no foreign keys: one can come before its album.
+            conn.execute_batch(
+                "BEGIN;
+                 ALTER TABLE assets ADD COLUMN sync_gen INTEGER;
+                 CREATE INDEX assets_by_live ON assets (live_photo_video_id);
+                 CREATE TABLE albums (id TEXT PRIMARY KEY, json TEXT NOT NULL);
+                 CREATE TABLE album_assets (album_id TEXT NOT NULL, asset_id TEXT NOT NULL,
+                     PRIMARY KEY (album_id, asset_id));
+                 CREATE TABLE packs (id TEXT PRIMARY KEY, json TEXT NOT NULL);
+                 PRAGMA user_version = 2;
+                 COMMIT;",
+            )
+            .map_err(failed)?;
         }
         Ok(Self {
             conn: Mutex::new(conn),
@@ -285,7 +300,9 @@ impl Index {
             .prepare(
                 "SELECT id, is_image, is_favorite, file_created_at, local_offset_hours, ratio, duration_ms,
                         live_photo_video_id, city, country, thumbhash, created_at, owner_id, visibility
-                 FROM assets WHERE month = ?1 ORDER BY pos",
+                 FROM assets WHERE month = ?1 AND id NOT IN (SELECT live_photo_video_id FROM assets
+                     WHERE live_photo_video_id IS NOT NULL)
+                 ORDER BY pos, file_created_at DESC, id",
             )
             .map_err(failed)?;
         q.query_map([bucket], |r| {
@@ -476,6 +493,250 @@ impl Index {
             .map_err(failed)
     }
 
+    /// The change feed's cursor (K5a), `None` before a first sync or after a reset.
+    pub fn changes_cursor(&self) -> Result<Option<String>, CoreError> {
+        self.meta("changes_cursor")
+    }
+
+    /// A first sync (or one after `reset`) starts: rows it does not send by
+    /// its end are gone (`finish_full_sync`).
+    pub fn begin_full_sync(&self) -> Result<(), CoreError> {
+        let generation = crate::env::now_unix().to_string();
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(failed)?;
+        tx.execute("DELETE FROM meta WHERE key = 'changes_cursor'", [])
+            .map_err(failed)?;
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('changes_gen', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [&generation],
+        )
+        .map_err(failed)?;
+        tx.commit().map_err(failed)
+    }
+
+    /// One page of the feed, and its cursor, in one transaction: an
+    /// interrupted sync resumes after the last page applied. Returns the
+    /// months touched, the photos gone (with their stored manifests, so the
+    /// caller can purge what the phone kept of them) and a library row.
+    pub fn apply_changes(
+        &self,
+        page: &crate::worker::ChangesPage,
+    ) -> Result<FeedApplied, CoreError> {
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(failed)?;
+        let generation: Option<i64> = tx
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'changes_gen'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(failed)?
+            .and_then(|g| g.parse().ok());
+        let mut out = FeedApplied::default();
+        for a in &page.assets {
+            if !crate::worker::valid_asset_id(&a.id) {
+                continue; // as the timeline's rows: a bad id is left out, the rest kept
+            }
+            let Some(row) = feed_row(a) else { continue };
+            let month = month_of(&row.file_created_at);
+            if let Some(old) = tx
+                .query_row("SELECT month FROM assets WHERE id = ?1", [&a.id], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()
+                .map_err(failed)?
+            {
+                out.months.insert(old);
+            }
+            out.months.insert(month.clone());
+            // a stored manifest naming other pictures (a heal job made new ones) goes; the bulk step fetches it again
+            let stored: Option<String> = tx
+                .query_row("SELECT json FROM manifests WHERE id = ?1", [&a.id], |r| {
+                    r.get(0)
+                })
+                .optional()
+                .map_err(failed)?;
+            if let Some(json) = stored
+                && let Ok(m) = serde_json::from_str::<crate::worker::AssetManifest>(&json)
+                && (m.thumb_id
+                    != a.thumb
+                        .as_ref()
+                        .map(|t| t.file_id.clone())
+                        .unwrap_or_default()
+                    || m.preview_id
+                        != a.preview
+                            .as_ref()
+                            .map(|p| p.file_id.clone())
+                            .unwrap_or_default()
+                    || m.is_v2() != (a.encryption_version == Some(2)))
+            {
+                tx.execute("DELETE FROM manifests WHERE id = ?1", [&a.id])
+                    .map_err(failed)?;
+            }
+            tx.execute(
+                "INSERT INTO assets (id, month, pos, is_image, is_favorite, file_created_at, local_offset_hours, ratio,
+                     duration_ms, live_photo_video_id, city, country, thumbhash, created_at, owner_id, visibility, sync_gen)
+                 VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL, ?13, ?14)
+                 ON CONFLICT(id) DO UPDATE SET month = excluded.month, pos = 0, is_image = excluded.is_image,
+                     is_favorite = excluded.is_favorite, file_created_at = excluded.file_created_at,
+                     local_offset_hours = excluded.local_offset_hours, ratio = excluded.ratio,
+                     duration_ms = excluded.duration_ms, live_photo_video_id = excluded.live_photo_video_id,
+                     city = excluded.city, country = excluded.country, thumbhash = excluded.thumbhash,
+                     visibility = excluded.visibility, sync_gen = COALESCE(excluded.sync_gen, sync_gen)",
+                params![
+                    row.id, month, row.is_image, row.is_favorite, row.file_created_at, row.local_offset_hours,
+                    row.ratio, row.duration_ms, row.live_photo_video_id, row.city, row.country, row.thumbhash,
+                    row.visibility, generation
+                ],
+            )
+            .map_err(failed)?;
+        }
+        for id in &page.deleted {
+            if let Some(gone) = take_asset(&tx, id)? {
+                out.months.insert(gone.1);
+                out.deleted.push((id.clone(), gone.0));
+            }
+        }
+        for album in &page.albums {
+            let json =
+                serde_json::to_string(album).map_err(|e| CoreError::Internal(e.to_string()))?;
+            tx.execute(
+                "INSERT INTO albums (id, json) VALUES (?1, ?2) ON CONFLICT(id) DO UPDATE SET json = excluded.json",
+                params![album.id, json],
+            )
+            .map_err(failed)?;
+        }
+        for id in &page.albums_deleted {
+            tx.execute("DELETE FROM albums WHERE id = ?1", [id])
+                .map_err(failed)?;
+            tx.execute("DELETE FROM album_assets WHERE album_id = ?1", [id])
+                .map_err(failed)?;
+        }
+        for (album, asset) in &page.album_assets.added {
+            tx.execute(
+                "INSERT OR IGNORE INTO album_assets (album_id, asset_id) VALUES (?1, ?2)",
+                params![album, asset],
+            )
+            .map_err(failed)?;
+        }
+        for (album, asset) in &page.album_assets.removed {
+            tx.execute(
+                "DELETE FROM album_assets WHERE album_id = ?1 AND asset_id = ?2",
+                params![album, asset],
+            )
+            .map_err(failed)?;
+        }
+        for pack in &page.packs {
+            let json =
+                serde_json::to_string(pack).map_err(|e| CoreError::Internal(e.to_string()))?;
+            tx.execute(
+                "INSERT INTO packs (id, json) VALUES (?1, ?2) ON CONFLICT(id) DO UPDATE SET json = excluded.json",
+                params![pack.id, json],
+            )
+            .map_err(failed)?;
+        }
+        for id in &page.packs_deleted {
+            tx.execute("DELETE FROM packs WHERE id = ?1", [id])
+                .map_err(failed)?;
+        }
+        if let Some(library) = &page.library {
+            let json =
+                serde_json::to_string(library).map_err(|e| CoreError::Internal(e.to_string()))?;
+            put_meta(&tx, "library", &json)?;
+            out.library = Some(library.clone());
+        }
+        match &page.cursor {
+            Some(cursor) => put_meta(&tx, "changes_cursor", cursor)?,
+            None => {
+                tx.execute("DELETE FROM meta WHERE key = 'changes_cursor'", [])
+                    .map_err(failed)?;
+            }
+        }
+        tx.commit().map_err(failed)?;
+        Ok(out)
+    }
+
+    /// The end of a first sync (or one after a reset): every row it did not
+    /// send is gone, with its stored manifest returned for the purge.
+    pub fn finish_full_sync(&self) -> Result<Vec<(String, Option<String>)>, CoreError> {
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(failed)?;
+        let Some(generation) = tx
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'changes_gen'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(failed)?
+            .and_then(|g| g.parse::<i64>().ok())
+        else {
+            return Ok(Vec::new());
+        };
+        let stale: Vec<String> = {
+            let mut q = tx
+                .prepare("SELECT id FROM assets WHERE sync_gen IS NULL OR sync_gen != ?1")
+                .map_err(failed)?;
+            q.query_map([generation], |r| r.get(0))
+                .map_err(failed)?
+                .collect::<Result<_, _>>()
+                .map_err(failed)?
+        };
+        let mut gone = Vec::new();
+        for id in stale {
+            if let Some((manifest, _)) = take_asset(&tx, &id)? {
+                gone.push((id, manifest));
+            }
+        }
+        tx.execute("DELETE FROM meta WHERE key = 'changes_gen'", [])
+            .map_err(failed)?;
+        tx.commit().map_err(failed)?;
+        Ok(gone)
+    }
+
+    /// The months and their counts from the rows themselves (the feed sends no
+    /// months): what the grid shows, Live Photo motion videos left out as the
+    /// worker does.
+    pub fn rebuild_months(&self) -> Result<(), CoreError> {
+        let mut conn = self.conn();
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(failed)?;
+        tx.execute_batch(
+            "DELETE FROM months;
+             INSERT INTO months (bucket, count, loaded)
+                 SELECT month, COUNT(*), 1 FROM assets
+                 WHERE (visibility IS NULL OR visibility != 'archive')
+                   AND id NOT IN (SELECT live_photo_video_id FROM assets WHERE live_photo_video_id IS NOT NULL)
+                 GROUP BY month;",
+        )
+        .map_err(failed)?;
+        tx.commit().map_err(failed)
+    }
+
+    /// The thumbnail packs' directory rows (K5).
+    pub fn packs(&self) -> Result<Vec<crate::worker::ChangedPack>, CoreError> {
+        let conn = self.conn();
+        let mut q = conn.prepare("SELECT json FROM packs").map_err(failed)?;
+        let rows: Vec<String> = q
+            .query_map([], |r| r.get(0))
+            .map_err(failed)?
+            .collect::<Result<_, _>>()
+            .map_err(failed)?;
+        Ok(rows
+            .iter()
+            .filter_map(|j| serde_json::from_str(j).ok())
+            .collect())
+    }
+
     pub fn set_manifest(&self, id: &str, json: &str, fetched_at: u64) -> Result<(), CoreError> {
         put_manifest(&self.conn(), id, json, fetched_at)
     }
@@ -486,6 +747,100 @@ fn put_manifest(conn: &Connection, id: &str, json: &str, fetched_at: u64) -> Res
         "INSERT INTO manifests (id, json, fetched_at) VALUES (?1, ?2, ?3)
          ON CONFLICT(id) DO UPDATE SET json = excluded.json, fetched_at = excluded.fetched_at",
         params![id, json, i64::try_from(fetched_at).unwrap_or(i64::MAX)],
+    )
+    .map(|_| ())
+    .map_err(failed)
+}
+
+/// What one page of the feed changed (K5a).
+#[derive(Debug, Default)]
+pub struct FeedApplied {
+    pub months: std::collections::BTreeSet<String>,
+    /// Photos gone, each with its stored manifest (for the purge of what the phone kept).
+    pub deleted: Vec<(String, Option<String>)>,
+    pub library: Option<crate::worker::LibraryKeys>,
+}
+
+/// The worker's month: the UTC capture date's (`timeline.ts`), so a feed row
+/// lands where the months route put it.
+fn month_of(taken_at: &str) -> String {
+    let ym = taken_at
+        .get(..7)
+        .filter(|s| s.len() == 7)
+        .unwrap_or("1970-01");
+    format!("{ym}-01T00:00:00.000Z")
+}
+
+/// `UTC`, `UTC+5`, `UTC-3:30` as hours.
+fn offset_hours(zone: &str) -> Option<f64> {
+    let rest = zone.strip_prefix("UTC")?;
+    if rest.is_empty() {
+        return Some(0.0);
+    }
+    let (sign, rest) = match rest.split_at_checked(1)? {
+        ("+", r) => (1.0, r),
+        ("-", r) => (-1.0, r),
+        _ => return None,
+    };
+    let (h, m) = rest.split_once(':').unwrap_or((rest, "0"));
+    let (h, m): (f64, f64) = (h.parse().ok()?, m.parse().ok()?);
+    (h <= 14.0 && m < 60.0).then_some(sign * (h + m / 60.0))
+}
+
+/// A feed row as the grid's row.
+fn feed_row(a: &crate::worker::ChangedAsset) -> Option<Row> {
+    let taken = a.taken_at.clone()?;
+    let ratio = match (a.width, a.height) {
+        (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some(w / h),
+        _ => None,
+    };
+    Some(Row {
+        id: a.id.clone(),
+        is_image: a.kind != "VIDEO",
+        is_favorite: a.is_favorite,
+        file_created_at: taken,
+        local_offset_hours: a.time_zone.as_deref().and_then(offset_hours),
+        ratio,
+        #[allow(clippy::cast_possible_truncation)] // milliseconds of a video
+        duration_ms: a.duration_ms.filter(|d| d.is_finite() && *d >= 0.0).map(|d| d as i64),
+        live_photo_video_id: a.live_photo_video_id.clone(),
+        city: a.city.clone(),
+        country: a.country.clone(),
+        thumbhash: a.thumbhash.clone(),
+        created_at: None,
+        owner_id: None,
+        visibility: a.visibility.clone(),
+    })
+}
+
+/// Removes a photo's row and stored manifest; returns the manifest and the
+/// row's month when there was a row.
+fn take_asset(
+    tx: &rusqlite::Transaction<'_>,
+    id: &str,
+) -> Result<Option<(Option<String>, String)>, CoreError> {
+    let month: Option<String> = tx
+        .query_row("SELECT month FROM assets WHERE id = ?1", [id], |r| r.get(0))
+        .optional()
+        .map_err(failed)?;
+    let Some(month) = month else { return Ok(None) };
+    let manifest: Option<String> = tx
+        .query_row("SELECT json FROM manifests WHERE id = ?1", [id], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(failed)?;
+    tx.execute("DELETE FROM manifests WHERE id = ?1", [id])
+        .map_err(failed)?;
+    tx.execute("DELETE FROM assets WHERE id = ?1", [id])
+        .map_err(failed)?;
+    Ok(Some((manifest, month)))
+}
+
+fn put_meta(tx: &rusqlite::Transaction<'_>, key: &str, value: &str) -> Result<(), CoreError> {
+    tx.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, value],
     )
     .map(|_| ())
     .map_err(failed)
