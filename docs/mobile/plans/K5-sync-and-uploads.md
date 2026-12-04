@@ -57,7 +57,9 @@ Without it, K2's months and bulk manifests stay, unchanged.
 - **A `library` change** (another master, a rewrap) resets the master state,
   with the kept-copy rule from K4's Gate 3.
 - **Dates:** `localDateTime` (no zone) and `timeZone` feed the grid; when
-  both are null, `takenAt` is used.
+  both are null, `takenAt` is used. *(As built: `takenAt` (UTC) and the
+  offset from `timeZone`, as K2's rows carry them; `localDateTime` is not
+  read.)*
 - **Storage fields:**
   - the feed's `thumb` and `preview` file ids go into the stored manifest;
   - the rest (parts, `objectKey`, sizes, `moov`) still come from bulk
@@ -166,8 +168,8 @@ No in-process send that only works in the foreground.
   - `capabilities()` reads the names (an old worker's `{}` is none);
   - `changes(cursor)` decodes straight into typed rows (`ChangesPage`,
     `ChangedAsset`, albums, memberships, packs, the library row).
-- **The index, schema 2:** added in place; K2's rows are kept, and the first
-  feed sync tags them.
+- **The index, schema 2, then 3 after Gate 3:** added in place; K2's rows
+  are kept, and the first feed sync tags them.
   - albums, `album_assets` (no foreign keys), packs, the library row in
     `meta`, the cursor in `meta`, a sync generation on rows.
   - Each page and its cursor are applied in one transaction.
@@ -175,7 +177,8 @@ No in-process send that only works in the foreground.
     not send. Its generation is a counter, never the clock (see below).
   - **Months are rebuilt from the rows,** by the UTC capture month as
     `timeline.ts` groups them. Live Photo motion videos are left out, and
-    `archive` is not counted.
+    only `timeline` rows are counted (Gate 3: `hidden` and `locked` were
+    counted too). Each month's positions are rebuilt with it.
   - A stored manifest is forgotten only when the feed shows other pictures
     (the thumb or preview id, or the format), so a first sync does not
     refetch them all.
@@ -183,7 +186,8 @@ No in-process send that only works in the foreground.
   - with `changes` in the capabilities (asked at most hourly), the feed;
     otherwise K2's months, unchanged;
   - photos the feed deletes are purged from what the phone keeps (key,
-    chunks, headers, pictures on disk; D36);
+    chunks, headers, pictures on disk; D36), through a queue in the index
+    written with each removal (Gate 3);
   - a library row naming another master resets the kept one.
   - The bulk manifest step stays behind the sync: AssetRow carries no
     storage fields yet (asked of Linux).
@@ -216,3 +220,95 @@ No in-process send that only works in the foreground.
     on every launch (~5,200 rows).
 - **Not yet:** the operator's iPhone, and a change made on the website
   arriving through the feed (to do once, by hand).
+
+## K5a Gate 3 (2026-12-04): two reviews, then fixes (5c8e0de)
+
+Two separate agents reviewed faf93f3 and 7e4856f: one for correctness, one
+for security. Both ran the tests (290 passed) and made no network calls.
+
+**Fixed:**
+- **Purges lost when a sync was cut short** (HIGH from the security review,
+  MEDIUM from the other). A page committed its removals, but the list of
+  photos to purge lived only in memory: a later failed page, an error at the
+  end, or a killed app lost it, and the feed never sends that photo again.
+  - Now a `purges` table is written in the same transaction as each removal
+    and drained after every sync, finished or not. A row goes only after its
+    purge.
+  - A deleted id the phone never stored is queued too (its key may be held
+    from search); a stored manifest whose pictures changed queues the old
+    pictures.
+  - The library row is read back from the index after every sync, so a
+    changed master is never missed either.
+- **One page could take 1.3 GB of memory** (HIGH, measured by the reviewer:
+  31 MiB of `{"id":""}`). The page cap was the timeline's 32 MiB.
+  - Now 2 MiB (a page is under 256 KB, or one row alone; a pack's entries are
+    at most 1 MB on the worker), and every list is read one item at a time:
+    past 2,000 items the page is refused before more is decoded.
+- **A `{}` page emptied the library** (an old worker's catch-all, a broken
+  proxy): it cleared the cursor, and the next full sync removed every row.
+  Now a page with no cursor and no `reset` is refused, and a page without a
+  cursor never erases the stored one.
+- **A failed capabilities read was kept for an hour as "none".** One offline
+  launch sent every sync for an hour down the months route (~5,200 D1 rows
+  each), which also dropped the archived rows the feed had stored.
+  - Now a failure is never kept. A phone with a feed cursor stays on the
+    feed when the capabilities cannot be read.
+  - A real "none", or a `/changes` answering 404 or 501 (no D1 behind the
+    worker), goes to the months route and clears the cursor, so the feed
+    starts over when it returns.
+- **K4.2's fetch-ahead was blind for feed rows:** every feed row had
+  position 0, and its filter let `locked` photos and Live Photo videos in.
+  Positions are now rebuilt per month, and the filter is the app's.
+- **Months counted `hidden` and `locked` photos.** A month of only locked
+  photos then showed nothing and sent the app to the worker on every load.
+  Only `timeline` is counted now. `Index::month` still returns every row, as
+  K2's columns did: the app hides anything but `timeline` (`isHidden`).
+- **A reset left stale albums, memberships and packs.** They carry the sync
+  generation too (schema 3).
+- **One badly typed field stopped the feed for good.** Every field is now
+  read leniently: a value of the wrong type is absent, a row without a
+  string id is skipped. Fields never read (`mimeType`, `fileSize`,
+  `localDateTime`, `encrypted`) were dropped.
+- **Nothing was bounded.** Ids (album, pack, membership, deleted, Live
+  Photo) must look like asset ids; a pack's file id must be URL-safe
+  base64 of at most 256 characters; album text, library fields, city,
+  country and thumbhash are capped; the cursor is at most 4,096 characters.
+- **A slow worker could hang the sync:** each page now has a 60 s limit end
+  to end.
+- **A worker repeating the same cursor with `hasMore`** cost 1,000 calls a
+  sync. It is now an error. Empty `hasMore` pages with a moved cursor are
+  sent on purpose by `changes.ts` and are accepted (CONTRACT_V2 §9.8
+  amended).
+- **LOW items fixed:** `UTC+-inf` and similar zones (digits only now); an
+  infinite ratio (clamped to 0.01–100); a photo with no `takenAt` was
+  skipped and then purged by a full sync (now the current month, as
+  `timeline.ts`); a purge or library check acting on an account signed in
+  meanwhile (each step checks the captured `alive` flag); the bulk manifest
+  step writing back the manifest, and wrapped key, of a photo removed
+  meanwhile (checked inside its write now).
+
+**Not changed, on purpose:**
+- The manifest-forget rule looks only at the thumb and preview ids and the
+  format, not changed chunks, the playback copy or a shredded `objectKey`.
+  A video's manifest expires after a day and a photo's after 30, and a read
+  that fails refetches it.
+- A future `trashed` list would be ignored silently. Trash will arrive with
+  a capability bump, which the core checks.
+
+**Tests added:**
+- `dc-sim`: after every sync attempt, finished or failed, no purge is left
+  in the phone's index (read from its SQLite file). Turned back to the old
+  code, it fails: 65 purges left at seed 3 round 20.
+- `dc-sim`: a relaunch whose capabilities read fails stays on the feed (no
+  months-route call); a `501` feed falls back, clears the cursor, and the
+  feed's return syncs the phone back to the worker. Turned back to the old
+  code, it fails.
+- The simulation's expectation is now written from K2's rule (timeline rows
+  only), not copied from the core's, and its library includes `locked`
+  photos.
+- Unit tests: purges queued with removals, with new pictures and for ids
+  never stored; a reset clearing albums, memberships and packs; months and
+  positions; lenient pages and the list cap; zones, dates and ratios; bulk
+  manifests never bringing back a removed photo.
+- `cargo test --workspace` and `cargo clippy --workspace --all-targets` pass.
+

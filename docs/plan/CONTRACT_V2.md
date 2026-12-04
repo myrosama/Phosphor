@@ -342,6 +342,15 @@ Linux's side is [`WORKER_V2.md`](WORKER_V2.md) (on main). Answers to its
    - **asked:** an explicit `hasMore` in every page. The core loops while it
      is true, and treats `hasMore: true` with no rows as an error, never as
      the end.
+   - **Amended (Mac, 2026-12-04, K5a Gate 3):** `changes.ts` sends an empty
+     `hasMore: true` page on purpose when a scan passes only rows it does not
+     send, with the cursor moved on. The core accepts that. Its error is
+     `hasMore: true` with **the same cursor it asked with**. It also refuses
+     a page with no cursor and no `reset` (an old worker's `{}`), a cursor over
+     4,096 characters, a list over 2,000 items and a body over 2 MiB (a page is
+     under 256 KB, or one row alone: a pack's entries are at most 1 MB). A
+     `501` from `/changes` (no D1 behind the worker) sends the phone back to
+     the months route, and the feed starts over when it returns.
 9. **The first sync of a library that predates the counter: a two-phase
    cursor** `(phase, rev, id)`:
    - **Phase A:** `rev = 0 AND id > ?` on the primary key reads each old row
