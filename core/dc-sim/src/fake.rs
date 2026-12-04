@@ -36,10 +36,14 @@ pub struct Faults {
     pub encrypted: bool,
     /// A worker not yet updated: no bulk manifest route (404).
     pub old_worker: bool,
+    /// Every Nth `/api/v2/changes` call fails (500): a sync cut short at any page; 0 = never.
+    pub changes_fail_every: u64,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Stats {
+    /// `/api/v2/changes` calls answered (the feed's cost, counted offline).
+    pub changes_calls: u64,
     pub sends: usize,
     pub albums: usize,
     pub refused_429: usize,
@@ -79,6 +83,8 @@ struct State {
     sends_window: VecDeque<Instant>,
     paused_until: Option<Instant>,
     assets: Vec<Asset>,
+    /// Contract v2's change feed on Linux's real SQL (K5a); `None` = a worker before R9.
+    feed: Option<crate::feed::Feed>,
     stats: Stats,
 }
 
@@ -120,6 +126,7 @@ impl Fake {
             sends_window: VecDeque::new(),
             paused_until: None,
             assets: Vec::new(),
+            feed: None,
             stats: Stats::default(),
         }));
         let shared = state.clone();
@@ -139,6 +146,23 @@ impl Fake {
             }
         });
         Self { url, state, server }
+    }
+
+    /// A worker with contract v2's change feed (R9+): `/api/v2/changes` on a real SQLite log.
+    pub fn enable_feed(&self) {
+        self.state.lock().unwrap().feed = Some(crate::feed::Feed::new());
+    }
+
+    /// Changes the feed's library as another device or the website would (SQL on its tables; the triggers log).
+    pub fn with_feed<T>(&self, change: impl FnOnce(&mut crate::feed::Feed) -> T) -> T {
+        change(
+            self.state
+                .lock()
+                .unwrap()
+                .feed
+                .as_mut()
+                .expect("enable_feed first"),
+        )
     }
 
     /// Moves the fake's wall clock on (the 48-hour delete rule).
@@ -501,6 +525,37 @@ impl State {
         body: &[u8],
     ) -> Reply {
         match (method.as_str(), path) {
+            // a worker before R9 answers its catch-all `{}` with 200 (docs/API.md)
+            ("GET", "/api/v2/capabilities") => reply(
+                StatusCode::OK,
+                if self.feed.is_some() {
+                    json!({"changes": 1, "library": 1, "assets": 1, "packs": 1})
+                } else {
+                    json!({})
+                },
+            ),
+            ("GET", "/api/v2/changes") if self.feed.is_some() => {
+                self.stats.changes_calls += 1;
+                let every = self.faults.changes_fail_every;
+                if every > 0 && self.stats.changes_calls.is_multiple_of(every) {
+                    return reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"message": "injected"}),
+                    );
+                }
+                let param = |name: &str| {
+                    query
+                        .split('&')
+                        .find_map(|kv| kv.strip_prefix(&format!("{name}=")).map(str::to_owned))
+                };
+                let limit = param("limit")
+                    .and_then(|l| l.parse().ok())
+                    .filter(|l| (1..=500).contains(l))
+                    .unwrap_or(500);
+                let cursor = param("cursor");
+                let page = self.feed.as_mut().unwrap().page(cursor.as_deref(), limit);
+                reply(StatusCode::OK, page)
+            }
             ("POST", "/api/auth/login") => reply(
                 StatusCode::OK,
                 json!({"accessToken": "sim-token", "userId": "sim-user", "name": "Sim", "workerUrl": null}),

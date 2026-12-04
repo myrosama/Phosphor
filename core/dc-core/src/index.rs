@@ -501,11 +501,20 @@ impl Index {
     /// A first sync (or one after `reset`) starts: rows it does not send by
     /// its end are gone (`finish_full_sync`).
     pub fn begin_full_sync(&self) -> Result<(), CoreError> {
-        let generation = crate::env::now_unix().to_string();
         let mut conn = self.conn();
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(failed)?;
+        // a counter, never the clock: two full syncs within one second must not share a generation
+        let generation: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(CAST(value AS INTEGER)), 0) + 1 FROM meta WHERE key = 'changes_gen_seq'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(failed)?;
+        let generation = generation.to_string();
+        put_meta(&tx, "changes_gen_seq", &generation)?;
         tx.execute("DELETE FROM meta WHERE key = 'changes_cursor'", [])
             .map_err(failed)?;
         tx.execute(
