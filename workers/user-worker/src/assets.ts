@@ -1,5 +1,5 @@
 import type { Env } from './index';
-import { requireAuth, firestoreGet, firestoreSet, firestoreDelete, firestoreQuery, json } from './helpers';
+import { requireAuth, firestoreGet, firestoreSet, firestoreDelete, firestoreQuery, json, durationToMs, msToDurationText, localTimeOf } from './helpers';
 import sizeOf from 'image-size';
 import { normalizePhotoManifest } from './contracts';
 import { getFlagsForUser } from './feature-flags';
@@ -62,11 +62,30 @@ function webAppOrigin(request: Request, env: Env): string {
 // Anything else aborts its entire sync, so writes are filtered against this
 // set (sync.ts clamps again on emit, for rows written before this guard).
 const VALID_VISIBILITY = new Set(['timeline', 'hidden', 'archive', 'locked']);
+
+/** An edit of the taken date (Immich's dateTimeOriginal): keep the client's text,
+ *  time zone and all, as the photo's EXIF time, and move the photo on the
+ *  timeline, which sorts by fileCreatedAt in UTC. Unreadable values are ignored. */
+function takenAtUpdate(v: unknown): { dateTimeOriginal: string; fileCreatedAt: string } | null {
+  if (typeof v !== 'string') return null;
+  const text = v.trim();
+  // An ISO date and time, from 1800 to next year; anything else is ignored.
+  if (text.length > 64 || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(text)) return null;
+  const t = Date.parse(text);
+  if (Number.isNaN(t)) return null;
+  const year = new Date(t).getUTCFullYear();
+  if (year < 1800 || year > new Date().getUTCFullYear() + 1) return null;
+  // No rolled-over dates: 30 February must not quietly become 1 March.
+  const off = /([+-])(\d{2}):?(\d{2})?$/.exec(text);
+  const offsetMs = off ? (off[1] === '-' ? -1 : 1) * (Number(off[2]) * 60 + Number(off[3] || 0)) * 60000 : 0;
+  if (new Date(t + offsetMs).toISOString().slice(0, 10) !== text.slice(0, 10)) return null;
+  return { dateTimeOriginal: text, fileCreatedAt: new Date(t).toISOString() };
+}
 // Bumped when the EXIF extraction logic improves so the lazy backfill re-checks
 // already-parsed photos. v2: re-check photos that got camera EXIF but no GPS
 // (the old backfill skipped any row with `make` set, so HEIC photos whose GPS
 // was missed never recovered a location).
-const EXIF_PARSE_VERSION = 2;
+export const EXIF_PARSE_VERSION = 2;
 
 // Module-level file_path cache. Telegram file paths are valid for ~1 hour;
 // caching them avoids the getFile round-trip on every thumbnail request.
@@ -295,6 +314,7 @@ export async function handleAssets(request: Request, env: Env, path: string, url
   // not yet a preview), instead of rescanning the whole timeline.
   if (path === '/api/assets/pending-thumbnail-fix' && request.method === 'GET') {
     if (!env.DB) return json({ ids: [] });
+    await ensureDeduplicationSchema(env.DB); // the v2 columns the filters below name
     const qp = new URL(request.url).searchParams;
     // ?type=video — returns video assets that have no thumbnail yet (used by the
     // "Fix video thumbnails" utility). Kept separate from the default (images) so
@@ -303,7 +323,7 @@ export async function handleAssets(request: Request, env: Env, path: string, url
       // Exclude live-photo partners — they're paired MOVs, not standalone videos
       const rows = await env.DB.prepare(
         `SELECT id FROM photos
-           WHERE ownerId = ? AND (isTrashed = 0 OR isTrashed IS NULL)
+           WHERE ownerId = ? AND (isTrashed = 0 OR isTrashed IS NULL) AND encryptionVersion IS NULL
              AND mimeType LIKE 'video/%'
              AND (telegramThumbId IS NULL OR telegramThumbId = '')
              AND id NOT IN (SELECT livePhotoVideoId FROM photos WHERE livePhotoVideoId IS NOT NULL AND ownerId = ?)
@@ -331,6 +351,7 @@ export async function handleAssets(request: Request, env: Env, path: string, url
     const rows = await env.DB.prepare(
       `SELECT id FROM photos
          WHERE ownerId = ? AND (isTrashed = 0 OR isTrashed IS NULL) AND mimeType LIKE 'image/%'
+           AND encryptionVersion IS NULL
            AND ( ${where} )
          LIMIT 5000`
     ).bind(uid).all();
@@ -404,6 +425,24 @@ export async function handleAssets(request: Request, env: Env, path: string, url
   if (resourceId && request.method === 'HEAD' &&
       (path.endsWith('/video/playback') || path.endsWith('/original') || path.includes('/file/') || path.endsWith('/thumbnail'))) {
     return handleMediaHead(env, uid, resourceId, idToken, path);
+  }
+  // Many manifests in one call (up to 500), so a client showing a month needs
+  // one request, not one per tile. Same shape as the single route; ids that are
+  // unknown, deleted or not the caller's come back in `missing`.
+  if (path === '/api/assets/dc-manifests' && request.method === 'POST') {
+    const body = (await request.json().catch(() => null)) as any;
+    const raw: unknown[] = Array.isArray(body?.ids) ? body.ids : [];
+    if (raw.length === 0 || raw.length > 500 || raw.some((x) => typeof x !== 'string' || x.length === 0 || x.length > 64)) {
+      return json({ message: 'ids: 1 to 500 asset ids' }, 400);
+    }
+    const ids = [...new Set(raw as string[])];
+    if (!env.DB) return json({ message: 'Needs the worker database' }, 501);
+    const rows = (await loadOwnedPhotos(env, uid, ids)).filter((p) => !p.isTrashed && !p.purgedAt);
+    const found = new Set(rows.map((p) => p.id));
+    return json({
+      manifests: rows.map((p) => ({ id: p.id, ...toAssetManifest(D1Adapter.normalizeRow(p)) })),
+      missing: ids.filter((id) => !found.has(id)),
+    });
   }
   // Tiny metadata endpoint for the Photos web service worker. Returns the
   // Telegram file ids + encryption mode so the browser can read bytes straight
@@ -543,19 +582,20 @@ export async function handleAssets(request: Request, env: Env, path: string, url
 
     // Per-user media-fix counts (requires D1).
     if (env.DB) {
+      await ensureDeduplicationSchema(env.DB); // the v2 columns the filters below name
       // Use exactly the same WHERE as pending-thumbnail-fix default so the count
       // matches what the HEIC fixer and video fixer actually process.
       const [heicRow, videoRow] = await Promise.all([
         env.DB.prepare(
           `SELECT COUNT(*) as c FROM photos WHERE ownerId = ? AND (isTrashed = 0 OR isTrashed IS NULL)
-           AND mimeType LIKE 'image/%'
+           AND mimeType LIKE 'image/%' AND encryptionVersion IS NULL
            AND ((isHeic = 1 OR mimeType LIKE '%hei%') AND (telegramPreviewId IS NULL OR telegramPreviewId = ''))`
         ).bind(uid).first<{ c: number }>(),
         // Exclude live-photo partner MOVs — those are paired stills, not standalone videos.
         // A video is a live-photo partner when another photo's livePhotoVideoId points to it.
         env.DB.prepare(
           `SELECT COUNT(*) as c FROM photos WHERE ownerId = ? AND (isTrashed = 0 OR isTrashed IS NULL)
-           AND mimeType LIKE 'video/%' AND (telegramThumbId IS NULL OR telegramThumbId = '')
+           AND mimeType LIKE 'video/%' AND (telegramThumbId IS NULL OR telegramThumbId = '') AND encryptionVersion IS NULL
            AND id NOT IN (SELECT livePhotoVideoId FROM photos WHERE livePhotoVideoId IS NOT NULL AND ownerId = ?)`
         ).bind(uid, uid).first<{ c: number }>(),
       ]);
@@ -687,6 +727,8 @@ async function handleUpdateAsset(request: Request, env: Env, uid: string, assetI
   if (dto.description !== undefined) updates.description = dto.description;
   if (dto.latitude !== undefined) updates.latitude = dto.latitude;
   if (dto.longitude !== undefined) updates.longitude = dto.longitude;
+  if (typeof dto.visibility === 'string' && VALID_VISIBILITY.has(dto.visibility)) updates.visibility = dto.visibility;
+  Object.assign(updates, takenAtUpdate(dto.dateTimeOriginal));
 
   if (Object.keys(updates).length > 0) {
     if (env.DB) {
@@ -741,7 +783,7 @@ async function handleDeleteAssets(request: Request, env: Env, uid: string, idTok
   // Leave the library first: a photo whose messages are gone must never stay
   // visible. Sync tells every device (AssetDeleteV1). Its parts are forgotten
   // only once Telegram confirmed the delete; until then Empty Trash retries.
-  await updateOwnRows(env.DB, uid, all.map((r) => r.id), 'isTrashed = 1');
+  await updateOwnRows(env.DB, uid, all.map((r) => r.id), 'isTrashed = 1, objectKey = NULL');
   // Earlier deletions Telegram hasn't confirmed ride along, so they finish
   // without anyone pressing Empty Trash (the phone has no such button).
   const taken = new Set(all.map((r) => r.id));
@@ -764,7 +806,7 @@ async function updateOwnRows(db: any, uid: string, ids: string[], set: string, v
   const stmts = [];
   for (let i = 0; i < ids.length; i += ROWS_PER_STATEMENT) {
     const part = ids.slice(i, i + ROWS_PER_STATEMENT);
-    stmts.push(db.prepare(`UPDATE photos SET ${set} WHERE ownerId = ? AND id IN (${part.map(() => '?').join(', ')})`)
+    stmts.push(db.prepare(`UPDATE photos SET ${set} WHERE +ownerId = ? AND id IN (${part.map(() => '?').join(', ')})`)
       .bind(...values, uid, ...part));
   }
   if (stmts.length > 0) await db.batch(stmts);
@@ -890,6 +932,7 @@ async function handleBulkUpdate(request: Request, env: Env, uid: string, idToken
   if (body.visibility !== undefined && VALID_VISIBILITY.has(body.visibility)) {
     updates.visibility = body.visibility;
   }
+  Object.assign(updates, takenAtUpdate(body.dateTimeOriginal));
 
   if (Object.keys(updates).length > 0) {
     if (env.DB) {
@@ -979,7 +1022,7 @@ async function fetchTelegramThumb(
 // ALTER and swallow the "duplicate column name" error silently.
 // ────────────────────────────────────────────────────────────────────────────
 let dedupSchemaReady = false;
-async function ensureDeduplicationSchema(db: any): Promise<void> {
+export async function ensureDeduplicationSchema(db: any): Promise<void> {
   if (dedupSchemaReady) return;
   const addColumn = async (sql: string) => {
     try { await db.prepare(sql).run(); } catch { /* column already exists */ }
@@ -1023,6 +1066,15 @@ async function ensureDeduplicationSchema(db: any): Promise<void> {
   // /video/playback so the browser can play it; the ORIGINAL is untouched and
   // still served for download. Mirrors the HEIC→JPEG preview idea, for video.
   await addColumn('ALTER TABLE photos ADD COLUMN telegramPlaybackChunks TEXT');
+  // Contract v2 (WORKER_V2 §3b): photos the core uploads in the v2 format.
+  // objectKey and ext are opaque to the worker; objectKey NULL = shredded (D36).
+  await addColumn('ALTER TABLE photos ADD COLUMN encryptionVersion INTEGER');
+  await addColumn('ALTER TABLE photos ADD COLUMN keySource TEXT');
+  await addColumn('ALTER TABLE photos ADD COLUMN objectKey TEXT');
+  await addColumn('ALTER TABLE photos ADD COLUMN previewSize INTEGER');
+  await addColumn('ALTER TABLE photos ADD COLUMN moovOffset INTEGER');
+  await addColumn('ALTER TABLE photos ADD COLUMN moovLength INTEGER');
+  await addColumn('ALTER TABLE photos ADD COLUMN ext TEXT');
   try {
     await db.prepare(
       'CREATE INDEX IF NOT EXISTS idx_photos_dedup ON photos(ownerId, deviceAssetId, deviceId)'
@@ -1292,7 +1344,10 @@ async function handleUploadImpl(request: Request, env: Env, uid: string, idToken
     const fileCreatedAt = (formData.get('fileCreatedAt') as string) || new Date().toISOString();
     const fileModifiedAt = (formData.get('fileModifiedAt') as string) || new Date().toISOString();
     const durationRaw = formData.get('duration') ? (formData.get('duration') as string) : null;
-    const duration = (!durationRaw || durationRaw === '0' || durationRaw === '0.000' || durationRaw === '0:00:00.00000') ? null : durationRaw;
+    // Stored as Immich text, whatever form the app sent (the iPhone app sends
+    // bare milliseconds); zero or unreadable is no duration.
+    const durationMsIn = durationToMs(durationRaw);
+    const duration = durationMsIn == null ? null : msToDurationText(durationMsIn);
     
     const fileSize = file ? file.size : parseInt(formData.get('fileSize') as string) || 0;
     const fileName = file ? file.name : (formData.get('fileName') as string) || 'unknown';
@@ -1418,6 +1473,7 @@ async function handleUploadImpl(request: Request, env: Env, uid: string, idToken
     let encryptionMode = isEncryptedByServer ? 'server' : 'off';
     let thumbEncrypted = false;
     let telegramPreviewId: string | null = null;
+    let uploadVisibility: string | undefined;
     let telegramPlaybackChunks: string | null = null;
     let clientSentExif = false;
     let pendingThumbGen: any = null;
@@ -1436,6 +1492,9 @@ async function handleUploadImpl(request: Request, env: Env, uid: string, idToken
         // is dropped, never a failed upload.
         const previewId = formData.get('telegramPreviewId');
         if (typeof previewId === 'string' && /^[A-Za-z0-9_-]{1,256}$/.test(previewId)) telegramPreviewId = previewId;
+        // A photo hidden or locked on the phone arrives that way.
+        const vis = formData.get('visibility');
+        if (typeof vis === 'string' && VALID_VISIBILITY.has(vis)) uploadVisibility = vis;
         // The phone's 720p H.264 copy of a video other players can't show
         // (SPEC P2-9), stored as {size, chunks} like the server-made one.
         if (mimeType.startsWith('video/')) telegramPlaybackChunks = clientPlayback(formData.get('telegramPlaybackChunks'), formData.get('playbackSize'));
@@ -1762,6 +1821,7 @@ async function handleUploadImpl(request: Request, env: Env, uid: string, idToken
     const photo = {
       id: assetId,
       ownerId: uid,
+      visibility: uploadVisibility,
       fileName,
       fileSize,
       mimeType,
@@ -1887,6 +1947,7 @@ async function loadPhotoById(env: Env, uid: string, assetId: string, idToken: st
 async function handleReplaceVideo(request: Request, env: Env, uid: string, assetId: string, idToken: string): Promise<Response> {
   const photo = await loadPhotoById(env, uid, assetId, idToken);
   if (!photo) return json({ message: 'Asset not found' }, 404);
+  if (photo.encryptionVersion != null) return json({ message: 'A photo in the v2 format is changed by the app' }, 409);
   if (!env.DB) return json({ message: 'Not supported without D1' }, 400);
 
   const config = await getCachedConfig<any>(env, uid, idToken, 'telegram');
@@ -1956,6 +2017,7 @@ async function handleReplaceVideo(request: Request, env: Env, uid: string, asset
 async function handlePlaybackRendition(request: Request, env: Env, uid: string, assetId: string, idToken: string): Promise<Response> {
   const photo = await loadPhotoById(env, uid, assetId, idToken);
   if (!photo) return json({ message: 'Asset not found' }, 404);
+  if (photo.encryptionVersion != null) return json({ message: 'A photo in the v2 format is changed by the app' }, 409);
   if (!env.DB) return json({ message: 'Not supported without D1' }, 400);
   await ensureDeduplicationSchema(env.DB); // guarantee telegramPlaybackChunks column exists
 
@@ -2008,6 +2070,7 @@ async function handlePlaybackRendition(request: Request, env: Env, uid: string, 
 async function handleThumbnailUpload(request: Request, env: Env, uid: string, assetId: string, idToken: string): Promise<Response> {
   const photo = await loadPhotoById(env, uid, assetId, idToken);
   if (!photo) return json({ message: 'Asset not found' }, 404);
+  if (photo.encryptionVersion != null) return json({ message: 'A photo in the v2 format is changed by the app' }, 409);
 
   const config = await getCachedConfig<any>(env, uid, idToken, 'telegram');
   if (!config) return json({ message: 'No config' }, 500);
@@ -2610,8 +2673,9 @@ function toAssetResponseDto(photo: any, ownerId: string): any {
   );
 
   // Live photos should not expose duration (prevents GIF treatment in gallery)
-  const effectiveDuration = photo.livePhotoVideoId ? null :
-    (!photo.duration || photo.duration === '0' || photo.duration === '0.000' || photo.duration === '0:00:00.00000') ? null : photo.duration;
+  const durationMs = photo.livePhotoVideoId ? null : durationToMs(photo.duration);
+  const effectiveDuration = durationMs == null ? null : msToDurationText(durationMs);
+  const local = localTimeOf(photo.dateTimeOriginal, photo.fileCreatedAt);
 
   return {
     id,
@@ -2623,7 +2687,7 @@ function toAssetResponseDto(photo: any, ownerId: string): any {
     originalPath: `/upload/${id}`,
     fileCreatedAt: photo.fileCreatedAt || photo.uploadedAt || new Date().toISOString(),
     fileModifiedAt: photo.uploadedAt || new Date().toISOString(),
-    localDateTime: photo.fileCreatedAt || new Date().toISOString(),
+    localDateTime: local?.localDateTime || photo.fileCreatedAt || new Date().toISOString(),
     updatedAt: photo.uploadedAt || new Date().toISOString(),
     isFavorite: !!photo.isFavorite,
     isArchived: photo.visibility === 'archive',
@@ -2632,6 +2696,7 @@ function toAssetResponseDto(photo: any, ownerId: string): any {
     isEdited: false,
     hasMetadata: true,
     duration: effectiveDuration,
+    durationMs,
     ownerId,
     thumbhash: photo.thumbhash || null,
     visibility: photo.visibility || 'timeline',
@@ -2643,7 +2708,7 @@ function toAssetResponseDto(photo: any, ownerId: string): any {
       // it String? and Dart's strict parse rejects a number.
       orientation: photo.orientation != null ? String(photo.orientation) : null,
       dateTimeOriginal: photo.dateTimeOriginal || photo.fileCreatedAt || null,
-      modifyDate: null, timeZone: null, lensModel: photo.lensModel || null,
+      modifyDate: null, timeZone: local?.timeZone || null, lensModel: photo.lensModel || null,
       fNumber: typeof photo.fNumber === 'number' ? photo.fNumber : null,
       focalLength: typeof photo.focalLength === 'number' ? photo.focalLength : null,
       iso: typeof photo.iso === 'number' ? photo.iso : null,
@@ -2740,7 +2805,7 @@ async function loadOwnedPhotos(env: Env, uid: string, ids: string[]): Promise<an
     const slice = ids.slice(i, i + 80);
     const placeholders = slice.map(() => '?').join(',');
     const rows = await env.DB!.prepare(
-      `SELECT * FROM photos WHERE ownerId = ? AND id IN (${placeholders})`
+      `SELECT * FROM photos WHERE +ownerId = ? AND id IN (${placeholders})`
     ).bind(uid, ...slice).all();
     out.push(...(rows.results || []));
   }
@@ -2886,7 +2951,7 @@ export async function backfillExifBatch(env: Env, uid: string, idToken: string, 
     // stamped to the current version so a genuinely GPS-less photo isn't retried.
     const rows = (await env.DB.prepare(
       `SELECT * FROM photos
-       WHERE ownerId = ? AND mimeType LIKE 'image/%'
+       WHERE ownerId = ? AND mimeType LIKE 'image/%' AND encryptionVersion IS NULL
          AND latitude IS NULL
          AND (exifChecked IS NULL OR exifChecked < ?)
          AND (make IS NOT NULL OR exifChecked IS NULL OR exifChecked = 0)
@@ -2937,7 +3002,8 @@ export async function backfillExifBatch(env: Env, uid: string, idToken: string, 
               if (typeof ex.iso === 'number') patch.iso = ex.iso;
               if (ex.exposureTime) patch.exposureTime = ex.exposureTime;
               if (ex.orientation !== undefined) patch.orientation = String(ex.orientation);
-              if (ex.dateTimeOriginal) patch.dateTimeOriginal = ex.dateTimeOriginal;
+              // A date the owner set by hand is never replaced by the file's.
+              if (ex.dateTimeOriginal && !photo.dateTimeOriginal) patch.dateTimeOriginal = ex.dateTimeOriginal;
               if (photo.latitude == null && typeof ex.latitude === 'number' && typeof ex.longitude === 'number') {
                 patch.latitude = ex.latitude;
                 patch.longitude = ex.longitude;

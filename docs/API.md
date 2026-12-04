@@ -106,6 +106,7 @@ through the worker. They are protected by the owner gate, not by obscurity.
 | POST | `/api/assets/{id}/thumbnail` | yes | web backfills, **mobile iOS bg** |
 | POST | `/api/assets/{id}/playback-rendition` | yes | web `video-backfill.ts` |
 | GET | `/api/assets/{id}/dc-manifest` | yes | Photos SW |
+| POST | `/api/assets/dc-manifests` | yes | native core (K2): `{ids}` (1–500) → `{manifests: [{id, …same as the single route}], missing: [ids]}`; deleted, unknown or another owner's ids are `missing` |
 | GET | `/api/assets/pending-thumbnail-fix` | yes | web fix modals |
 | GET | `/api/assets/zke-status` | yes | web nav bar, Drive util |
 | GET | `/api/assets/{id}/ocr` | **no** | web — answered early in `index.ts:166` |
@@ -142,8 +143,21 @@ the key material is missing, rather than silently storing plaintext.
 
 | Method | Path | Auth | Callers |
 |---|---|---|---|
-| GET | `/api/timeline/buckets` | yes | web timeline |
-| GET | `/api/timeline/bucket` | yes | web timeline |
+| GET | `/api/timeline/buckets` | yes | web timeline, iPhone app |
+| GET | `/api/timeline/bucket` | yes | web timeline, iPhone app |
+
+Both honour `visibility` as Immich does: a named visibility gives just that
+view (`timeline` is the main timeline); no visibility (albums, favourites,
+trash) gives timeline and archive; `all` gives everything. Locked and hidden
+photos appear only when asked for. A month's count and its contents always
+agree, and `order=asc` lists months oldest first. The month contents carry
+`duration` as Immich text (`HH:MM:SS.ffffff`, what the website reads) and
+`durationMs`, whole milliseconds or null (what the apps read); uploads may send
+either form. After an edit of `dateTimeOriginal` with an offset, the asset's
+`localDateTime` is the wall-clock time, `exifInfo.timeZone` is `UTC±H`, and the
+month's `localOffsetHours` carries the offset. A date read from the file
+(camera time ending in `Z`) takes its offset from `fileCreatedAt`. `GET /api/assets/{id}` and
+search results carry `durationMs` too.
 
 Both accept `albumId`; `personId` and `tagId` are accepted and return **empty**,
 never the whole library. Each request also dispatches exactly **one** background
@@ -180,6 +194,25 @@ in the store talks to servers of many ages.
 Never emitted, though mobile asks for them: `AlbumV1`, `PartnerV1`, `MemoryV1`,
 `StackV1`, `PersonV1`, `AssetFaceV1`, `UserMetadataV1`, `AssetExifV1`.
 
+### Sync for the native apps — `changes.ts` (requires `env.DB`)
+
+| Route | Does |
+|---|---|
+| `GET /api/v2/capabilities` | `{ changes: 1, library: 1, assets: 1, packs: 1 }`. A worker before R9 answers `{}` with 200 (its catch-all route), so check for the names, never the status |
+| `GET /api/v2/changes?cursor=&limit=` | one page: `{ cursor, hasMore, reset, assets, deleted, albums, albumsDeleted, albumAssets: { added, removed }, packs, packsDeleted, library }` |
+| `GET /api/v2/library` | `{ kdf, masterKeyWrap, version }`, nulls when unset (R10) |
+| `PUT /api/v2/library` | `{ kdf, masterKeyWrap }` set only when both are unset, answering what is stored with `created`; with `ifVersion`, a compare-and-swap (409 and the stored row when stale) (R10) |
+| `POST /api/v2/assets` | bulk create, at most 10 v2 photos and one pack: `{ items, pack }` → `{ results: [{ id, created } \| { id, duplicateOf } \| { id, error }], pack }` (R10; shapes in WORKER_V2 §3b) |
+
+No `cursor` starts a first sync. Store `cursor` as it comes and send it back;
+call again while `hasMore` is true. `reset: true` means start again with no
+cursor. Pages hold at most 500 rows (`limit` 1 to 500) or about 256 KB. An item
+can come more than once; apply by id. `assets` items are AssetRow (CONTRACT_V2
+§4, plus `description`, `city`, `country`; no per-row `rev`; `localDateTime`
+without a zone and `timeZone` beside it). Memberships may name an album or
+photo not received yet, or one sent as deleted. Design:
+`docs/plan/WORKER_V2.md` §3.
+
 ### Albums — `albums.ts`
 
 `GET`/`POST /api/albums`; `GET`/`PATCH`/`DELETE /api/albums/{id}`;
@@ -202,6 +235,19 @@ Not served, and 404 if called: `PUT /api/albums/assets`,
 | POST | `/api/search/metadata` | yes | real results from D1 |
 | GET | `/api/search/suggestions`, `/explore`, `/places`, `/cities` | no | `[]` |
 | POST | `/api/search/smart` | no | empty assets envelope |
+
+`/api/search/metadata` takes two shapes. The website sends Immich's older flat
+body (`q`, `type`, `isFavorite`, `takenAfter`, ...). The apps send Immich v3.2's
+`{ filter, size, orderBy, cursor }`; supported filter fields are `type`,
+`visibility`, `isFavorite`, `isMotion`, `trashedAt`, `takenAt`, `createdAt`,
+`city`, `country`, `make`, `model`, `lensModel`, `originalFileName`,
+`albumIds` and `hasAlbums`, with the operators `eq`, `ne`, `gt`, `gte`, `lt`,
+`lte`, `like`, `any` and `all`. `personIds`, `tagIds`, `ocr` and any unknown
+field or operator match nothing, never the whole library. Deleted photos come
+back only when the filter names `trashedAt`; locked photos and Live Photo video
+parts (`hidden`) only when it names a `visibility`. Pages: `size` (max 1000)
+and the returned `nextCursor`. A filter with more than 20 fields or an `any` /
+`all` list longer than 500 is refused (400).
 
 There is no smart search, no people and no places in the isolated per-user
 model. These return empty **shaped** results rather than 404, because a client
