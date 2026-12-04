@@ -142,7 +142,7 @@ pipeline code.
 
 No in-process send that only works in the foreground.
 
-**No daily write budget (D45, operator 2026-12-04).** A write Cloudflare refuses makes the engine wait for 00:00 UTC and say so. *(Superseded proposal below.)*
+**No daily write budget by default (D45); an optional cap (D46):** the core counts photos uploaded per UTC day, stops at the user's cap if one is set, and gives the app the estimate (writes per photo, the free limit, the colour band) so the bar's numbers live in one place. A write Cloudflare refuses makes the engine wait for 00:00 UTC and say so. *(Superseded proposal below.)*
 - About 9 D1 rows are written per photo; the free plan allows 100,000 a day
   per account, and passing it fails every query on every database.
 - **Proposed:** backups stop at a daily number (default ~8,000 photos) and
