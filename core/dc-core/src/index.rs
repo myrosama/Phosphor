@@ -399,6 +399,12 @@ impl Index {
             .map_err(failed)
     }
 
+    pub fn has_assets(&self) -> Result<bool, CoreError> {
+        self.conn()
+            .query_row("SELECT EXISTS (SELECT 1 FROM assets)", [], |r| r.get(0))
+            .map_err(failed)
+    }
+
     pub fn set_meta(&self, key: &str, value: &str) -> Result<(), CoreError> {
         self.conn()
             .execute(

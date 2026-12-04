@@ -118,6 +118,26 @@ struct Account {
     capabilities: Arc<Mutex<Option<(crate::worker::Capabilities, Instant)>>>,
 }
 
+/// The master id this phone's index first opened (K5b): uploads refuse another.
+const MASTER_PIN: &str = "master_id";
+
+/// The library row's key fields over `/api/v2/library` (R10).
+struct WorkerMasters(Arc<Worker>);
+
+impl crate::keys::MasterStore for WorkerMasters {
+    async fn read(&self) -> Result<Option<(String, String)>, CoreError> {
+        let keys = self.0.library_keys().await?;
+        Ok(keys.kdf.zip(keys.master_key_wrap))
+    }
+
+    async fn put_if_empty(&self, kdf: String, blob: String) -> Result<(String, String), CoreError> {
+        let keys = self.0.put_library_if_empty(&kdf, &blob).await?;
+        keys.kdf.zip(keys.master_key_wrap).ok_or_else(|| {
+            CoreError::Server("the library row has no master after storing one".to_owned())
+        })
+    }
+}
+
 /// How long the worker's capabilities are trusted before they are asked again.
 const CAPABILITIES_TTL: Duration = Duration::from_secs(3600);
 
@@ -1008,10 +1028,29 @@ impl Core {
     /// read. Reads never create one (K4 plan): a v2 photo in a library with
     /// no stored master is damage. The KDF runs off the async threads.
     async fn master(&self) -> Result<Arc<MasterKey>, CoreError> {
-        let (worker, state, alive) = {
+        self.open_master(false).await
+    }
+
+    /// The master for new photos (K5b): created the library's first time, only
+    /// by set-if-empty and then the stored one opened (K3's `ensure_master`).
+    /// Refused when the library row names another master than the one this
+    /// phone pinned while it holds photos: new photos would be wrapped where
+    /// the others are not.
+    #[cfg_attr(not(test), allow(dead_code))] // shortcut: until the upload pipeline (K5b.3) calls it
+    pub(crate) async fn master_for_upload(&self) -> Result<Arc<MasterKey>, CoreError> {
+        self.open_master(true).await
+    }
+
+    async fn open_master(&self, create: bool) -> Result<Arc<MasterKey>, CoreError> {
+        let (worker, state, alive, index) = {
             let account = self.account.read().map_err(|_| poisoned())?;
             let a = account.as_ref().ok_or(CoreError::SignedOut)?;
-            (a.worker.clone(), a.master.clone(), a.alive.clone())
+            (
+                a.worker.clone(),
+                a.master.clone(),
+                a.alive.clone(),
+                a.index.clone(),
+            )
         };
         // one open at a time: the tiles of a screen wait for it instead of each running the KDF
         let mut st = state.lock().await;
@@ -1031,18 +1070,27 @@ impl Core {
             st.key = Some(key.clone());
             return Ok(key);
         }
-        let password = self
-            .encryption()
-            .await?
-            .password
-            .ok_or(CoreError::NotProvisioned)?;
-        let keys = self
-            .run(async move { worker.library_keys().await })
-            .await??;
+        let encryption = self.encryption().await?;
+        let password = encryption.password.ok_or(CoreError::NotProvisioned)?;
+        let keys = {
+            let worker = worker.clone();
+            self.run(async move { worker.library_keys().await })
+                .await??
+        };
         let (Some(kdf), Some(blob)) = (keys.kdf, keys.master_key_wrap) else {
-            return Err(CoreError::Corrupt(
-                "a v2 photo in a library with no master key".to_owned(),
-            ));
+            if !create {
+                return Err(CoreError::Corrupt(
+                    "a v2 photo in a library with no master key".to_owned(),
+                ));
+            }
+            let legacy = encryption.key;
+            let (opened, _) = self
+                .run(async move {
+                    let pw = password.expose().to_owned();
+                    crate::keys::ensure_master(&WorkerMasters(worker), &pw, legacy.as_deref()).await
+                })
+                .await??;
+            return self.keep_master(opened, &mut st, &state, &alive, &tag, &index, create);
         };
         // the same password, settings and wrap that failed before fail again: not another KDF for it
         let attempt: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(
@@ -1077,19 +1125,51 @@ impl Core {
                 return Err(e.into());
             }
         };
+        self.keep_master(opened.0, &mut st, &state, &alive, &tag, &index, create)
+    }
+
+    /// An opened master checked against the pin, then kept: in memory, and in the
+    /// key store for this account.
+    #[allow(clippy::too_many_arguments)]
+    fn keep_master(
+        &self,
+        opened: MasterKey,
+        st: &mut MasterState,
+        state: &Arc<tokio::sync::Mutex<MasterState>>,
+        alive: &AtomicBool,
+        tag: &[u8],
+        index: &Index,
+        create: bool,
+    ) -> Result<Arc<MasterKey>, CoreError> {
+        let id = opened.id();
+        match index.meta(MASTER_PIN)? {
+            None => index.set_meta(MASTER_PIN, &id)?,
+            Some(pinned) if pinned != id => {
+                if create && index.has_assets()? {
+                    return Err(CoreError::Corrupt(
+                        "the library's master key is not the one its photos use".to_owned(),
+                    ));
+                }
+                // reads never re-pin: only an upload into an empty library moves the pin
+                if create {
+                    index.set_meta(MASTER_PIN, &id)?;
+                }
+            }
+            Some(_) => {}
+        }
+        let store = self.key_store.get().cloned();
         if let Some(store) = &store {
             let mut value = Zeroizing::new(tag.to_vec());
-            value.extend_from_slice(opened.0.bytes());
+            value.extend_from_slice(opened.bytes());
             store.set(MASTER_SLOT, Some(&value));
             // a sign-out between the open and this store erased the slot first: erase what it missed
             if !alive.load(Ordering::SeqCst) {
                 store.set(MASTER_SLOT, None);
             }
         }
-        let key = Arc::new(opened.0);
+        let key = Arc::new(opened);
         st.key = Some(key.clone());
-        drop(st);
-        self.still_signed_in(|a| Arc::ptr_eq(&a.master, &state))?;
+        self.still_signed_in(|a| Arc::ptr_eq(&a.master, state))?;
         Ok(key)
     }
 
@@ -3021,5 +3101,77 @@ pub(crate) mod tests {
             .unwrap_err()
             .to_string();
         assert!(!err.contains("AAHdq") && !err.contains("telegram"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn the_first_upload_stores_a_master_by_set_if_empty_and_a_replaced_one_is_refused() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, ResponseTemplate};
+        let (server, core, dir) = library(serde_json::json!({}), true, vec![], 0).await;
+        let empty = serde_json::json!({"kdf": null, "masterKeyWrap": null, "version": 0});
+        Mock::given(method("GET"))
+            .and(path("/api/v2/library"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&empty))
+            .up_to_n_times(2) // the opening's read, then ensure_master's
+            .mount(&server)
+            .await;
+        // another device stored its master first: the worker answers with that one
+        let (winner, kdf, blob) = crate::keys::test_library(PASSWORD);
+        Mock::given(method("PUT"))
+            .and(path("/api/v2/library"))
+            .and(|req: &wiremock::Request| {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+                body["kdf"].is_string() && body["masterKeyWrap"].is_string() && body.get("ifVersion").is_none()
+            })
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"kdf": kdf, "masterKeyWrap": blob, "version": 1, "created": false})),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let opened = core.master_for_upload().await.unwrap();
+        assert_eq!(
+            opened.bytes(),
+            winner.bytes(),
+            "the stored master, never our own"
+        );
+        let index = core.index().unwrap();
+        assert_eq!(index.meta(MASTER_PIN).unwrap(), Some(winner.id()));
+        index
+            .replace_month(
+                "2026-08-01T00:00:00.000Z",
+                &[Row {
+                    id: "a1".into(),
+                    ..Row::default()
+                }],
+            )
+            .unwrap();
+        // the row later names another master (a reset row): uploads stop, reads still open it
+        let (other, kdf2, blob2) = crate::keys::test_library(PASSWORD);
+        Mock::given(method("GET"))
+            .and(path("/api/v2/library"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"kdf": kdf2, "masterKeyWrap": blob2})),
+            )
+            .mount(&server)
+            .await;
+        let session = core.worker().unwrap().session().clone();
+        drop(core);
+        let mut config = config_in(&dir);
+        config.telegram_api = server.uri();
+        let core = Core::start(config).unwrap();
+        core.restore(session).unwrap();
+        assert!(matches!(
+            core.master_for_upload().await,
+            Err(CoreError::Corrupt(_))
+        ));
+        assert_eq!(core.master().await.unwrap().bytes(), other.bytes());
+        assert_eq!(
+            core.index().unwrap().meta(MASTER_PIN).unwrap(),
+            Some(winner.id()),
+            "a read never moves the pin"
+        );
     }
 }

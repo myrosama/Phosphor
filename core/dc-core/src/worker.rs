@@ -89,6 +89,24 @@ impl Worker {
         self.get("/api/v2/library", JSON_CAP).await
     }
 
+    /// Stores the library's `kdf` and `masterKeyWrap` only if none are stored
+    /// (R10's set-if-empty), and answers with what is stored afterwards: ours,
+    /// or another device's that was first.
+    pub async fn put_library_if_empty(
+        &self,
+        kdf: &str,
+        master_key_wrap: &str,
+    ) -> Result<LibraryKeys, CoreError> {
+        let reply = self
+            .http
+            .put(format!("{}/api/v2/library", self.session.worker_url))
+            .bearer_auth(self.session.token.expose())
+            .json(&serde_json::json!({ "kdf": kdf, "masterKeyWrap": master_key_wrap }))
+            .send()
+            .await?;
+        read_json(reply, JSON_CAP).await
+    }
+
     /// The bot and channel; `NotProvisioned` when either is missing.
     pub async fn telegram_config(&self) -> Result<TelegramConfig, CoreError> {
         let raw: RawTelegramConfig = self.get("/api/server/telegram-config", JSON_CAP).await?;
