@@ -174,6 +174,65 @@ code; frozen by `core/compat/pack-vectors.json`, append-only):
 6. **What is abandoned** (a send no row recorded) goes to deletion within 48
    h, in batches of fresh ids only (test 1c).
 
+**K5b.3 — the batch pipeline, as designed after test 6** (2026-12-04,
+before the code):
+- **A batch is at most 10 photos:** one bulk create (R10 takes at most 10
+  items and one pack). The app hands over each item's original file, preview,
+  thumbnail, micro, ThumbHash and metadata; a Live Photo's video comes first
+  in the batch and the still names it.
+- **Ids and keys first:** each photo gets a fresh object id (UUID v4,
+  lowercase) and a fresh object key, wrapped by the master
+  (`master_for_upload`, K5b.2) into `objectKey`. The pack gets an id too.
+- **Sealing:** the original in parts (role Original, part i of n, ≤ 19 MiB
+  each), the preview (role Preview, one part), the micros and thumbnails as
+  one pack (K5b.1). The SHA-1 of the original's plaintext is taken while
+  sealing (R10's `checksum`).
+- **Albums, first fit:** the pack first, then each photo's parts and its
+  preview in capture order; an album takes documents until the next would
+  pass 10 documents or 45 MB; a lone last document is sent alone.
+- **Every document goes by a random name** (as v1, C3), and the journal keeps
+  each attempt's names.
+- **The journal** (one file per batch under the account's `uploads/`, written
+  atomically before each step; no secrets — the wrapped keys only):
+  1. planned: ids, wrapped keys, the sealed files' paths and sizes, albums;
+  2. per album attempt: its random names and the chat's last known message
+     id, **written before the send**;
+  3. sent: each document's message id and file id;
+  4. creating: written before bulk create, so a retry sends the same request
+     and gets `duplicateOf` its own ids;
+  5. done: what the worker answered.
+- **A lost answer** (timeout, reset after the request left) is "sent, ids
+  unknown" (test 6): the attempt is marked lost and the album is sent again
+  under new names. **The sweep** finds a lost attempt's messages above its
+  recorded message id by their names (as test 6's clean-up) and deletes them
+  within 48 hours (test 1c). A refused album (a 400) sent nothing (test 6a):
+  it is fixed or dropped, never swept.
+- **Bulk create** after the batch's albums are all sent:
+  - `created`, or `duplicateOf` its own id: done;
+  - `duplicateOf` another id (the library already had the photo): the copy
+    sent goes to the sweep (known ids, deleted at once);
+  - `error` or `deleted`: that photo's documents go too, and the item is
+    reported;
+  - the pack goes in only with a stored photo; a pack id taken refuses the
+    request (a fresh pack id, sealed again, and the request again).
+- **When Cloudflare refuses** (a 5xx from bulk create): the journal stays at
+  "creating" and the batch waits; at the daily write limit the wait runs to
+  00:00 UTC (D45). *Asked of Linux:* answer a D1 daily-limit failure in a way
+  the core can tell apart (`503` with a code), so the engine can say why it
+  waits.
+- **The optional daily cap (D46):** photos created per UTC day counted in the
+  index; at the cap, backups stop and say why. The estimate bar's numbers
+  come from one function: ~9 writes a photo against 100,000 a day, green to
+  ~8,000 photos, yellow to ~11,000, red above.
+- **Sending:** the core writes each album's multipart body to a file; in the
+  foreground the core sends it itself, and in the background the app's
+  `URLSession` sends the same file and hands the reply back (below).
+- **Tests first, on dc-sim:** the fake Telegram's albums (limits, 429s,
+  answers lost after the send, refused documents) and the fake worker's bulk
+  create (R10's answers), with a property test: whatever fails, every photo
+  ends created exactly once or reported, and no message is left that no row
+  or sweep accounts for.
+
 **The app's background sends:**
 - **The core** writes each album's multipart body to a file;
 - **the app's background `URLSession`** sends it;
