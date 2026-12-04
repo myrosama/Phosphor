@@ -312,3 +312,15 @@ for security. Both ran the tests (290 passed) and made no network calls.
   manifests never bringing back a removed photo.
 - `cargo test --workspace` and `cargo clippy --workspace --all-targets` pass.
 
+**Gate 2 of the Gate 3 fixes (2026-12-04), the Simulator on the real test
+account,** the same index as the K5a Gate 2 run, relaunched once on the new
+core (estimated ~2 D1 rows: one feed page and the capabilities):
+- schema 2 → 3 in place; 2,395 rows kept; **2,122 shown, as before** (1,862
+  photos and 260 videos in the footer);
+- positions rebuilt per month (9 months, 2,386 rows positioned, the first of
+  each month at 0); the purge queue empty; the cursor kept, no full sync;
+- the album and its 686 memberships kept.
+- The grid's newest row looked like the app's logo: it is the only photo of
+  October 2026, a screenshot of an Android splash screen (its cached
+  thumbnail checked). Not a bug.
+
