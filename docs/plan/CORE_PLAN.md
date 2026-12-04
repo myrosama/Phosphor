@@ -843,7 +843,9 @@ the worker's advertised capabilities).
 | K2 The index (+ I6) | **done 2026-12-02: Gates 2 and 3** (Gate 2 found two slow paths; fixed, and their own Gate 3 found nothing above LOW) | the index, the sync, bulk manifests, the iPhone grid from the index (K2 plan, "As built") |
 | K3 Keys and the v2 container | **built; Gates 2 and 3 done 2026-12-02** (live round trip on the test chat; Safari reads the vectors; 64 KiB holds; fuzzing found one overflow, fixed; two reviews, one HIGH fixed) | `v2.rs`, `keys.rs`, the v2 vectors, fuzz targets (K3 plan, "As built") |
 | K4 Reads on v2 | **done 2026-12-02: Gate 2 on the Mac, Gate 3 (two reviews, nothing HIGH; MEDIUMs fixed)** (ranged reads; paths ahead: next cold screen ~1.67 → ~0.88 s; v2 reads and video: AVPlayer opened a v2 video in 4.5 s on a slow network where v1 timed out; master kept in the Keychain) | K4 plan, "As built" |
-| K5–K9 | not started | |
+| K5a The change feed | **built 2026-12-04; Gate 2 on the Simulator done** (first sync ~3,600 D1 rows, an idle launch ~2 instead of ~5,200); Gate 3 next | K5 plan |
+| K5b Uploads in v2 | planned (K5 plan) | |
+| K6–K9 | not started | |
 
 ### K0 log
 

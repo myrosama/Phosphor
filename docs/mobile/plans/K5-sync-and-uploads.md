@@ -159,3 +159,60 @@ No in-process send that only works in the foreground.
 - Repacking, compaction and the overnight engine: K6.
 - The Trash and restore (R10's next step on the worker).
 - The website's v2 reader: K7.
+
+## K5a as built (2026-12-04)
+
+- **The worker client:**
+  - `capabilities()` reads the names (an old worker's `{}` is none);
+  - `changes(cursor)` decodes straight into typed rows (`ChangesPage`,
+    `ChangedAsset`, albums, memberships, packs, the library row).
+- **The index, schema 2:** added in place; K2's rows are kept, and the first
+  feed sync tags them.
+  - albums, `album_assets` (no foreign keys), packs, the library row in
+    `meta`, the cursor in `meta`, a sync generation on rows.
+  - Each page and its cursor are applied in one transaction.
+  - A first sync, or one after `reset`, removes at its end every row it did
+    not send. Its generation is a counter, never the clock (see below).
+  - **Months are rebuilt from the rows,** by the UTC capture month as
+    `timeline.ts` groups them. Live Photo motion videos are left out, and
+    `archive` is not counted.
+  - A stored manifest is forgotten only when the feed shows other pictures
+    (the thumb or preview id, or the format), so a first sync does not
+    refetch them all.
+- **The core:**
+  - with `changes` in the capabilities (asked at most hourly), the feed;
+    otherwise K2's months, unchanged;
+  - photos the feed deletes are purged from what the phone keeps (key,
+    chunks, headers, pictures on disk; D36);
+  - a library row naming another master resets the kept one.
+  - The bulk manifest step stays behind the sync: AssetRow carries no
+    storage fields yet (asked of Linux).
+- **The app:** unchanged. It already re-reads the months after every sync
+  and drops those gone.
+- **Tests:**
+  - `dc-sim` runs Linux's real SQL in SQLite: the trigger DDL and the phase A
+    and B queries are copied from `changes.ts`; only the page loop is ported.
+  - `changes_sync` (12 seeds, 30 rounds each, with failing pages injected)
+    changes the worker's library by SQL as another device would, then checks
+    the phone's months and rows after every sync, through cut syncs and
+    resets. An idle sync is one page.
+  - **It found a bug:** a full sync took its generation from the clock, so a
+    reset in the same second kept deleted photos. It is now a counter.
+
+## K5a Gate 2 (2026-12-04): the Simulator on the real test account
+
+- The test account's worker reports `491f24e42d94` (R9 + R10) and all four
+  capabilities.
+- **First launch** on the existing K2 index (schema 1, 2,122 rows):
+  - the upgrade to schema 2 and the first feed sync both finished;
+  - **2,122 shown, exactly as before;**
+  - the index holds 2,395 rows. The extra 273 are archived photos and Live
+    Photo motion videos, which the feed sends and the grid hides.
+  - **1 album and 686 memberships arrived** (K2 never synced albums);
+  - only those 273 needed a manifest.
+  - **About 3,600 D1 rows read in all,** under the 7,000 estimated first.
+- **Relaunch:** one page; the cursor was unchanged; no full sync.
+  - **About 2 rows**, where K2's month rule read at least two whole months
+    on every launch (~5,200 rows).
+- **Not yet:** the operator's iPhone, and a change made on the website
+  arriving through the feed (to do once, by hand).
