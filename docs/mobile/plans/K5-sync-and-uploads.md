@@ -1,0 +1,326 @@
+# K5 — The change feed, then uploads in v2
+
+**Phase K5 of [CORE_PLAN.md](../../plan/CORE_PLAN.md) §13** (approved, SPEC
+D40). This plan is written before the code (GATES.md, Gate 1).
+
+**Branch:** `core/k5-uploads`, on `core/k4-reads`, with Linux's `main` (R9 and
+R10, released 2026-12-03) merged in.
+
+It ships as **two pull requests: K5a first, then K5b.**
+
+**The worker side is live:**
+- `GET /api/v2/capabilities`;
+- `GET /api/v2/changes` (a log filled by triggers);
+- `GET`/`PUT /api/v2/library`;
+- `POST /api/v2/assets` (bulk create with a pack);
+- packs in the feed.
+
+Shapes are in `docs/API.md` and WORKER_V2 §3b; agreements are in CONTRACT_V2
+§9.
+- **A worker before R9 answers `capabilities` with `{}` and status 200.** The
+  core checks for the capability names, never the status.
+- **The fleet rolls out one worker per 10 minutes.** Before any live check,
+  `/api/health` is read once to see the worker's version.
+
+**No loops against the live account** (memory
+`feedback_live_account_read_budget`, the 2026-12-02 incident).
+- Loops run against `dc-sim` and Linux's local workerd.
+- A live check runs once, with its D1 rows estimated first.
+
+## K5a — the change feed into the index (helps today's v1 library)
+
+**Why first:**
+- It replaces K2's month syncing, which reads the whole library on every
+  month call and drained the D1 quota.
+- Packs and the library row only arrive through it.
+
+**Gate:** with `changes` in capabilities, the index is fed by `/changes`.
+Without it, K2's months and bulk manifests stay, unchanged.
+
+**What gets built:**
+- **Index schema 2:**
+  - `assets` from AssetRow;
+  - `albums`;
+  - `album_assets` with no foreign keys (a membership can arrive before
+    its album, or name a photo sent as deleted; it is resolved when read);
+  - `packs`;
+  - the `library` row;
+  - the cursor in `meta`.
+  - **A schema bump rebuilds the index** from the worker. It is derived data;
+    a first sync costs about one D1 read per photo.
+- **The sync:** pages until `hasMore` is false.
+  - The opaque cursor is stored as it comes.
+  - Items are applied by id (one can come twice).
+  - `reset: true` empties the index and starts again.
+- **`deleted`** goes through the D36 path already built in K4: the index row,
+  the photo key, its cached pictures and its in-memory chunks all go.
+- **A `library` change** (another master, a rewrap) resets the master state,
+  with the kept-copy rule from K4's Gate 3.
+- **Dates:** `localDateTime` (no zone) and `timeZone` feed the grid; when
+  both are null, `takenAt` is used. *(As built: `takenAt` (UTC) and the
+  offset from `timeZone`, as K2's rows carry them; `localDateTime` is not
+  read.)*
+- **Storage fields:**
+  - the feed's `thumb` and `preview` file ids go into the stored manifest;
+  - the rest (parts, `objectKey`, sizes, `moov`) still come from bulk
+    dc-manifests (~2 rows per id since R9's `+ownerId` fix).
+  - Linux has been asked to put them in AssetRow. When present, they are
+    used and the bulk step retires.
+- **The app:** `TimelineStore` already reads the index. Only the sync
+  underneath changes: the app's month rule stays the fallback.
+
+**Tests first:**
+- **dc-sim runs Linux's real SQL in rusqlite,** not a reimplementation, so
+  any drift breaks a test:
+  - the `changes` trigger DDL;
+  - phase A and phase B;
+  - the `+ownerId` and `+isTrashed` forms.
+- **It counts SQLite steps per call,** so read cost is checked offline.
+- **Property:** after any sequence of uploads, edits, deletes, album changes
+  and resets on another device, a sync makes the index equal to the worker's
+  rows. That includes a sync interrupted at any page.
+
+**Gate 2:**
+- the operator's iPhone on the test account, once the test account's worker
+  reports R9+;
+- one first sync, its D1 rows estimated first (~2,600 for 2,600 photos);
+- then an idle launch, which should cost a handful of rows.
+
+## K5b — uploads in v2
+
+**Formats are frozen first,** with append-only vectors (K1.1), before any
+pipeline code.
+- **The pack** (CORE_PLAN §5.3): its records in timeline order, then an
+  encrypted trailer, then 4 bytes giving the trailer's length.
+  - **A record** is a v2 object sealed under its photo's key (role
+    Thumbnail or Micro).
+  - Records may be **more than one block:** a 360 px thumbnail can pass
+    64 KiB.
+  - **The trailer and the `entries` value** list per record: object id,
+    role, tier, offset, length, plaintext length and plaintext hash, never
+    keys.
+  - They are sealed with a key derived from the master and the pack id
+    (HKDF), so any device of the library reads them. A photo stays
+    shreddable on its own, because its records need its own key.
+- **Role and tier codes** for thumbnail and micro, and the D44 preview size.
+
+**The master key over the real route:**
+- a `MasterStore` over `GET`/`PUT /api/v2/library` (set-if-empty);
+- `read_json` keeps a 409's body;
+- the master id is pinned on the phone after the first open;
+- once v2 rows exist, a different master is refused (K3's deferred item).
+
+**Before the journal is designed:** live test 6 on the test chat, once.
+- Is a failing album all or nothing?
+- Does a send retried after a timeout make a duplicate?
+- It costs no D1.
+
+**The pipeline** (CORE_PLAN §6b):
+1. **The app hands each item over:** the original, a 2,048 px preview (D44,
+   measured first), a 360 px thumbnail, a 64 px micro and the ThumbHash.
+2. **The core:**
+   - draws the photo's key;
+   - seals the original's parts and the preview;
+   - seals the thumbnail and micro as records of the batch's pack;
+   - scans a video for `moov`.
+3. **One album per batch:** up to 10 documents, ~45 MB, the pack riding along.
+4. **The journal:** the wrapped `objectKey`, file ids and message ids are
+   saved **before** bulk create. A retry then commits exactly what was sent,
+   and gets `duplicateOf` its own id.
+5. **Bulk create**, handling each of R10's answers:
+   - `deleted`;
+   - Live Photo links;
+   - a pack stored only with a stored photo;
+   - a pack id's 409;
+   - printable-ASCII fields;
+   - the 2 MB body limit.
+6. **What is abandoned** (a send no row recorded) goes to deletion within 48
+   h, in batches of fresh ids only (test 1c).
+
+**The app's background sends:**
+- **The core** writes each album's multipart body to a file;
+- **the app's background `URLSession`** sends it;
+- **the core** parses the reply.
+
+No in-process send that only works in the foreground.
+
+**No daily write budget by default (D45); an optional cap (D46):** the core counts photos uploaded per UTC day, stops at the user's cap if one is set, and gives the app the estimate (writes per photo, the free limit, the colour band) so the bar's numbers live in one place. A write Cloudflare refuses makes the engine wait for 00:00 UTC and say so. *(Superseded proposal below.)*
+- About 9 D1 rows are written per photo; the free plan allows 100,000 a day
+  per account, and passing it fails every query on every database.
+- **Proposed:** backups stop at a daily number (default ~8,000 photos) and
+  say why. D42's 10,000 photos run under the same cap, over two days.
+
+**Gate 2:**
+- loops on dc-sim and the local workerd;
+- sends on the test chat;
+- then D42: the operator's ~10,000 photos into the emptied test account,
+  over two days, **confirmed with the operator before the wipe**.
+
+## Not in K5
+
+- Repacking, compaction and the overnight engine: K6.
+- The Trash and restore (R10's next step on the worker).
+- The website's v2 reader: K7.
+
+## K5a as built (2026-12-04)
+
+- **The worker client:**
+  - `capabilities()` reads the names (an old worker's `{}` is none);
+  - `changes(cursor)` decodes straight into typed rows (`ChangesPage`,
+    `ChangedAsset`, albums, memberships, packs, the library row).
+- **The index, schema 2, then 3 after Gate 3:** added in place; K2's rows
+  are kept, and the first feed sync tags them.
+  - albums, `album_assets` (no foreign keys), packs, the library row in
+    `meta`, the cursor in `meta`, a sync generation on rows.
+  - Each page and its cursor are applied in one transaction.
+  - A first sync, or one after `reset`, removes at its end every row it did
+    not send. Its generation is a counter, never the clock (see below).
+  - **Months are rebuilt from the rows,** by the UTC capture month as
+    `timeline.ts` groups them. Live Photo motion videos are left out, and
+    only `timeline` rows are counted (Gate 3: `hidden` and `locked` were
+    counted too). Each month's positions are rebuilt with it.
+  - A stored manifest is forgotten only when the feed shows other pictures
+    (the thumb or preview id, or the format), so a first sync does not
+    refetch them all.
+- **The core:**
+  - with `changes` in the capabilities (asked at most hourly), the feed;
+    otherwise K2's months, unchanged;
+  - photos the feed deletes are purged from what the phone keeps (key,
+    chunks, headers, pictures on disk; D36), through a queue in the index
+    written with each removal (Gate 3);
+  - a library row naming another master resets the kept one.
+  - The bulk manifest step stays behind the sync: AssetRow carries no
+    storage fields yet (asked of Linux).
+- **The app:** unchanged. It already re-reads the months after every sync
+  and drops those gone.
+- **Tests:**
+  - `dc-sim` runs Linux's real SQL in SQLite: the trigger DDL and the phase A
+    and B queries are copied from `changes.ts`; only the page loop is ported.
+  - `changes_sync` (12 seeds, 30 rounds each, with failing pages injected)
+    changes the worker's library by SQL as another device would, then checks
+    the phone's months and rows after every sync, through cut syncs and
+    resets. An idle sync is one page.
+  - **It found a bug:** a full sync took its generation from the clock, so a
+    reset in the same second kept deleted photos. It is now a counter.
+
+## K5a Gate 2 (2026-12-04): the Simulator on the real test account
+
+- The test account's worker reports `491f24e42d94` (R9 + R10) and all four
+  capabilities.
+- **First launch** on the existing K2 index (schema 1, 2,122 rows):
+  - the upgrade to schema 2 and the first feed sync both finished;
+  - **2,122 shown, exactly as before;**
+  - the index holds 2,395 rows. The extra 273 are archived photos and Live
+    Photo motion videos, which the feed sends and the grid hides.
+  - **1 album and 686 memberships arrived** (K2 never synced albums);
+  - only those 273 needed a manifest.
+  - **About 3,600 D1 rows read in all,** under the 7,000 estimated first.
+- **Relaunch:** one page; the cursor was unchanged; no full sync.
+  - **About 2 rows**, where K2's month rule read at least two whole months
+    on every launch (~5,200 rows).
+- **Not yet:** the operator's iPhone, and a change made on the website
+  arriving through the feed (to do once, by hand).
+
+## K5a Gate 3 (2026-12-04): two reviews, then fixes (5c8e0de)
+
+Two separate agents reviewed faf93f3 and 7e4856f: one for correctness, one
+for security. Both ran the tests (290 passed) and made no network calls.
+
+**Fixed:**
+- **Purges lost when a sync was cut short** (HIGH from the security review,
+  MEDIUM from the other). A page committed its removals, but the list of
+  photos to purge lived only in memory: a later failed page, an error at the
+  end, or a killed app lost it, and the feed never sends that photo again.
+  - Now a `purges` table is written in the same transaction as each removal
+    and drained after every sync, finished or not. A row goes only after its
+    purge.
+  - A deleted id the phone never stored is queued too (its key may be held
+    from search); a stored manifest whose pictures changed queues the old
+    pictures.
+  - The library row is read back from the index after every sync, so a
+    changed master is never missed either.
+- **One page could take 1.3 GB of memory** (HIGH, measured by the reviewer:
+  31 MiB of `{"id":""}`). The page cap was the timeline's 32 MiB.
+  - Now 2 MiB (a page is under 256 KB, or one row alone; a pack's entries are
+    at most 1 MB on the worker), and every list is read one item at a time:
+    past 2,000 items the page is refused before more is decoded.
+- **A `{}` page emptied the library** (an old worker's catch-all, a broken
+  proxy): it cleared the cursor, and the next full sync removed every row.
+  Now a page with no cursor and no `reset` is refused, and a page without a
+  cursor never erases the stored one.
+- **A failed capabilities read was kept for an hour as "none".** One offline
+  launch sent every sync for an hour down the months route (~5,200 D1 rows
+  each), which also dropped the archived rows the feed had stored.
+  - Now a failure is never kept. A phone with a feed cursor stays on the
+    feed when the capabilities cannot be read.
+  - A real "none", or a `/changes` answering 404 or 501 (no D1 behind the
+    worker), goes to the months route and clears the cursor, so the feed
+    starts over when it returns.
+- **K4.2's fetch-ahead was blind for feed rows:** every feed row had
+  position 0, and its filter let `locked` photos and Live Photo videos in.
+  Positions are now rebuilt per month, and the filter is the app's.
+- **Months counted `hidden` and `locked` photos.** A month of only locked
+  photos then showed nothing and sent the app to the worker on every load.
+  Only `timeline` is counted now. `Index::month` still returns every row, as
+  K2's columns did: the app hides anything but `timeline` (`isHidden`).
+- **A reset left stale albums, memberships and packs.** They carry the sync
+  generation too (schema 3).
+- **One badly typed field stopped the feed for good.** Every field is now
+  read leniently: a value of the wrong type is absent, a row without a
+  string id is skipped. Fields never read (`mimeType`, `fileSize`,
+  `localDateTime`, `encrypted`) were dropped.
+- **Nothing was bounded.** Ids (album, pack, membership, deleted, Live
+  Photo) must look like asset ids; a pack's file id must be URL-safe
+  base64 of at most 256 characters; album text, library fields, city,
+  country and thumbhash are capped; the cursor is at most 4,096 characters.
+- **A slow worker could hang the sync:** each page now has a 60 s limit end
+  to end.
+- **A worker repeating the same cursor with `hasMore`** cost 1,000 calls a
+  sync. It is now an error. Empty `hasMore` pages with a moved cursor are
+  sent on purpose by `changes.ts` and are accepted (CONTRACT_V2 §9.8
+  amended).
+- **LOW items fixed:** `UTC+-inf` and similar zones (digits only now); an
+  infinite ratio (clamped to 0.01–100); a photo with no `takenAt` was
+  skipped and then purged by a full sync (now the current month, as
+  `timeline.ts`); a purge or library check acting on an account signed in
+  meanwhile (each step checks the captured `alive` flag); the bulk manifest
+  step writing back the manifest, and wrapped key, of a photo removed
+  meanwhile (checked inside its write now).
+
+**Not changed, on purpose:**
+- The manifest-forget rule looks only at the thumb and preview ids and the
+  format, not changed chunks, the playback copy or a shredded `objectKey`.
+  A video's manifest expires after a day and a photo's after 30, and a read
+  that fails refetches it.
+- A future `trashed` list would be ignored silently. Trash will arrive with
+  a capability bump, which the core checks.
+
+**Tests added:**
+- `dc-sim`: after every sync attempt, finished or failed, no purge is left
+  in the phone's index (read from its SQLite file). Turned back to the old
+  code, it fails: 65 purges left at seed 3 round 20.
+- `dc-sim`: a relaunch whose capabilities read fails stays on the feed (no
+  months-route call); a `501` feed falls back, clears the cursor, and the
+  feed's return syncs the phone back to the worker. Turned back to the old
+  code, it fails.
+- The simulation's expectation is now written from K2's rule (timeline rows
+  only), not copied from the core's, and its library includes `locked`
+  photos.
+- Unit tests: purges queued with removals, with new pictures and for ids
+  never stored; a reset clearing albums, memberships and packs; months and
+  positions; lenient pages and the list cap; zones, dates and ratios; bulk
+  manifests never bringing back a removed photo.
+- `cargo test --workspace` and `cargo clippy --workspace --all-targets` pass.
+
+**Gate 2 of the Gate 3 fixes (2026-12-04), the Simulator on the real test
+account,** the same index as the K5a Gate 2 run, relaunched once on the new
+core (estimated ~2 D1 rows: one feed page and the capabilities):
+- schema 2 → 3 in place; 2,395 rows kept; **2,122 shown, as before** (1,862
+  photos and 260 videos in the footer);
+- positions rebuilt per month (9 months, 2,386 rows positioned, the first of
+  each month at 0); the purge queue empty; the cursor kept, no full sync;
+- the album and its 686 memberships kept.
+- The grid's newest row looked like the app's logo: it is the only photo of
+  October 2026, a screenshot of an Android splash screen (its cached
+  thumbnail checked). Not a bug.
+

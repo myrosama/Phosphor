@@ -25,6 +25,77 @@ pub struct Synced {
     pub refused: Vec<String>,
 }
 
+/// Pages one feed sync may take before stopping (500 rows each); the rest come next time.
+const MAX_PAGES: usize = 1000;
+/// The cursor goes back in a URL: longer than this the worker could never be reached again.
+const CURSOR_CAP: usize = 4096;
+/// One page, end to end: the HTTP read timeout restarts with every chunk.
+const PAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The change feed into the index (K5a). Pages until `hasMore` is false, each
+/// page and its cursor in one transaction, so an interrupted sync resumes; a
+/// `reset` starts over (at most three a call). A first sync, or one after a
+/// reset, ends by removing every row it did not send.
+pub async fn sync_changes(
+    index: Arc<Index>,
+    worker: Arc<Worker>,
+    alive: Arc<AtomicBool>,
+) -> Result<Synced, CoreError> {
+    let mut cursor = index.changes_cursor()?;
+    if cursor.is_none() {
+        index.begin_full_sync()?;
+    }
+    let mut months = std::collections::BTreeSet::new();
+    let mut resets = 0;
+    for _ in 0..MAX_PAGES {
+        if !alive.load(Ordering::Relaxed) {
+            return Err(CoreError::SignedOut);
+        }
+        let page = tokio::time::timeout(PAGE_TIMEOUT, worker.changes(cursor.as_deref()))
+            .await
+            .map_err(|_| CoreError::Network("the change feed timed out".to_owned()))??;
+        if page.items() > crate::worker::PAGE_LIST_CAP
+            || page.cursor.as_ref().is_some_and(|c| c.len() > CURSOR_CAP)
+        {
+            return Err(CoreError::Server("a change page out of bounds".to_owned()));
+        }
+        // a page that neither starts over nor says where to go on is not a page (an old worker's `{}`)
+        if !page.reset && page.cursor.is_none() {
+            return Err(CoreError::Server(
+                "a change page without its cursor".to_owned(),
+            ));
+        }
+        if page.reset {
+            resets += 1;
+            if resets > 3 {
+                return Err(CoreError::Server(
+                    "the change feed keeps starting over".to_owned(),
+                ));
+            }
+            index.begin_full_sync()?;
+            cursor = None;
+            continue;
+        }
+        // more to come at the same cursor would ask for the same page forever
+        if page.has_more && page.cursor == cursor {
+            return Err(CoreError::Server(
+                "the change feed does not move on".to_owned(),
+            ));
+        }
+        months.extend(index.apply_changes(&page)?.months);
+        if !page.has_more {
+            index.finish_full_sync()?;
+            break;
+        }
+        cursor = page.cursor;
+    }
+    index.rebuild_months()?;
+    Ok(Synced {
+        fetched: months.into_iter().collect(),
+        refused: Vec::new(),
+    })
+}
+
 /// The app's rule (TimelineStore.reload): a month is fetched again when it was never stored, its count changed,
 /// the rows it holds do not match its count, it is one of the two newest, or once a day for all of them.
 /// `alive` turns false at sign-out or another sign-in: the sync stops before its next batch.
@@ -131,7 +202,7 @@ pub async fn fetch_manifests(
             .map(String::as_str)
             .filter(|id| !returned.contains(id))
             .collect();
-        index.keep_manifests(&found, &left_out, now_unix)?;
+        index.keep_listed_manifests(&found, &left_out, now_unix)?;
     }
     Ok(())
 }

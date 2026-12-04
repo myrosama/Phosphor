@@ -25,6 +25,8 @@ async function library(rows: Array<Record<string, any>>) {
   // in this file may already have used up on its own database.
   await DB.prepare('ALTER TABLE photos ADD COLUMN telegramPlaybackChunks TEXT').run();
   await DB.prepare('ALTER TABLE photos ADD COLUMN purgedAt TEXT').run();
+  // R10's v2 columns (the delete shreds objectKey); the self-healing ALTERs run once per isolate.
+  for (const c of ['encryptionVersion INTEGER', 'keySource TEXT', 'objectKey TEXT', 'previewSize INTEGER', 'moovOffset INTEGER', 'moovLength INTEGER', 'ext TEXT']) await DB.prepare(`ALTER TABLE photos ADD COLUMN ${c}`).run();
   for (const r of rows) {
     const row: Record<string, any> = {
       ownerId: 'u1', fileName: 'a.jpg', fileSize: 1, mimeType: 'image/jpeg',
@@ -68,6 +70,13 @@ const undeletable = { ok: false, error_code: 400, description: "Bad Request: mes
 afterEach(() => vi.unstubAllGlobals());
 
 describe('deleting photos for good', () => {
+  it('a v2 photo\'s key is destroyed at once, even when Telegram refuses to delete its old messages (D36)', async () => {
+    const DB = await library([{ id: 'v2', telegramChunks: parts(1, 1), encryptionVersion: 2, keySource: 'wrapped', objectKey: 'wrapped-key' }]);
+    telegram(() => undeletable);
+    await call(DB, 'DELETE', '/api/assets', { ids: ['v2'] });
+    expect(row(DB, 'v2')).toMatchObject({ isTrashed: 1, objectKey: null });
+  });
+
   it('250 photos at once take three Telegram calls, and every one finishes', async () => {
     const DB = await library(Array.from({ length: 250 }, (_, i) => ({ id: `p${i}`, telegramChunks: parts(i + 1, 1) })));
     const calls = telegram();

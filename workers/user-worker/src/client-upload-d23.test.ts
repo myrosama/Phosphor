@@ -20,6 +20,8 @@ async function freshDb() {
   // test in this file has already used up on its own database.
   await DB.prepare('ALTER TABLE photos ADD COLUMN telegramPlaybackChunks TEXT').run();
   await DB.prepare('ALTER TABLE photos ADD COLUMN purgedAt TEXT').run();
+  // R10's v2 columns (the delete shreds objectKey); the self-healing ALTERs run once per isolate.
+  for (const c of ['encryptionVersion INTEGER', 'keySource TEXT', 'objectKey TEXT', 'previewSize INTEGER', 'moovOffset INTEGER', 'moovLength INTEGER', 'ext TEXT']) await DB.prepare(`ALTER TABLE photos ADD COLUMN ${c}`).run();
   return DB;
 }
 

@@ -966,6 +966,12 @@ Plan and "As built": [`plans/K2-index.md`](plans/K2-index.md).
         is on (off by default);
       - zooming always fetches it;
       - originals stay in memory only.
+    - **An optional daily backup cap (SPEC D46, operator 2026-12-04):**
+      - it is off by default (D45);
+      - a number of photos can be set, with a bar below it: green up to
+        ~8,000 photos, yellow ~8,000–11,000, red above;
+      - the bar works from ~9 D1 writes per photo against the free plan's
+        100,000 a day, and spells the numbers out.
     - **Smaller previews for new uploads (K5, to measure):** a ~1,600 px
       preview at JPEG quality ~75 is roughly 300–400 KB, a third of today's. *(D44: too small for a tall photo on a big iPhone; 2,048 px and 2,560 px are measured on the phone before K5.)*
       That keeps several times more previews in the same space.

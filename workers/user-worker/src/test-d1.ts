@@ -7,6 +7,7 @@ export function sqliteD1(setupSql = ''): any {
   const db = new DatabaseSync(':memory:');
   if (setupSql) db.exec(setupSql);
   const plain = (r: any) => (r == null ? r : { ...r });
+  const total = () => Number((db.prepare('SELECT total_changes() AS n').get() as any).n);
   const stmt = (sql: string, args: any[] = []): any => ({
     bind: (...a: any[]) => stmt(sql, a),
     first: async (col?: string) => {
@@ -16,16 +17,32 @@ export function sqliteD1(setupSql = ''): any {
     },
     all: async () => ({ results: db.prepare(sql).all(...args).map(plain), success: true }),
     run: async () => {
-      const r = db.prepare(sql).run(...args);
-      return { success: true, meta: { changes: Number(r.changes) } };
+      const before = total();
+      db.prepare(sql).run(...args);
+      // D1's meta.changes counts rows written by triggers too; node:sqlite's doesn't.
+      return { success: true, meta: { changes: total() - before } };
+    },
+    exec: async () => {
+      const before = total();
+      const results = db.prepare(sql).all(...args).map(plain);
+      return { results, success: true, meta: { changes: total() - before } };
     },
   });
   return {
     prepare: (sql: string) => stmt(sql),
+    // Like D1: one transaction (a failing statement undoes the batch), and each
+    // statement's rows come back.
     batch: async (stmts: any[]) => {
-      const out = [];
-      for (const s of stmts) out.push(await s.run());
-      return out;
+      db.exec('BEGIN');
+      try {
+        const out = [];
+        for (const s of stmts) out.push(await s.exec());
+        db.exec('COMMIT');
+        return out;
+      } catch (e) {
+        db.exec('ROLLBACK');
+        throw e;
+      }
     },
     // For assertions.
     rows: (sql: string, ...args: any[]) => db.prepare(sql).all(...args).map(plain),

@@ -18,6 +18,7 @@
 )]
 
 pub mod fake;
+pub mod feed;
 pub mod rng;
 
 pub use fake::{Fake, Faults, Snapshot};

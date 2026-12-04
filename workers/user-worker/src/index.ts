@@ -9,6 +9,7 @@ import { handleSyncStream } from './sync';
 import { handlePolicy } from './policy';
 import { handleFeatureFlags } from './feature-flags';
 import { handleSearch } from './search';
+import { handleV2 } from './changes';
 import { handleDrive } from './drive';
 import { handleWebDav } from './webdav';
 import { linkExistingLivePhotos } from './link-live-photos';
@@ -237,6 +238,12 @@ export default {
           const fwdHeaders = new Headers();
           const ct = request.headers.get('Content-Type');
           if (ct) fwdHeaders.set('Content-Type', ct);
+          // A ranged read of a Telegram file: Telegram answers 206 with just
+          // those bytes, and its status and headers pass back below.
+          const range = request.headers.get('Range');
+          if (range && (request.method === 'GET' || request.method === 'HEAD') && targetUrl!.pathname.startsWith('/file/bot')) {
+            fwdHeaders.set('Range', range);
+          }
           // STREAM the request body straight through instead of buffering it.
           // Drive relays its Telegram chunk uploads (~19 MB each) through this
           // endpoint on the user's own (free-tier) worker; buffering via
@@ -276,6 +283,8 @@ export default {
         response = await handlePolicy(request, env, path);
       } else if (path === '/api/sync/stream') {
         response = await handleSyncStream(request, env);
+      } else if (path.startsWith('/api/v2/')) {
+        response = await handleV2(request, env, path, url);
       } else if (path.startsWith('/api/search')) {
         response = await handleSearch(request, env, path);
       } else if (path.startsWith('/api/drive')) {

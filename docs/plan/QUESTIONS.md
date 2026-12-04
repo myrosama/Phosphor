@@ -256,3 +256,28 @@ until K3). It decides who can read photos that are *not* deleted:
   (b) protects against a database leak, but the secret becomes a single
   point of loss across every deploy path. It can come later if Linux can
   make that path safe.
+
+## A daily cap on backups (K5b, 2026-12-04) — DECIDED (D45): no cap
+
+**The operator, 2026-12-04:** "lets dont limit the backups, no ordinary user uploads like 10k photos in a day." A write Cloudflare refuses waits for the daily reset; there is no fixed number.
+
+**Why:** each uploaded photo writes about 9 rows to the user's Cloudflare
+database (measured on a real D1). The free plan allows 100,000 writes a day
+per account. Past that, every query on every database of the account fails
+until midnight UTC, the same failure the Mac's test reads caused on
+2026-12-02. A first backup of a big library would hit it:
+
+| Library | Rows written | Free days |
+|---|---|---|
+| 10,000 photos | ~90,000 | 1, just |
+| 50,000 photos | ~450,000 | 5 |
+
+**The Mac's recommendation:**
+- **The backup engine stops for the day at a set number of photos.** The
+  default is ~8,000, which leaves room for everything else.
+- **It says why:** "Backed up 8,000 today. The rest continues tomorrow, so
+  your free Cloudflare plan's daily limit is never hit."
+- **A setting raises the number** for accounts on Cloudflare's $5 plan
+  (10 million writes a month).
+- **D42** (the operator's 10,000 photos) runs under the same cap, over two
+  days.
