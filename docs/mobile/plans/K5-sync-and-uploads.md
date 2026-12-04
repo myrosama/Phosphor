@@ -104,6 +104,43 @@ pipeline code.
     shreddable on its own, because its records need its own key.
 - **Role and tier codes** for thumbnail and micro, and the D44 preview size.
 
+**K5b.1 — the pack format, byte for byte** (written 2026-12-04, before the
+code; frozen by `core/compat/pack-vectors.json`, append-only):
+- **A pack** is `records ‖ trailer ‖ trailer length` (u32, big-endian), at
+  most 19 MiB in all (one Telegram document, read in ranges).
+- **A record** is one whole v2 object: one photo's micro or thumbnail,
+  sealed with `seal_part` under **that photo's own key**, with context
+  `{object id: the photo's id, role: Micro (4) or Thumbnail (3), tier: 0,
+  part 0 of 1}`. It may be any number of blocks. Records sit back to back
+  from byte 0: the micros first, then the thumbnails, each in the order the
+  writer gives (capture time, newest first). Shredding a photo's key makes
+  its records unreadable; the other records are untouched.
+- **The index** (plaintext): `"DCP1"` ‖ count (u32) ‖ for each record:
+  id length (u16) ‖ id (1–64 bytes, `[0-9a-f-]`) ‖ role (u8) ‖ tier (u8) ‖
+  offset (u32) ‖ sealed length (u32) ‖ plaintext length (u32) ‖ SHA-256 of
+  the plaintext (32 bytes). No keys.
+  - Read strictly: records in offset order and contiguous from 0; each sealed
+    length is exactly `sealed_len(plaintext length)`; the records end where
+    the trailer starts; no id and role twice; at most 4,096 records; nothing
+    after the last entry.
+- **The trailer** is the index sealed as a v2 object under the **pack key**,
+  context `{object id: the pack id, role: PackIndex (5, new), tier 0, part 0
+  of 1}`.
+  - Pack key = `HKDF-Expand(HKDF-Extract("dc pack v1", master), "pack" ‖
+    pack id)`. Any device of the library opens it; the worker cannot.
+- **The pack row's `entries`** (R10, printable ASCII up to 1 MB) is the
+  trailer's bytes in URL-safe base64 without padding: the same sealed bytes
+  in two places. A phone reads the index from its feed row; the trailer in
+  the file is for a phone rebuilding its index from Telegram alone.
+- **Reading one record:** a range of the pack file (offset, sealed length),
+  opened with the photo's key and its context, then its SHA-256 checked.
+  The plaintext length always comes from the index.
+- **A retry** sends the same bytes (they are kept in the journal); a repack
+  (K6) seals every record again with fresh salts.
+- **Not in K5b:** reading packs on the grid (the reader's side lands with
+  the iOS phase's thumbnail work; K5b writes packs and tests reading them
+  back).
+
 **The master key over the real route:**
 - a `MasterStore` over `GET`/`PUT /api/v2/library` (set-if-empty);
 - `read_json` keeps a 409's body;
