@@ -42,6 +42,8 @@ pub struct Faults {
     pub capabilities_fail: bool,
     /// `/api/v2/changes` answers 501: a worker that advertises the feed without D1 behind it.
     pub changes_unserved: bool,
+    /// Every Nth `POST /api/v2/assets` answers 500 before writing (Cloudflare refusing); 0 = never.
+    pub bulk_fail_every: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -64,10 +66,16 @@ pub struct Stats {
     /// `GET /api/assets/{id}/dc-manifest` calls, and bulk `POST /api/assets/dc-manifests` calls.
     pub manifest_calls: usize,
     pub bulk_manifest_calls: usize,
+    /// `forwardMessage` calls (the sweep reads a lost send's names by forwarding).
+    pub forwards: usize,
+    /// `POST /api/v2/assets` calls answered.
+    pub bulk_creates: u64,
 }
 
 struct Message {
     file_id: String,
+    /// The document's file name as sent (the sweep finds lost sends by it).
+    name: String,
     sent_at: u64,
     deleted: bool,
 }
@@ -92,6 +100,7 @@ struct State {
     /// Contract v2's change feed on Linux's real SQL (K5a); `None` = a worker before R9.
     feed: Option<crate::feed::Feed>,
     stats: Stats,
+    packs: BTreeMap<String, Value>,
 }
 
 /// What the harness checks its invariants against.
@@ -103,6 +112,10 @@ pub struct Snapshot {
     pub live_files: HashSet<String>,
     /// File ids whose message was deleted (the files themselves stay downloadable).
     pub deleted_files: HashSet<String>,
+    /// Messages still in the chat (a forward shares its original's file id).
+    pub live_messages: usize,
+    /// Pack id → its row's fields (R10's `packs`).
+    pub packs: BTreeMap<String, Value>,
     pub stats: Stats,
 }
 
@@ -133,6 +146,7 @@ impl Fake {
             paused_until: None,
             assets: Vec::new(),
             feed: None,
+            packs: BTreeMap::new(),
             stats: Stats::default(),
         }));
         let shared = state.clone();
@@ -213,6 +227,8 @@ impl Fake {
         for a in &s.assets {
             snap.assets.insert(a.id.clone(), a.fields.clone());
         }
+        snap.live_messages = s.messages.values().filter(|m| !m.deleted).count();
+        snap.packs = s.packs.clone();
         for m in s.messages.values() {
             if m.deleted {
                 snap.deleted_files.insert(m.file_id.clone());
@@ -343,6 +359,41 @@ impl State {
                 }
                 ok(json!(true))
             }
+            // the sweep's probe (test 6): changes nothing, says whether the message is there
+            "editMessageReplyMarkup" => {
+                let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+                let id = v["message_id"].as_i64().unwrap_or_default();
+                if self.messages.get(&id).is_some_and(|m| !m.deleted) {
+                    tg_error(
+                        400,
+                        "Bad Request: message is not modified: specified new message content and reply markup are exactly the same",
+                    )
+                } else {
+                    tg_error(400, "Bad Request: message to edit not found")
+                }
+            }
+            "forwardMessage" => {
+                let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+                let id = v["message_id"].as_i64().unwrap_or_default();
+                let Some(m) = self.messages.get(&id).filter(|m| !m.deleted) else {
+                    return tg_error(400, "Bad Request: message to forward not found");
+                };
+                let (file_id, name) = (m.file_id.clone(), m.name.clone());
+                self.stats.forwards += 1;
+                let n = self.next_message;
+                self.next_message += 1;
+                self.messages.insert(
+                    n,
+                    Message {
+                        file_id: file_id.clone(),
+                        name: name.clone(),
+                        sent_at: self.now_unix,
+                        deleted: false,
+                    },
+                );
+                ok(json!({"message_id": n, "date": self.now_unix,
+                          "document": {"file_id": file_id, "file_unique_id": format!("U{id}"), "file_name": name}}))
+            }
             _ => tg_error(404, "Not Found"),
         }
     }
@@ -381,7 +432,7 @@ impl State {
             self.sends_window.push_back(now);
         }
         let parts = multipart(content_type, body);
-        let documents: Vec<Bytes> = if method == "sendDocument" || method == "sendPhoto" {
+        let documents: Vec<(Bytes, String)> = if method == "sendDocument" || method == "sendPhoto" {
             let field = if method == "sendPhoto" {
                 "photo"
             } else {
@@ -390,7 +441,7 @@ impl State {
             parts
                 .iter()
                 .filter(|p| p.name == field)
-                .map(|p| p.data.clone())
+                .map(|p| (p.data.clone(), p.filename.clone()))
                 .collect()
         } else {
             let media: Value = parts
@@ -418,7 +469,7 @@ impl State {
                     .trim_start_matches("attach://")
                     .to_owned();
                 match parts.iter().find(|p| p.name == name) {
-                    Some(p) => docs.push(p.data.clone()),
+                    Some(p) => docs.push((p.data.clone(), p.filename.clone())),
                     None => return tg_error(400, "Bad Request: attached file not found"),
                 }
             }
@@ -428,10 +479,10 @@ impl State {
             return tg_error(400, "Bad Request: there is no document in the request");
         }
         // measured 2026-11-30
-        if documents.iter().any(Bytes::is_empty) {
+        if documents.iter().any(|(d, _)| d.is_empty()) {
             return tg_error(400, "Bad Request: file must be non-empty");
         }
-        if documents.iter().map(Bytes::len).sum::<usize>() > ALBUM_MAX_BYTES {
+        if documents.iter().map(|(d, _)| d.len()).sum::<usize>() > ALBUM_MAX_BYTES {
             return Ok(Response::builder()
                 .status(StatusCode::PAYLOAD_TOO_LARGE)
                 .body(Full::new(Bytes::from_static(b"Request Entity Too Large")))
@@ -442,11 +493,12 @@ impl State {
             self.stats.albums += 1;
         }
         let mut messages = Vec::new();
-        for data in documents {
+        for (data, name) in documents {
             let n = self.next_message;
             self.next_message += 1;
             let file_id = format!("SIMF{n}x{:016x}", self.rng.next_u64());
-            let file = json!({"file_id": file_id, "file_unique_id": format!("U{n}"), "file_size": data.len()});
+            let file = json!({"file_id": file_id, "file_unique_id": format!("U{n}"), "file_size": data.len(),
+                              "file_name": name});
             // a photo comes back as a list of sizes (Telegram makes several; the fake keeps the bytes as sent)
             messages.push(if method == "sendPhoto" {
                 json!({"message_id": n, "date": self.now_unix, "photo": [file]})
@@ -458,6 +510,7 @@ impl State {
                 n,
                 Message {
                     file_id,
+                    name,
                     sent_at: self.now_unix,
                     deleted: false,
                 },
@@ -603,6 +656,94 @@ impl State {
                     })
                     .collect();
                 reply(StatusCode::OK, json!({ "results": results }))
+            }
+            // R10's bulk create (WORKER_V2 §3b), the rules a phone's retries and copies meet
+            ("POST", "/api/v2/assets") => {
+                self.stats.bulk_creates += 1;
+                let every = self.faults.bulk_fail_every;
+                if every > 0 && self.stats.bulk_creates.is_multiple_of(every) {
+                    return reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({"message": "injected"}),
+                    );
+                }
+                let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+                let items = v["items"].as_array().cloned().unwrap_or_default();
+                if items.is_empty() || items.len() > 10 {
+                    return reply(StatusCode::BAD_REQUEST, json!({"message": "1 to 10 items"}));
+                }
+                let pack = v.get("pack").filter(|p| !p.is_null()).cloned();
+                if let Some(p) = &pack {
+                    let id = p["id"].as_str().unwrap_or_default();
+                    if self
+                        .packs
+                        .get(id)
+                        .is_some_and(|stored| stored["fileId"] != p["fileId"])
+                    {
+                        return reply(StatusCode::CONFLICT, json!({"message": "pack id taken"}));
+                    }
+                }
+                let text = |x: &Value| x.as_str().map_or_else(|| x.to_string(), str::to_owned);
+                let mut results = Vec::new();
+                let mut stored_any = false;
+                for item in &items {
+                    let id = item["id"].as_str().unwrap_or_default().to_owned();
+                    let valid = (1..=64).contains(&id.len())
+                        && id
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b) || b == b'-');
+                    if !valid {
+                        results.push(json!({"id": id, "error": "id: [0-9a-f-]{1,64}"}));
+                        continue;
+                    }
+                    let video = item["mimeType"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .starts_with("video/");
+                    let copy_of = self.assets.iter().find(|a| {
+                        a.id == id
+                            || (a.fields.get("deviceId").map(String::as_str)
+                                == item["deviceId"].as_str()
+                                && a.fields.get("deviceAssetId").map(String::as_str)
+                                    == item["deviceAssetId"].as_str()
+                                && a.fields
+                                    .get("mimeType")
+                                    .is_some_and(|m| m.starts_with("video/") == video))
+                            || a.fields.get("checksum").map(String::as_str)
+                                == item["checksum"].as_str()
+                    });
+                    if let Some(a) = copy_of {
+                        stored_any |= a.id == id;
+                        results.push(json!({"id": id, "duplicateOf": a.id}));
+                        continue;
+                    }
+                    let fields: HashMap<String, String> = item
+                        .as_object()
+                        .map(|o| o.iter().map(|(k, x)| (k.clone(), text(x))).collect())
+                        .unwrap_or_default();
+                    self.assets.push(Asset {
+                        id: id.clone(),
+                        fields,
+                    });
+                    stored_any = true;
+                    results.push(json!({"id": id, "created": true}));
+                }
+                let pack_answer = pack.map(|p| {
+                    let id = p["id"].as_str().unwrap_or_default().to_owned();
+                    let created = stored_any && !self.packs.contains_key(&id);
+                    if created {
+                        self.packs.insert(id.clone(), p.clone());
+                    }
+                    json!({"id": id, "created": created})
+                });
+                if self.rng.chance(self.faults.drop_after_create) {
+                    self.stats.dropped_answers += 1;
+                    return lost();
+                }
+                reply(
+                    StatusCode::OK,
+                    json!({"results": results, "pack": pack_answer}),
+                )
             }
             ("POST", "/api/assets") => {
                 let fields: HashMap<String, String> = multipart(content_type, body)
@@ -800,6 +941,7 @@ fn percent_decode(s: &str) -> String {
 
 struct Part {
     name: String,
+    filename: String,
     data: Bytes,
 }
 
@@ -838,8 +980,17 @@ fn multipart(content_type: &str, body: &[u8]) -> Vec<Part> {
                     .map(|n| n.trim_matches('"').to_owned())
             })
             .unwrap_or_default();
+        let filename = head
+            .split(';')
+            .find_map(|p| {
+                p.trim()
+                    .strip_prefix("filename=")
+                    .map(|n| n.trim_matches('"').to_owned())
+            })
+            .unwrap_or_default();
         parts.push(Part {
             name,
+            filename,
             data: Bytes::copy_from_slice(data),
         });
     }

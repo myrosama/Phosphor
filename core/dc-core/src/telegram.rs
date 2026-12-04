@@ -408,6 +408,54 @@ impl Telegram {
         Ok(())
     }
 
+    /// Whether a message is in the chat, creating and changing nothing: an edit
+    /// of its reply markup to what it is (test 6's clean-up).
+    pub async fn message_exists(&self, message_id: i64) -> Result<bool, CoreError> {
+        let body = serde_json::json!({ "chat_id": self.channel_id, "message_id": message_id });
+        let reply = self
+            .http
+            .post(self.method_url("editMessageReplyMarkup"))
+            .json(&body)
+            .send()
+            .await?;
+        match answer::<serde_json::Value>(reply).await {
+            Ok(_) => Ok(true),
+            Err(CoreError::TelegramRejected(d)) if d.contains("not found") => Ok(false),
+            // "not modified", "can't be edited": it is there
+            Err(CoreError::TelegramRejected(_)) => Ok(true),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// A document message's file name: forwarded once to read it (a send, so
+    /// paced), the forward deleted at once.
+    pub async fn document_name(&self, message_id: i64) -> Result<Option<String>, CoreError> {
+        #[derive(Deserialize)]
+        struct Named {
+            file_name: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Forwarded {
+            message_id: i64,
+            document: Option<Named>,
+        }
+        self.pacer.acquire().await;
+        let body = serde_json::json!({
+            "chat_id": self.channel_id, "from_chat_id": self.channel_id,
+            "message_id": message_id, "disable_notification": true,
+        });
+        let copy: Forwarded = answer(
+            self.http
+                .post(self.method_url("forwardMessage"))
+                .json(&body)
+                .send()
+                .await?,
+        )
+        .await?;
+        let _ = self.delete_message(copy.message_id).await;
+        Ok(copy.document.and_then(|d| d.file_name))
+    }
+
     /// Deletes messages a hundred at a time (`deleteMessages`).
     pub async fn delete_messages(&self, ids: &[i64]) -> Result<(), CoreError> {
         for batch in ids.chunks(100) {

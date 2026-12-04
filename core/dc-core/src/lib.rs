@@ -1,6 +1,7 @@
 //! DaemonClient's mobile core: everything below the UI of the Photos and
 //! Drive apps. See docs/mobile/SPEC.md §4.
 
+pub mod batch;
 pub mod chunk_plan;
 mod core;
 pub mod crypto;

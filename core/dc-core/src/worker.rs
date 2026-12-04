@@ -89,6 +89,24 @@ impl Worker {
         self.get("/api/v2/library", JSON_CAP).await
     }
 
+    /// Creates up to 10 v2 photos and their pack in one request (R10's bulk
+    /// create). A retry of the same request answers `duplicateOf` each photo's
+    /// own id.
+    pub async fn create_assets(
+        &self,
+        items: &[NewAsset],
+        pack: Option<&NewPack>,
+    ) -> Result<Created, CoreError> {
+        let reply = self
+            .http
+            .post(format!("{}/api/v2/assets", self.session.worker_url))
+            .bearer_auth(self.session.token.expose())
+            .json(&serde_json::json!({ "items": items, "pack": pack }))
+            .send()
+            .await?;
+        read_json(reply, JSON_CAP).await
+    }
+
     /// Stores the library's `kdf` and `masterKeyWrap` only if none are stored
     /// (R10's set-if-empty), and answers with what is stored afterwards: ours,
     /// or another device's that was first.
@@ -432,6 +450,89 @@ impl AssetManifest {
     pub fn is_v2(&self) -> bool {
         self.encryption_version == Some(2)
     }
+}
+
+/// One photo for bulk create (WORKER_V2 §3b): its storage, its key wrapped by
+/// the master, and the metadata the grid needs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct NewAsset {
+    pub id: String,
+    pub device_asset_id: String,
+    pub device_id: String,
+    /// The plaintext original's SHA-1, base64.
+    pub checksum: String,
+    pub file_name: String,
+    pub file_size: u64,
+    pub mime_type: String,
+    pub file_created_at: String,
+    pub width: u32,
+    pub height: u32,
+    pub duration_ms: Option<u64>,
+    pub live_photo_video_id: Option<String>,
+    pub is_favorite: bool,
+    pub visibility: String,
+    pub thumbhash: Option<String>,
+    pub date_time_original: Option<String>,
+    pub time_zone: Option<String>,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub exif: Option<serde_json::Value>,
+    pub encryption_version: u32,
+    pub key_source: String,
+    pub object_key: String,
+    pub telegram_chunks: Vec<NewChunk>,
+    pub telegram_preview_id: Option<String>,
+    pub preview_size: Option<u64>,
+    pub moov_offset: Option<u64>,
+    pub moov_length: Option<u64>,
+}
+
+/// One part of a photo's original in Telegram (the worker's v1 shape).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct NewChunk {
+    pub index: u64,
+    pub message_id: i64,
+    pub file_id: String,
+}
+
+/// A batch's thumbnail pack for bulk create (K5b.1's `entries`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NewPack {
+    pub id: String,
+    pub file_id: String,
+    pub message_id: i64,
+    pub size: u64,
+    pub entries: String,
+}
+
+/// What bulk create answered, per photo and for the pack.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Created {
+    #[serde(default)]
+    pub results: Vec<CreatedItem>,
+    #[serde(default)]
+    pub pack: Option<CreatedPack>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatedItem {
+    pub id: String,
+    #[serde(default)]
+    pub created: bool,
+    #[serde(default)]
+    pub duplicate_of: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct CreatedPack {
+    pub id: String,
+    #[serde(default)]
+    pub created: bool,
 }
 
 /// The library row's keys (`GET /api/v2/library`, WORKER_V2 §5): opaque to the worker.
