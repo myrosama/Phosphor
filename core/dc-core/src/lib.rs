@@ -20,6 +20,7 @@ pub mod sched;
 mod secret;
 pub mod session;
 pub mod telegram;
+pub mod thumbhash;
 pub mod timeline;
 pub mod upload;
 pub mod v2;

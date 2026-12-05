@@ -177,7 +177,12 @@ pub fn open_record(key: &ObjectKey, entry: &Entry, sealed: Vec<u8>) -> Result<Ve
     if Sha256::digest(&sealed).as_slice() != entry.sealed_sha256 {
         return Err(PackError::BadRecord);
     }
-    Ok(v2::open_part(key, &entry.context(), sealed, u64::from(entry.plain_len))?)
+    Ok(v2::open_part(
+        key,
+        &entry.context(),
+        sealed,
+        u64::from(entry.plain_len),
+    )?)
 }
 
 /// HKDF-Expand(HKDF-Extract("dc pack v1", master), "pack" ‖ pack id).

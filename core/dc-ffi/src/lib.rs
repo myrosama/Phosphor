@@ -205,6 +205,13 @@ pub struct CapEstimate {
     pub band: CapBand,
 }
 
+/// A picture's ThumbHash from at most 100 × 100 RGBA pixels, in base64;
+/// `None` for a size it does not take (K5b.4).
+#[uniffi::export]
+pub fn thumbhash(width: u32, height: u32, rgba: Vec<u8>) -> Option<String> {
+    dc_core::thumbhash::encode(width as usize, height as usize, &rgba)
+}
+
 /// The bar under the daily cap setting: the numbers live in the core alone.
 #[uniffi::export]
 pub fn backup_estimate(photos_per_day: u32) -> CapEstimate {
