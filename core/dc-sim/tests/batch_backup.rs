@@ -1,0 +1,278 @@
+//! K5b.3: batches backed up in v2 against the fake, through lost answers (live
+//! test 6: the send happened, its answer never came), lost and refused bulk
+//! creates. Whatever fails, every photo ends created exactly once, and nothing
+//! is left in the chat that no stored row points at.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::cast_possible_truncation
+)]
+
+use std::collections::{BTreeMap, HashSet};
+use std::time::Duration;
+
+use dc_core::batch::{BatchItem, BatchOutcome};
+use dc_core::sched::Limits;
+use dc_core::session::Deployment;
+use dc_core::{Core, CoreConfig};
+use dc_sim::{Fake, Faults, Rng};
+use serde_json::Value;
+
+const SEEDS: &[u64] = &[1, 2, 3, 4, 5, 6];
+
+async fn started(dir: &std::path::Path, fake: &Fake) -> Core {
+    let mut c = CoreConfig::new(dir.join("data"), dir.join("cache"));
+    c.telegram_api = fake.url.clone();
+    c.limits = Limits {
+        send_every: Duration::from_millis(2),
+        send_burst: 8.0,
+        ..Limits::default()
+    };
+    let core = Core::start(c).unwrap();
+    core.sign_in(&fake.url, Deployment::SelfHosted, "sim@example.com", "pw")
+        .await
+        .unwrap();
+    core
+}
+
+/// `min` to `min + spread - 1` random bytes.
+fn bytes(rng: &mut Rng, min: usize, spread: u64) -> Vec<u8> {
+    let len = min + rng.below(spread) as usize;
+    (0..len).map(|_| rng.below(256) as u8).collect()
+}
+
+/// A video as MP4 boxes: `ftyp`, `mdat`, then `moov` at the returned offset.
+fn mp4(rng: &mut Rng) -> (Vec<u8>, u64) {
+    let mut out = vec![0, 0, 0, 16];
+    out.extend_from_slice(b"ftypisom\0\0\0\0");
+    let data = bytes(rng, 2_000, 50_000);
+    out.extend_from_slice(&((data.len() + 8) as u32).to_be_bytes());
+    out.extend_from_slice(b"mdat");
+    out.extend_from_slice(&data);
+    let moov_at = out.len() as u64;
+    out.extend_from_slice(&[0, 0, 0, 24]);
+    out.extend_from_slice(b"moov");
+    out.extend_from_slice(&[7; 16]);
+    (out, moov_at)
+}
+
+fn item(dir: &std::path::Path, rng: &mut Rng, n: usize, video: bool) -> (BatchItem, Option<u64>) {
+    let (data, moov) = if video {
+        let (d, m) = mp4(rng);
+        (d, Some(m))
+    } else {
+        (bytes(rng, 1, 300_000), None)
+    };
+    let path = dir.join(format!("original-{n}"));
+    std::fs::write(&path, &data).unwrap();
+    let item = BatchItem {
+        path,
+        file_name: format!("IMG_{n}.{}", if video { "MOV" } else { "HEIC" }),
+        mime: if video {
+            "video/quicktime"
+        } else {
+            "image/heic"
+        }
+        .to_owned(),
+        file_created_at: "2026-11-30T10:00:00.000Z".to_owned(),
+        date_time_original: Some("2026-11-30T15:00:00".to_owned()),
+        time_zone: Some("UTC+5".to_owned()),
+        width: 4032,
+        height: 3024,
+        duration_ms: video.then_some(3_000),
+        device_asset_id: format!("asset-{n}"),
+        device_id: "sim-phone".to_owned(),
+        thumbhash: Some("1QcSHQ".to_owned()),
+        preview: bytes(rng, 1, 120_000),
+        thumbnail: bytes(rng, 1, 20_000),
+        micro: bytes(rng, 1, 2_000),
+        ..BatchItem::default()
+    };
+    (item, moov)
+}
+
+async fn backed_up(core: &Core, items: &[BatchItem], seed: u64) -> BatchOutcome {
+    for _ in 0..60 {
+        if let Ok(outcome) = core.backup_batch(items.to_vec(), None).await {
+            return outcome;
+        }
+    }
+    panic!("seed {seed}: a batch never finished");
+}
+
+fn chunks(fields: &BTreeMap<String, String>) -> Vec<String> {
+    let list: Value = serde_json::from_str(&fields["telegramChunks"]).unwrap();
+    list.as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["file_id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_photo_is_created_once_and_nothing_is_left_in_the_chat() {
+    for &seed in SEEDS {
+        let mut rng = Rng::new(seed);
+        let faults = Faults {
+            encrypted: true,
+            drop_after_send: [0.0, 0.2, 0.35][rng.below(3) as usize],
+            drop_after_create: [0.0, 0.3][rng.below(2) as usize],
+            bulk_fail_every: [0, 2, 3][rng.below(3) as usize],
+            ..Faults::default()
+        };
+        let fake = Fake::start(seed, faults).await;
+        let dir = tempfile::tempdir().unwrap();
+        let core = started(dir.path(), &fake).await;
+        let mut moovs = BTreeMap::new();
+        let mut batches = Vec::new();
+        let mut n = 0;
+        for _ in 0..3 {
+            let mut items = Vec::new();
+            for _ in 0..(1 + rng.below(10)) {
+                let video = rng.chance(0.2);
+                let (mut it, moov) = item(dir.path(), &mut rng, n, video);
+                // a Live Photo: the still names the video just before it
+                if !video
+                    && items
+                        .last()
+                        .is_some_and(|v: &BatchItem| v.mime.starts_with("video/"))
+                {
+                    it.live_photo_video = Some(items.len() - 1);
+                }
+                if let Some(m) = moov {
+                    moovs.insert(format!("asset-{n}"), m);
+                }
+                items.push(it);
+                n += 1;
+            }
+            let outcome = backed_up(&core, &items, seed).await;
+            assert_eq!(
+                outcome.created.len(),
+                items.len(),
+                "seed {seed}: {outcome:?}"
+            );
+            assert!(outcome.failed.is_empty() && outcome.duplicates.is_empty() && !outcome.capped);
+            batches.push(items);
+        }
+        let snap = fake.snapshot();
+        let assets: Vec<BTreeMap<String, String>> = snap
+            .assets
+            .values()
+            .map(|f| f.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .collect();
+        // each photo once
+        let devices: Vec<&String> = assets.iter().map(|a| &a["deviceAssetId"]).collect();
+        let unique: HashSet<&&String> = devices.iter().collect();
+        assert_eq!(
+            (devices.len(), unique.len()),
+            (n, n),
+            "seed {seed}: every photo once"
+        );
+        // every stored photo points at messages still in the chat, and only those (plus the packs) are left
+        let mut referenced = 0;
+        for a in &assets {
+            for file in chunks(a).iter().chain([&a["telegramPreviewId"]]) {
+                assert!(
+                    snap.live_files.contains(file),
+                    "seed {seed}: a stored photo's file was deleted"
+                );
+                referenced += 1;
+            }
+            assert_eq!(a["encryptionVersion"], "2");
+            if let Some(m) = moovs.get(&a["deviceAssetId"]) {
+                assert_eq!(a["moovOffset"], m.to_string(), "seed {seed}: moov");
+            }
+        }
+        for p in snap.packs.values() {
+            assert!(snap.live_files.contains(p["fileId"].as_str().unwrap()));
+            referenced += 1;
+        }
+        assert_eq!(snap.packs.len(), 3, "seed {seed}: one pack a batch");
+        if snap.live_messages != referenced {
+            let mut files: HashSet<String> = snap
+                .packs
+                .values()
+                .map(|p| p["fileId"].as_str().unwrap().to_owned())
+                .collect();
+            for a in &assets {
+                files.extend(chunks(a));
+                files.insert(a["telegramPreviewId"].clone());
+            }
+            for (id, file, name) in &snap.live {
+                if !files.contains(file) {
+                    eprintln!("seed {seed}: left: message {id} {name}");
+                }
+            }
+        }
+        assert_eq!(
+            snap.live_messages, referenced,
+            "seed {seed}: messages left that no row points at (lost sends swept: {} forwards)",
+            snap.stats.forwards
+        );
+        // a Live Photo's still names its video's id
+        for items in &batches {
+            for it in items.iter().filter(|i| i.live_photo_video.is_some()) {
+                let still = assets
+                    .iter()
+                    .find(|a| a["deviceAssetId"] == it.device_asset_id)
+                    .unwrap();
+                let video_device = &items[it.live_photo_video.unwrap()].device_asset_id;
+                let video = assets
+                    .iter()
+                    .find(|a| &a["deviceAssetId"] == video_device)
+                    .unwrap();
+                assert_eq!(still["livePhotoVideoId"], video["id"], "seed {seed}");
+            }
+        }
+        // the same photos again: the library has them; nothing new is left behind
+        fake.set_faults(Faults {
+            encrypted: true,
+            ..Faults::default()
+        });
+        let again = backed_up(&core, &batches[0], seed).await;
+        assert_eq!(
+            again.duplicates.len(),
+            batches[0].len(),
+            "seed {seed}: {again:?}"
+        );
+        let after = fake.snapshot();
+        assert_eq!(after.assets.len(), n);
+        assert_eq!(
+            after.live_messages, referenced,
+            "seed {seed}: the copies sent again were deleted"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_daily_cap_stops_a_batch_before_anything_is_sent() {
+    let mut rng = Rng::new(42);
+    let fake = Fake::start(
+        42,
+        Faults {
+            encrypted: true,
+            ..Faults::default()
+        },
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let core = started(dir.path(), &fake).await;
+    let items: Vec<BatchItem> = (0..2)
+        .map(|n| item(dir.path(), &mut rng, n, false).0)
+        .collect();
+    let first = core.backup_batch(items, Some(3)).await.unwrap();
+    assert_eq!(first.created.len(), 2);
+    let more: Vec<BatchItem> = (2..4)
+        .map(|n| item(dir.path(), &mut rng, n, false).0)
+        .collect();
+    let sends = fake.snapshot().stats.sends;
+    let capped = core.backup_batch(more.clone(), Some(3)).await.unwrap();
+    assert!(capped.capped && capped.created.is_empty());
+    assert_eq!(fake.snapshot().stats.sends, sends, "nothing sent");
+    // no cap: it goes
+    assert_eq!(
+        core.backup_batch(more, None).await.unwrap().created.len(),
+        2
+    );
+}

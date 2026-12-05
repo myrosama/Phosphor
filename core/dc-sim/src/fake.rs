@@ -101,6 +101,8 @@ struct State {
     feed: Option<crate::feed::Feed>,
     stats: Stats,
     packs: BTreeMap<String, Value>,
+    /// R10's library row: `kdf`, `masterKeyWrap`, `version`.
+    library: (Option<String>, Option<String>, i64),
 }
 
 /// What the harness checks its invariants against.
@@ -114,6 +116,8 @@ pub struct Snapshot {
     pub deleted_files: HashSet<String>,
     /// Messages still in the chat (a forward shares its original's file id).
     pub live_messages: usize,
+    /// Each live message's id, file id and file name.
+    pub live: Vec<(i64, String, String)>,
     /// Pack id → its row's fields (R10's `packs`).
     pub packs: BTreeMap<String, Value>,
     pub stats: Stats,
@@ -147,6 +151,7 @@ impl Fake {
             assets: Vec::new(),
             feed: None,
             packs: BTreeMap::new(),
+            library: (None, None, 0),
             stats: Stats::default(),
         }));
         let shared = state.clone();
@@ -228,6 +233,13 @@ impl Fake {
             snap.assets.insert(a.id.clone(), a.fields.clone());
         }
         snap.live_messages = s.messages.values().filter(|m| !m.deleted).count();
+        snap.live = s
+            .messages
+            .iter()
+            .filter(|(_, m)| !m.deleted)
+            .map(|(id, m)| (*id, m.file_id.clone(), m.name.clone()))
+            .collect();
+        snap.live.sort();
         snap.packs = s.packs.clone();
         for m in s.messages.values() {
             if m.deleted {
@@ -657,6 +669,37 @@ impl State {
                     .collect();
                 reply(StatusCode::OK, json!({ "results": results }))
             }
+            ("GET", "/api/v2/library") => {
+                let (kdf, wrap, version) = &self.library;
+                reply(
+                    StatusCode::OK,
+                    json!({"kdf": kdf, "masterKeyWrap": wrap, "version": version}),
+                )
+            }
+            // set-if-empty, answering what is stored (WORKER_V2 §3b.2)
+            ("PUT", "/api/v2/library") => {
+                let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+                let (Some(kdf), Some(wrap)) = (v["kdf"].as_str(), v["masterKeyWrap"].as_str())
+                else {
+                    return reply(
+                        StatusCode::BAD_REQUEST,
+                        json!({"message": "kdf and masterKeyWrap"}),
+                    );
+                };
+                let created = self.library.0.is_none() && self.library.1.is_none();
+                if created {
+                    self.library = (
+                        Some(kdf.to_owned()),
+                        Some(wrap.to_owned()),
+                        self.library.2 + 1,
+                    );
+                }
+                let (kdf, wrap, version) = &self.library;
+                reply(
+                    StatusCode::OK,
+                    json!({"kdf": kdf, "masterKeyWrap": wrap, "version": version, "created": created}),
+                )
+            }
             // R10's bulk create (WORKER_V2 §3b), the rules a phone's retries and copies meet
             ("POST", "/api/v2/assets") => {
                 self.stats.bulk_creates += 1;
@@ -970,6 +1013,12 @@ fn multipart(content_type: &str, body: &[u8]) -> Vec<Part> {
             continue;
         };
         let head = String::from_utf8_lossy(&seg[..split]);
+        // the parameters are on the Content-Disposition line only
+        let head = head
+            .lines()
+            .find(|l| l.to_ascii_lowercase().starts_with("content-disposition"))
+            .unwrap_or_default()
+            .to_owned();
         let data = &seg[split + 4..];
         let data = data.strip_suffix(b"\r\n").unwrap_or(data);
         let name = head
@@ -1009,6 +1058,10 @@ mod tests {
         assert_eq!(parts[0].name, "chat_id");
         assert_eq!(&parts[0].data[..], b"-1");
         assert_eq!(&parts[1].data[..], b"\x00\x01");
+        assert_eq!(
+            parts[1].filename, "a.bin",
+            "the name alone, not the next header line"
+        );
     }
 
     #[test]

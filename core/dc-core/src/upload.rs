@@ -614,7 +614,7 @@ fn read_part(path: &Path, index: u64) -> std::io::Result<Vec<u8>> {
 }
 
 /// Each account's uploads apart (another account never resumes them).
-fn uploads_dir(data_dir: &Path, worker: &Worker) -> PathBuf {
+pub(crate) fn uploads_dir(data_dir: &Path, worker: &Worker) -> PathBuf {
     let session = worker.session();
     let account = sha2::Sha256::new()
         .chain_update(session.user_id.as_bytes())
@@ -638,7 +638,7 @@ fn job_id(request: &UploadRequest) -> String {
 
 /// Written to a temporary file of its own, flushed to disk, then renamed:
 /// a crash or a power cut leaves the old file or the new one, never half.
-fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     let failed = |e: std::io::Error| CoreError::Internal(format!("cannot keep the upload: {e}"));
     let mut random = [0u8; 8];
     crate::env::fill_random(&mut random)
@@ -653,7 +653,7 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
     written.map_err(failed)
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

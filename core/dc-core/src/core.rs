@@ -385,7 +385,7 @@ impl Core {
         self.config.data_dir.join(format!("library-{name}.sqlite"))
     }
 
-    fn index(&self) -> Result<Arc<Index>, CoreError> {
+    pub(crate) fn index(&self) -> Result<Arc<Index>, CoreError> {
         let account = self.account.read().map_err(|_| poisoned())?;
         account
             .as_ref()
@@ -1036,7 +1036,6 @@ impl Core {
     /// Refused when the library row names another master than the one this
     /// phone pinned while it holds photos: new photos would be wrapped where
     /// the others are not.
-    #[cfg_attr(not(test), allow(dead_code))] // shortcut: until the upload pipeline (K5b.3) calls it
     pub(crate) async fn master_for_upload(&self) -> Result<Arc<MasterKey>, CoreError> {
         self.open_master(true).await
     }

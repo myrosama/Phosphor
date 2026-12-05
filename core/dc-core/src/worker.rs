@@ -508,7 +508,7 @@ pub struct NewPack {
 }
 
 /// What bulk create answered, per photo and for the pack.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Created {
     #[serde(default)]
     pub results: Vec<CreatedItem>,
@@ -516,7 +516,7 @@ pub struct Created {
     pub pack: Option<CreatedPack>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CreatedItem {
     pub id: String,
@@ -528,7 +528,7 @@ pub struct CreatedItem {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct CreatedPack {
     pub id: String,
     #[serde(default)]

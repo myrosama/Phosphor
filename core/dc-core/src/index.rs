@@ -916,7 +916,7 @@ fn month_of(taken_at: &str) -> String {
 }
 
 /// Midnight UTC of the day `unix` falls in, as ISO 8601.
-fn today_iso(unix: u64) -> String {
+pub(crate) fn today_iso(unix: u64) -> String {
     let days = i64::try_from(unix / 86_400).unwrap_or(0);
     // H. Hinnant's civil_from_days
     let z = days + 719_468;

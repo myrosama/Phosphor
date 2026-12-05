@@ -1,8 +1,26 @@
 //! Uploads in v2 (K5b.3, design in the K5 plan): a batch of at most 10 photos
 //! sealed under fresh keys, sent as Telegram albums with the batch's thumbnail
-//! pack, then created on the worker in one request.
+//! pack, then created on the worker in one request. A journal on disk is
+//! written before every step, so a crash or a lost answer never sends a photo
+//! twice into the library: a send whose answer is lost is "sent, ids unknown"
+//! (live test 6), sent again under new names, and swept by its old names.
 
+use std::io::Read;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use sha1::Digest as _;
+
+use crate::keys::{MasterKey, ObjectKey};
+use crate::pack::{self, PackError};
+use crate::telegram::{Sent, Telegram};
+use crate::upload::{uploads_dir, write_atomically};
+use crate::v2::{self, Context, Role};
+use crate::worker::{Created, NewAsset, NewChunk, NewPack, Worker};
+use crate::{Core, CoreError};
 
 /// Documents one album takes (Telegram: 2 to 10).
 pub const ALBUM_DOCUMENTS: usize = 10;
@@ -29,6 +47,728 @@ pub fn albums(sizes: &[u64]) -> Vec<Range<usize>> {
         out.push(start..sizes.len());
     }
     out
+}
+
+/// D1 rows one photo writes (R10 measured 8 per item plus the pack's share).
+pub const WRITES_PER_PHOTO: u64 = 9;
+/// D1's free plan: rows written a day, per account.
+pub const FREE_WRITES_PER_DAY: u64 = 100_000;
+/// D46's bands for the daily cap's estimate bar, in photos a day.
+pub const GREEN_UP_TO: u32 = 8_000;
+pub const YELLOW_UP_TO: u32 = 11_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Band {
+    Green,
+    Yellow,
+    Red,
+}
+
+/// What a daily cap of `photos` costs against the free plan (D46's bar).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Estimate {
+    pub writes: u64,
+    pub limit: u64,
+    pub band: Band,
+}
+
+pub fn estimate(photos: u32) -> Estimate {
+    Estimate {
+        writes: u64::from(photos) * WRITES_PER_PHOTO,
+        limit: FREE_WRITES_PER_DAY,
+        band: match photos {
+            p if p <= GREEN_UP_TO => Band::Green,
+            p if p <= YELLOW_UP_TO => Band::Yellow,
+            _ => Band::Red,
+        },
+    }
+}
+
+/// One photo or video to back up. The pictures and the metadata come from the
+/// app's image engine (D23); the core seals and sends everything.
+#[derive(Debug, Clone, Default)]
+pub struct BatchItem {
+    /// The original, sent byte for byte (sealed).
+    pub path: PathBuf,
+    pub file_name: String,
+    pub mime: String,
+    pub file_created_at: String,
+    pub date_time_original: Option<String>,
+    /// `UTC`, `UTC+5`, `UTC-3:30`, from EXIF's OffsetTimeOriginal.
+    pub time_zone: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub duration_ms: Option<u64>,
+    /// A Live Photo's still names its video: an earlier item of the batch.
+    pub live_photo_video: Option<usize>,
+    pub favorite: bool,
+    pub device_asset_id: String,
+    pub device_id: String,
+    pub thumbhash: Option<String>,
+    pub exif: Option<serde_json::Value>,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub preview: Vec<u8>,
+    pub thumbnail: Vec<u8>,
+    pub micro: Vec<u8>,
+}
+
+/// What became of a batch, item by item (indexes into the items given).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BatchOutcome {
+    /// Created, with the photo's id.
+    pub created: Vec<(usize, String)>,
+    /// The library had it already, under this id: the copy sent was deleted.
+    pub duplicates: Vec<(usize, String)>,
+    /// The worker refused it, with its words.
+    pub failed: Vec<(usize, String)>,
+    /// The daily cap (D46) is reached: nothing was done.
+    pub capped: bool,
+}
+
+/// One document of the batch on disk, and where Telegram keeps it once sent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Doc {
+    file: String,
+    size: u64,
+    sent: Option<(i64, String)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Item {
+    asset: NewAsset,
+    /// Indexes into `Journal::docs`: the original's parts, then the preview.
+    parts: Vec<usize>,
+    preview: usize,
+}
+
+/// A send under these names whose answer never came: its messages may be in
+/// the chat above `after` (test 6). Swept by name, then forgotten.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Lost {
+    names: Vec<String>,
+    after: Option<i64>,
+}
+
+/// Everything a batch did, kept before each step. No secrets: photo keys only
+/// as wrapped by the master.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Journal {
+    master_id: String,
+    pack_id: String,
+    items: Vec<Item>,
+    /// The pack first, then each photo's parts and preview.
+    docs: Vec<Doc>,
+    pack_entries: String,
+    albums: Vec<Range<usize>>,
+    /// The send under way, written before it leaves.
+    sending: Option<Lost>,
+    lost: Vec<Lost>,
+    /// The highest message id this batch knows of in the chat.
+    last_seen: Option<i64>,
+    /// Asked the worker to create the photos: from here, a retry sends the same request.
+    creating: bool,
+    created: Option<Created>,
+}
+
+impl Journal {
+    // a journal is read back from disk: one that does not add up is an error, never a panic
+    fn doc(&self, d: usize) -> Result<&Doc, CoreError> {
+        self.docs.get(d).ok_or_else(broken)
+    }
+
+    fn doc_mut(&mut self, d: usize) -> Result<&mut Doc, CoreError> {
+        self.docs.get_mut(d).ok_or_else(broken)
+    }
+
+    fn album(&self, a: usize) -> Result<Range<usize>, CoreError> {
+        self.albums.get(a).cloned().ok_or_else(broken)
+    }
+
+    fn unsent(&self, a: usize) -> Result<bool, CoreError> {
+        for d in self.album(a)? {
+            if self.doc(d)?.sent.is_none() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn broken() -> CoreError {
+    CoreError::Internal("a backup journal does not add up".to_owned())
+}
+
+impl Core {
+    /// Backs up one batch of at most 10 photos, in the foreground: sealed, sent
+    /// as albums, created on the worker. Calling again with the same items
+    /// resumes it from its journal; nothing is sent twice into the library.
+    pub async fn backup_batch(
+        &self,
+        items: Vec<BatchItem>,
+        daily_cap: Option<u32>,
+    ) -> Result<BatchOutcome, CoreError> {
+        check_items(&items)?;
+        let worker = self.worker()?;
+        let telegram = self.telegram().await?;
+        self.signed_in_as(&worker)?;
+        let index = self.index()?;
+        let dir = uploads_dir(self.data_dir(), &worker).join(batch_name(&items));
+        if !crate::upload::lock(self.uploading()).insert(dir.clone()) {
+            return Err(CoreError::Internal(
+                "this batch is already being backed up".to_owned(),
+            ));
+        }
+        let result = self
+            .run_batch(&items, daily_cap, &worker, &telegram, &index, &dir)
+            .await;
+        crate::upload::lock(self.uploading()).remove(&dir);
+        result
+    }
+
+    async fn run_batch(
+        &self,
+        items: &[BatchItem],
+        daily_cap: Option<u32>,
+        worker: &Arc<Worker>,
+        telegram: &Arc<Telegram>,
+        index: &crate::index::Index,
+        dir: &Path,
+    ) -> Result<BatchOutcome, CoreError> {
+        let journal_path = dir.join("journal.json");
+        let mut journal = match std::fs::read(&journal_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Journal>(&b).ok())
+        {
+            Some(j) => j,
+            None => {
+                let today = uploaded_today(index)?;
+                if daily_cap
+                    .is_some_and(|cap| today.saturating_add(items.len() as u64) > u64::from(cap))
+                {
+                    return Ok(BatchOutcome {
+                        capped: true,
+                        ..BatchOutcome::default()
+                    });
+                }
+                let master = self.master_for_upload().await?;
+                let (items, dir2) = (items.to_vec(), dir.to_path_buf());
+                let journal = self
+                    .handle()
+                    .spawn_blocking(move || plan(&items, &master, &dir2))
+                    .await
+                    .map_err(|_| CoreError::Internal("sealing stopped".to_owned()))??;
+                write_atomically(&journal_path, &to_json(&journal)?)?;
+                journal
+            }
+        };
+        let scheduler = self.scheduler().await?;
+        for a in 0..journal.albums.len() {
+            let mut tries = 0;
+            while journal.unsent(a)? {
+                self.signed_in_as(worker)?;
+                let _slot = scheduler.send_slot().await?;
+                match send_album(telegram, dir, &journal_path, &mut journal, a).await {
+                    Ok(()) => {}
+                    Err(CoreError::RateLimited { .. }) if tries < 5 => tries += 1,
+                    Err(CoreError::Network(_)) if tries < 3 => {
+                        tries += 1;
+                        tokio::time::sleep(std::time::Duration::from_millis(500 << tries)).await;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        if journal.created.is_none() {
+            journal.creating = true;
+            write_atomically(&journal_path, &to_json(&journal)?)?;
+            let (assets, pack) = request(&journal)?;
+            let w = worker.clone();
+            let created = self
+                .run(async move { w.create_assets(&assets, pack.as_ref()).await })
+                .await??;
+            journal.created = Some(created);
+            write_atomically(&journal_path, &to_json(&journal)?)?;
+        }
+        let outcome = outcome(&journal);
+        // the copies the library did not take, and every lost send, go from the chat (within 48 h, test 1c)
+        let mut orphans = orphan_messages(&journal, &outcome);
+        orphans.extend(sweep(telegram, &journal).await?);
+        if !orphans.is_empty() {
+            telegram.delete_messages(&orphans).await?;
+        }
+        add_uploaded_today(index, outcome.created.len() as u64)?;
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(outcome)
+    }
+}
+
+fn check_items(items: &[BatchItem]) -> Result<(), CoreError> {
+    let bad = |why: &str| Err(CoreError::Internal(format!("a backup batch {why}")));
+    if items.is_empty() || items.len() > BATCH_PHOTOS {
+        return bad("holds 1 to 10 photos");
+    }
+    for (i, item) in items.iter().enumerate() {
+        if item.device_asset_id.is_empty() || item.device_id.is_empty() {
+            return bad("needs every item's device ids");
+        }
+        if item.thumbnail.is_empty() || item.micro.is_empty() || item.preview.is_empty() {
+            return bad("needs every item's preview, thumbnail and micro");
+        }
+        // a Live Photo's video comes first in the batch, and is a video
+        if let Some(v) = item.live_photo_video
+            && !(v < i && items.get(v).is_some_and(|x| x.mime.starts_with("video/")))
+        {
+            return bad("names a Live Photo video that is not an earlier video");
+        }
+    }
+    Ok(())
+}
+
+/// The same items always find the same folder.
+fn batch_name(items: &[BatchItem]) -> String {
+    let mut h = sha2::Sha256::new();
+    for item in items {
+        sha2::Digest::update(&mut h, item.device_id.as_bytes());
+        sha2::Digest::update(&mut h, b"\n");
+        sha2::Digest::update(&mut h, item.device_asset_id.as_bytes());
+        sha2::Digest::update(&mut h, b"\n");
+    }
+    format!("v2-{}", crate::disk_cache::hex(&sha2::Digest::finalize(h)))
+}
+
+/// Ids, keys and sealed files for every document of the batch.
+fn plan(items: &[BatchItem], master: &MasterKey, dir: &Path) -> Result<Journal, CoreError> {
+    let _ = std::fs::remove_dir_all(dir); // what a crash before the journal left
+    std::fs::create_dir_all(dir).map_err(io)?;
+    let pack_id = uuid()?;
+    let mut docs = vec![Doc {
+        file: "pack.bin".to_owned(),
+        size: 0,
+        sent: None,
+    }];
+    let mut planned: Vec<Item> = Vec::new();
+    let mut keys: Vec<(String, ObjectKey)> = Vec::new();
+    for item in items {
+        let id = uuid()?;
+        let (key, object_key) = crate::keys::new_object_key(master, &id)?;
+        let size = std::fs::metadata(&item.path).map_err(io)?.len();
+        let count = crate::chunk_plan::part_count(size).max(1);
+        let parts_total =
+            u32::try_from(count).map_err(|_| CoreError::Internal("too many parts".to_owned()))?;
+        let mut file = std::fs::File::open(&item.path).map_err(io)?;
+        let mut sha1 = sha1::Sha1::new();
+        let mut parts = Vec::new();
+        for part in 0..parts_total {
+            let mut plain = Vec::new();
+            (&mut file)
+                .take(crate::chunk_plan::PART_SIZE)
+                .read_to_end(&mut plain)
+                .map_err(io)?;
+            sha1.update(&plain);
+            let ctx = Context {
+                object_id: &id,
+                role: Role::Original,
+                tier: 0,
+                part,
+                parts: parts_total,
+            };
+            let sealed = v2::seal_part(&key, &ctx, &plain)?;
+            parts.push(write_doc(dir, &mut docs, &sealed)?);
+        }
+        let ctx = Context {
+            object_id: &id,
+            role: Role::Preview,
+            tier: 0,
+            part: 0,
+            parts: 1,
+        };
+        let preview = write_doc(dir, &mut docs, &v2::seal_part(&key, &ctx, &item.preview)?)?;
+        let moov = if item.mime.starts_with("video/") {
+            moov_of(&item.path).map_err(io)?
+        } else {
+            None
+        };
+        let asset = NewAsset {
+            id: id.clone(),
+            device_asset_id: item.device_asset_id.clone(),
+            device_id: item.device_id.clone(),
+            checksum: base64::engine::general_purpose::STANDARD.encode(sha1.finalize()),
+            file_name: item.file_name.clone(),
+            file_size: size,
+            mime_type: item.mime.clone(),
+            file_created_at: item.file_created_at.clone(),
+            width: item.width,
+            height: item.height,
+            duration_ms: item.duration_ms,
+            live_photo_video_id: item
+                .live_photo_video
+                .and_then(|v| planned.get(v))
+                .map(|v| v.asset.id.clone()),
+            is_favorite: item.favorite,
+            visibility: "timeline".to_owned(),
+            thumbhash: item.thumbhash.clone(),
+            date_time_original: item.date_time_original.clone(),
+            time_zone: item.time_zone.clone(),
+            latitude: item.latitude,
+            longitude: item.longitude,
+            exif: item.exif.clone(),
+            encryption_version: 2,
+            key_source: crate::keys::KEY_SOURCE_WRAPPED.to_owned(),
+            object_key,
+            preview_size: Some(item.preview.len() as u64),
+            moov_offset: moov.map(|m| m.0),
+            moov_length: moov.map(|m| m.1),
+            ..NewAsset::default()
+        };
+        planned.push(Item {
+            asset,
+            parts,
+            preview,
+        });
+        keys.push((id, key));
+    }
+    let records: Vec<pack::Record> = items
+        .iter()
+        .zip(&keys)
+        .flat_map(|(item, (id, key))| {
+            [
+                pack::Record {
+                    object_id: id,
+                    role: Role::Micro,
+                    key,
+                    plaintext: &item.micro,
+                },
+                pack::Record {
+                    object_id: id,
+                    role: Role::Thumbnail,
+                    key,
+                    plaintext: &item.thumbnail,
+                },
+            ]
+        })
+        .collect();
+    let sealed = pack::seal(master, &pack_id, &records).map_err(pack_error)?;
+    write_atomically(&dir.join("pack.bin"), &sealed.bytes)?;
+    if let Some(pack) = docs.first_mut() {
+        pack.size = sealed.bytes.len() as u64;
+    }
+    let sizes: Vec<u64> = docs.iter().map(|d| d.size).collect();
+    Ok(Journal {
+        master_id: master.id(),
+        pack_id,
+        items: planned,
+        albums: albums(&sizes),
+        docs,
+        pack_entries: sealed.entries,
+        sending: None,
+        lost: Vec::new(),
+        last_seen: None,
+        creating: false,
+        created: None,
+    })
+}
+
+fn write_doc(dir: &Path, docs: &mut Vec<Doc>, sealed: &[u8]) -> Result<usize, CoreError> {
+    let file = format!("d{}.bin", docs.len());
+    write_atomically(&dir.join(&file), sealed)?;
+    docs.push(Doc {
+        file,
+        size: sealed.len() as u64,
+        sent: None,
+    });
+    Ok(docs.len() - 1)
+}
+
+/// Sends album `a` once, under fresh names written to the journal first: an
+/// answer lost after the send leaves them for the sweep (test 6); a refusal
+/// sent nothing (test 6a).
+async fn send_album(
+    telegram: &Telegram,
+    dir: &Path,
+    journal_path: &Path,
+    journal: &mut Journal,
+    a: usize,
+) -> Result<(), CoreError> {
+    let range = journal.album(a)?;
+    let names: Vec<String> = range
+        .clone()
+        .map(|_| random_name())
+        .collect::<Result<_, _>>()?;
+    journal.sending = Some(Lost {
+        names: names.clone(),
+        after: journal.last_seen,
+    });
+    write_atomically(journal_path, &to_json(journal)?)?;
+    let mut files = Vec::with_capacity(range.len());
+    for (d, name) in range.clone().zip(&names) {
+        files.push((
+            name.clone(),
+            std::fs::read(dir.join(&journal.doc(d)?.file)).map_err(io)?,
+        ));
+    }
+    let result = if files.len() == 1 {
+        let (name, bytes) = files.remove(0);
+        telegram.send_document(&name, bytes).await.map(|s| vec![s])
+    } else {
+        telegram.send_media_group(files).await
+    };
+    let sending = journal.sending.take();
+    match result {
+        Ok(sent) if sent.len() == range.len() => {
+            for (
+                d,
+                Sent {
+                    message_id,
+                    file_id,
+                },
+            ) in range.zip(sent)
+            {
+                journal.last_seen = journal.last_seen.max(Some(message_id));
+                journal.doc_mut(d)?.sent = Some((message_id, file_id));
+            }
+        }
+        Ok(sent) => {
+            // never seen: the documents that came back are known, and go
+            journal.lost.extend(sending);
+            write_atomically(journal_path, &to_json(journal)?)?;
+            let ids: Vec<i64> = sent.iter().map(|s| s.message_id).collect();
+            let _ = telegram.delete_messages(&ids).await;
+            return Err(CoreError::Server("an album came back short".to_owned()));
+        }
+        // refused or paused: Telegram took nothing
+        Err(e @ (CoreError::TelegramRejected(_) | CoreError::RateLimited { .. })) => {
+            write_atomically(journal_path, &to_json(journal)?)?;
+            return Err(e);
+        }
+        Err(e) => {
+            journal.lost.extend(sending);
+            write_atomically(journal_path, &to_json(journal)?)?;
+            return Err(e);
+        }
+    }
+    write_atomically(journal_path, &to_json(journal)?)
+}
+
+/// The messages of lost sends: from the highest id the batch saw down to just
+/// above each send's `after`, a message that is there and carries one of its
+/// names (read by a forward) is one of them. The batch's own documents are
+/// known and skipped.
+async fn sweep(telegram: &Telegram, journal: &Journal) -> Result<Vec<i64>, CoreError> {
+    let Some(top) = journal.last_seen else {
+        return Ok(Vec::new());
+    };
+    let ours: std::collections::HashSet<i64> = journal
+        .docs
+        .iter()
+        .filter_map(|d| d.sent.as_ref().map(|s| s.0))
+        .collect();
+    let mut found = Vec::new();
+    for lost in &journal.lost {
+        let mut names: std::collections::HashSet<&str> =
+            lost.names.iter().map(String::as_str).collect();
+        let floor = lost
+            .after
+            .unwrap_or(top.saturating_sub(SWEEP_WINDOW))
+            .max(top.saturating_sub(SWEEP_WINDOW));
+        let mut id = top + names.len() as i64; // a slow lost send can land after the retry
+        while id > floor && !names.is_empty() {
+            if !ours.contains(&id)
+                && !found.contains(&id)
+                && telegram.message_exists(id).await?
+                && let Some(name) = telegram.document_name(id).await?
+                && names.remove(name.as_str())
+            {
+                found.push(id);
+            }
+            id -= 1;
+        }
+    }
+    Ok(found)
+}
+
+/// Message ids one sweep looks through at most below the batch's highest.
+const SWEEP_WINDOW: i64 = 64;
+
+/// The bulk-create request: every photo with its parts and preview as sent,
+/// and the pack.
+fn request(journal: &Journal) -> Result<(Vec<NewAsset>, Option<NewPack>), CoreError> {
+    let sent = |d: usize| {
+        journal
+            .doc(d)?
+            .sent
+            .clone()
+            .ok_or_else(|| CoreError::Internal("a document was never sent".to_owned()))
+    };
+    let mut assets = Vec::with_capacity(journal.items.len());
+    for item in &journal.items {
+        let mut asset = item.asset.clone();
+        for (index, &d) in item.parts.iter().enumerate() {
+            let (message_id, file_id) = sent(d)?;
+            asset.telegram_chunks.push(NewChunk {
+                index: index as u64,
+                message_id,
+                file_id,
+            });
+        }
+        asset.telegram_preview_id = Some(sent(item.preview)?.1);
+        assets.push(asset);
+    }
+    let (message_id, file_id) = sent(0)?;
+    let pack = NewPack {
+        id: journal.pack_id.clone(),
+        file_id,
+        message_id,
+        size: journal.doc(0)?.size,
+        entries: journal.pack_entries.clone(),
+    };
+    Ok((assets, Some(pack)))
+}
+
+fn outcome(journal: &Journal) -> BatchOutcome {
+    let mut out = BatchOutcome::default();
+    let answers = journal
+        .created
+        .as_ref()
+        .map(|c| c.results.as_slice())
+        .unwrap_or_default();
+    for (i, item) in journal.items.iter().enumerate() {
+        let id = &item.asset.id;
+        match answers.iter().find(|r| r.id == *id) {
+            Some(r) if r.created || r.duplicate_of.as_deref() == Some(id) => {
+                out.created.push((i, id.clone()))
+            }
+            Some(r) if r.duplicate_of.is_some() => out
+                .duplicates
+                .push((i, r.duplicate_of.clone().unwrap_or_default())),
+            Some(r) => out
+                .failed
+                .push((i, r.error.clone().unwrap_or_else(|| "refused".to_owned()))),
+            None => out.failed.push((i, "not answered".to_owned())),
+        }
+    }
+    out
+}
+
+/// What the library did not take: the documents of photos it had already or
+/// refused, and the pack when no photo of the batch was stored.
+fn orphan_messages(journal: &Journal, outcome: &BatchOutcome) -> Vec<i64> {
+    let gone: std::collections::HashSet<usize> = outcome
+        .duplicates
+        .iter()
+        .map(|d| d.0)
+        .chain(outcome.failed.iter().map(|f| f.0))
+        .collect();
+    let mut ids: Vec<i64> = journal
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| gone.contains(i))
+        .flat_map(|(_, item)| item.parts.iter().chain([&item.preview]))
+        .filter_map(|&d| journal.docs.get(d)?.sent.as_ref().map(|s| s.0))
+        .collect();
+    let pack_kept = journal
+        .created
+        .as_ref()
+        .and_then(|c| c.pack.as_ref())
+        .is_some_and(|p| p.created)
+        || !outcome.created.is_empty();
+    if !pack_kept && let Some((id, _)) = journal.docs.first().and_then(|p| p.sent.as_ref()) {
+        ids.push(*id);
+    }
+    ids
+}
+
+fn uploaded_today(index: &crate::index::Index) -> Result<u64, CoreError> {
+    Ok(index
+        .meta(&today_key())?
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0))
+}
+
+fn add_uploaded_today(index: &crate::index::Index, n: u64) -> Result<(), CoreError> {
+    let key = today_key();
+    let now = index
+        .meta(&key)?
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0);
+    index.set_meta(&key, &(now + n).to_string())
+}
+
+/// Photos created per UTC day (D46), one meta row a day.
+fn today_key() -> String {
+    let day = crate::index::today_iso(crate::env::now_unix());
+    format!("uploaded:{}", day.get(..10).unwrap_or_default())
+}
+
+/// The `moov` box of an MP4/MOV: where its index sits, for K4's seeking.
+fn moov_of(path: &Path) -> std::io::Result<Option<(u64, u64)>> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    let mut at = 0u64;
+    while at + 8 <= len {
+        f.seek(SeekFrom::Start(at))?;
+        let mut head = [0u8; 16];
+        f.read_exact(&mut head[..8])?;
+        let size32 = u64::from(u32::from_be_bytes([head[0], head[1], head[2], head[3]]));
+        let size = match size32 {
+            0 => len - at,
+            1 => {
+                f.read_exact(&mut head[8..16])?;
+                u64::from_be_bytes([
+                    head[8], head[9], head[10], head[11], head[12], head[13], head[14], head[15],
+                ])
+            }
+            n => n,
+        };
+        if size < 8 || at.saturating_add(size) > len {
+            return Ok(None);
+        }
+        if &head[4..8] == b"moov" {
+            return Ok(Some((at, size)));
+        }
+        at += size;
+    }
+    Ok(None)
+}
+
+/// A version 4 UUID, lowercase: the ids R10 takes.
+fn uuid() -> Result<String, CoreError> {
+    let mut b = [0u8; 16];
+    crate::env::fill_random(&mut b)
+        .map_err(|_| CoreError::Internal("no random numbers".to_owned()))?;
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h = crate::disk_cache::hex(&b);
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &h[..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..]
+    ))
+}
+
+/// A document's name in the chat: random, so it says nothing (C3), and new for every send.
+fn random_name() -> Result<String, CoreError> {
+    let mut b = [0u8; 12];
+    crate::env::fill_random(&mut b)
+        .map_err(|_| CoreError::Internal("no random numbers".to_owned()))?;
+    Ok(crate::disk_cache::hex(&b))
+}
+
+fn to_json(journal: &Journal) -> Result<Vec<u8>, CoreError> {
+    serde_json::to_vec(journal).map_err(|e| CoreError::Internal(format!("journal: {e}")))
+}
+
+fn io(e: std::io::Error) -> CoreError {
+    CoreError::Internal(format!("backup files: {e}"))
+}
+
+fn pack_error(e: PackError) -> CoreError {
+    CoreError::Internal(format!("pack: {e}"))
 }
 
 #[cfg(test)]
@@ -86,5 +826,117 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_cap_estimate_follows_d46s_bands() {
+        assert_eq!(
+            estimate(500),
+            Estimate {
+                writes: 4_500,
+                limit: 100_000,
+                band: Band::Green
+            }
+        );
+        assert_eq!(estimate(8_000).band, Band::Green);
+        assert_eq!(estimate(8_001).band, Band::Yellow);
+        assert_eq!(estimate(11_000).band, Band::Yellow);
+        assert_eq!(
+            estimate(20_000),
+            Estimate {
+                writes: 180_000,
+                limit: 100_000,
+                band: Band::Red
+            }
+        );
+    }
+
+    #[test]
+    fn the_moov_box_is_found_among_the_top_level_boxes() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |bytes: &[u8]| {
+            let p = dir.path().join("v.mov");
+            std::fs::write(&p, bytes).unwrap();
+            moov_of(&p).unwrap()
+        };
+        let mut v = [0, 0, 0, 16].to_vec();
+        v.extend_from_slice(b"ftypqt  \0\0\0\0");
+        // a 64-bit mdat size, then moov
+        v.extend_from_slice(&[0, 0, 0, 1]);
+        v.extend_from_slice(b"mdat");
+        v.extend_from_slice(&20u64.to_be_bytes());
+        v.extend_from_slice(&[9; 4]);
+        v.extend_from_slice(&[0, 0, 0, 8]);
+        v.extend_from_slice(b"moov");
+        assert_eq!(write(&v), Some((36, 8)));
+        // a box running past the end, or one too small to be a box: no moov, never a loop
+        assert_eq!(write(&[0, 0, 1, 0, b'f', b't', b'y', b'p']), None);
+        assert_eq!(
+            write(&[0, 0, 0, 4, b'f', b't', b'y', b'p', 0, 0, 0, 0]),
+            None
+        );
+        assert_eq!(write(b""), None);
+    }
+
+    #[test]
+    fn ids_are_version_4_uuids_in_lowercase() {
+        let id = uuid().unwrap();
+        assert!(crate::worker::valid_asset_id(&id), "{id}");
+        assert_eq!(id.len(), 36);
+        assert_eq!(&id[14..15], "4");
+        assert!("89ab".contains(&id[19..20]));
+        assert_ne!(uuid().unwrap(), id);
+    }
+
+    #[test]
+    fn a_batch_is_checked_before_anything_is_sealed() {
+        let ok = BatchItem {
+            device_asset_id: "a".into(),
+            device_id: "d".into(),
+            preview: vec![1],
+            thumbnail: vec![1],
+            micro: vec![1],
+            ..BatchItem::default()
+        };
+        assert!(check_items(std::slice::from_ref(&ok)).is_ok());
+        assert!(check_items(&[]).is_err());
+        assert!(check_items(&vec![ok.clone(); 11]).is_err());
+        assert!(
+            check_items(&[BatchItem {
+                micro: vec![],
+                ..ok.clone()
+            }])
+            .is_err()
+        );
+        // a still naming a later item, or a photo, as its video
+        let still = BatchItem {
+            live_photo_video: Some(1),
+            ..ok.clone()
+        };
+        assert!(check_items(&[still, ok.clone()]).is_err());
+        let video = BatchItem {
+            mime: "video/quicktime".into(),
+            ..ok.clone()
+        };
+        assert!(
+            check_items(&[
+                video,
+                BatchItem {
+                    live_photo_video: Some(0),
+                    ..ok.clone()
+                }
+            ])
+            .is_ok()
+        );
+        assert!(
+            check_items(&[
+                ok.clone(),
+                BatchItem {
+                    live_photo_video: Some(0),
+                    ..ok
+                }
+            ])
+            .is_err()
+        );
     }
 }
