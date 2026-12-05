@@ -276,3 +276,38 @@ async fn a_daily_cap_stops_a_batch_before_anything_is_sent() {
         2
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_batch_uploads_reads_back_through_the_v2_reader() {
+    use dc_core::reader::Rendition;
+    use dc_core::sched::Class;
+    let mut rng = Rng::new(7);
+    let fake = Fake::start(
+        7,
+        Faults {
+            encrypted: true,
+            ..Faults::default()
+        },
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let core = started(dir.path(), &fake).await;
+    let items: Vec<BatchItem> = (0..4)
+        .map(|n| item(dir.path(), &mut rng, n, n == 0).0)
+        .collect();
+    let outcome = core.backup_batch(items.clone(), None).await.unwrap();
+    assert_eq!(outcome.created.len(), 4);
+    for (i, id) in &outcome.created {
+        let preview = core
+            .image(id, Rendition::Preview, Class::Opened)
+            .await
+            .unwrap();
+        assert_eq!(
+            &preview.bytes[..],
+            &items[*i].preview[..],
+            "item {i}: the preview as given"
+        );
+        // every v2 object reads from the core, never the worker (the app asks this of videos only)
+        assert!(core.video_from_core(id));
+    }
+}

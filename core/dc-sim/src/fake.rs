@@ -944,7 +944,7 @@ fn manifest(f: &HashMap<String, String>) -> Value {
         .get("mimeType")
         .cloned()
         .unwrap_or_else(|| "application/octet-stream".to_owned());
-    json!({
+    let mut m = json!({
         "thumbId": get("telegramThumbId"),
         "previewId": get("telegramPreviewId"),
         "originalId": get("telegramOriginalId"),
@@ -953,7 +953,18 @@ fn manifest(f: &HashMap<String, String>) -> Value {
         "mimeType": mime.clone(),
         "fileSize": get("fileSize").parse::<u64>().unwrap_or(0),
         "isHeic": mime.to_lowercase().contains("heic") || mime.to_lowercase().contains("heif"),
-    })
+    });
+    // R10: a v2 row carries these under the same names (absent on v1 rows)
+    if f.get("encryptionVersion").is_some_and(|v| v == "2") {
+        let number = |k: &str| f.get(k).and_then(|v| v.parse::<u64>().ok());
+        m["encryptionVersion"] = json!(2);
+        m["keySource"] = json!(get("keySource"));
+        m["objectKey"] = json!(get("objectKey"));
+        m["previewSize"] = json!(number("previewSize"));
+        m["moovOffset"] = json!(number("moovOffset"));
+        m["moovLength"] = json!(number("moovLength"));
+    }
+    m
 }
 
 fn query_value(query: &str, key: &str) -> Option<String> {
