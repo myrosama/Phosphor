@@ -419,7 +419,11 @@ impl Telegram {
             .json(&body)
             .send()
             .await?;
-        match answer::<serde_json::Value>(reply).await {
+        let answered = answer::<serde_json::Value>(reply).await;
+        if matches!(answered, Err(CoreError::RateLimited { .. })) {
+            self.note(&answered); // a pause holds for the album sends too
+        }
+        match answered {
             Ok(_) => Ok(true),
             Err(CoreError::TelegramRejected(d)) if d.contains("not found") => Ok(false),
             // "not modified", "can't be edited": it is there
@@ -456,30 +460,46 @@ impl Telegram {
             "chat_id": self.channel_id, "from_chat_id": self.channel_id,
             "message_id": message_id, "disable_notification": true,
         });
-        let copy: Forwarded = answer(
+        let copy: Result<Forwarded, CoreError> = answer(
             self.http
                 .post(self.method_url("forwardMessage"))
                 .json(&body)
                 .send()
                 .await?,
         )
-        .await?;
+        .await;
+        self.note(&copy); // a forward is a send: its pause and its mark count
+        let copy = copy?;
         let _ = self.delete_message(copy.message_id).await;
         Ok(copy.document.and_then(|d| d.file_name))
     }
 
-    /// Deletes messages a hundred at a time (`deleteMessages`).
+    /// Deletes messages a hundred at a time (`deleteMessages`). One message
+    /// older than 48 h makes Telegram refuse the whole call (test 1c): that
+    /// chunk goes again one id at a time, and an id it will not delete is skipped.
     pub async fn delete_messages(&self, ids: &[i64]) -> Result<(), CoreError> {
         for batch in ids.chunks(100) {
             let body = serde_json::json!({ "chat_id": self.channel_id, "message_ids": batch });
-            let _: bool = answer(
+            let whole: Result<bool, CoreError> = answer(
                 self.http
                     .post(self.method_url("deleteMessages"))
                     .json(&body)
                     .send()
                     .await?,
             )
-            .await?;
+            .await;
+            match whole {
+                Ok(_) => {}
+                Err(CoreError::TelegramRejected(_)) => {
+                    for &id in batch {
+                        match self.delete_message(id).await {
+                            Ok(()) | Err(CoreError::TelegramRejected(_)) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+                Err(e) => return Err(e),
+            }
         }
         Ok(())
     }

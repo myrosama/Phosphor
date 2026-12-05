@@ -350,6 +350,16 @@ impl State {
                     return tg_error(400, "Bad Request: message identifiers are invalid");
                 }
                 let now = self.now_unix;
+                // test 1c: one message over 48 h makes the whole call fail, and nothing in it is deleted
+                let too_old = |m: &Message| now.saturating_sub(m.sent_at) > DELETE_WINDOW_SECS;
+                if ids.len() > 1
+                    && ids
+                        .iter()
+                        .any(|id| self.messages.get(id).is_some_and(too_old))
+                {
+                    self.stats.deletes_refused += 1;
+                    return tg_error(400, "Bad Request: message can't be deleted");
+                }
                 let mut deleted_any = false;
                 for id in &ids {
                     match self.messages.get_mut(id) {

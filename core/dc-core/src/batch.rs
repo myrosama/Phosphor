@@ -172,6 +172,13 @@ struct Journal {
     /// The created photos were counted for the day (D46), once.
     #[serde(default)]
     counted: bool,
+    /// What the sweep found, kept so a run cut off afterwards never probes again.
+    #[serde(default)]
+    swept: Option<Vec<i64>>,
+    /// Finished and cleaned up: only this journal is left, so the same items asked again get the same
+    /// answer (a call cut off as its batch finished lost it) until `tidy` drops it after 48 h.
+    #[serde(default)]
+    done: bool,
 }
 
 impl Journal {
@@ -228,6 +235,11 @@ impl Core {
         self.signed_in_as(&worker)?;
         let dir = uploads_dir(self.data_dir(), &worker).join(batch_name(&items));
         let journal = read_journal(&dir.join("journal.json"))?;
+        if let Some(j) = &journal
+            && j.done
+        {
+            return Ok(outcome(j));
+        }
         if journal.is_none()
             && let Some(cap) = daily_cap
             && uploaded_today(&index)?.saturating_add(items.len() as u64) > u64::from(cap)
@@ -290,12 +302,26 @@ impl Drop for AbortOnDrop {
 /// The journal, `None` when there is none yet; one that cannot be read is an
 /// error, never thrown away (its sends would never be swept).
 fn read_journal(path: &Path) -> Result<Option<Journal>, CoreError> {
-    match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map(Some)
-            .map_err(|_| broken()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(io(e)),
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io(e)),
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(journal) => Ok(Some(journal)),
+        // never a dead end for its photos: the folder is set aside (`tidy` drops it after a week) and the
+        // batch starts over; what that journal sent can no longer be swept
+        Err(_) => {
+            let dir = path.parent().ok_or_else(broken)?;
+            let name = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let aside = dir.with_file_name(format!("broken-{name}-{}", crate::env::now_unix()));
+            std::fs::rename(dir, aside).map_err(io)?;
+            log::warn!("an unreadable backup journal was set aside; its batch starts over");
+            Ok(None)
+        }
     }
 }
 
@@ -306,12 +332,12 @@ impl Batch {
                 "this batch is already being backed up".to_owned(),
             ));
         }
-        // released however the task ends, an abort included
-        let _claim = Claim {
+        // released however the task ends, an abort included, and not before a sealing under way ends
+        let claim = Arc::new(Claim {
             set: self.uploading.clone(),
             dir: self.dir.clone(),
-        };
-        tidy(&self.telegram, &self.dir).await;
+        });
+        tidy(&self.telegram, &self.index, &self.uploading, &self.dir).await;
         let Self {
             items,
             worker,
@@ -336,21 +362,35 @@ impl Batch {
             Some(journal) => journal,
             None => {
                 let master = master.clone().ok_or_else(broken)?;
-                let (items, dir2) = (items.clone(), dir.to_path_buf());
-                let journal = tokio::task::spawn_blocking(move || plan(&items, &master, &dir2))
-                    .await
-                    .map_err(|_| CoreError::Internal("sealing stopped".to_owned()))??;
-                write_atomically(&journal_path, &to_json(&journal)?)?;
-                journal
+                let (items, dir2, path2, hold) = (
+                    items.clone(),
+                    dir.to_path_buf(),
+                    journal_path.clone(),
+                    claim.clone(),
+                );
+                // a sealing cannot be stopped: it keeps the claim and writes the journal itself, so a call
+                // dropped meanwhile and made again waits for it, then resumes from its journal (Gate 3 H1)
+                tokio::task::spawn_blocking(move || {
+                    let _hold = hold;
+                    let journal = plan(&items, &master, &dir2)?;
+                    write_atomically(&path2, &to_json(&journal)?)?;
+                    Ok::<_, CoreError>(journal)
+                })
+                .await
+                .map_err(|_| CoreError::Internal("sealing stopped".to_owned()))??
             }
         };
+        if journal.done {
+            return Ok(outcome(&journal));
+        }
         // a send under way when the app stopped: its answer never came (test 6)
         if let Some(sending) = journal.sending.take() {
             journal.lost.push(sending);
             write_atomically(&journal_path, &to_json(&journal)?)?;
         }
-        if journal.created.is_none() {
-            // planned under a master uploads no longer use: its keys would open nowhere
+        if journal.created.is_none() && !journal.creating {
+            // planned under a master uploads no longer use: its keys would open nowhere (once the create
+            // was asked it may have landed: the same request goes again instead)
             let master = master.as_ref().ok_or_else(broken)?;
             if master.id() != journal.master_id {
                 abandon(telegram, &journal, dir).await;
@@ -404,10 +444,8 @@ impl Batch {
             write_atomically(&journal_path, &to_json(&journal)?)?;
         }
         // the photos are in the library: a clean-up that fails now waits for a later run (`tidy`)
-        match clean_up(telegram, &journal, &outcome).await {
-            Ok(()) => {
-                let _ = std::fs::remove_dir_all(dir);
-            }
+        match clean_up(telegram, &mut journal, &journal_path, &outcome).await {
+            Ok(()) => finish(&mut journal, &journal_path, dir)?,
             Err(e) => log::warn!("a backup's clean-up waits for the next run: {e}"),
         }
         Ok(outcome)
@@ -415,16 +453,32 @@ impl Batch {
 }
 
 /// The copies the library did not take, and every lost send, go from the chat
-/// (within 48 h, test 1c).
+/// (within 48 h, test 1c). What the sweep found is kept first, so a run cut off
+/// after it only deletes.
 async fn clean_up(
     telegram: &Arc<Telegram>,
-    journal: &Journal,
+    journal: &mut Journal,
+    journal_path: &Path,
     outcome: &BatchOutcome,
 ) -> Result<(), CoreError> {
+    if journal.swept.is_none() {
+        journal.swept = Some(sweep(telegram, journal).await?);
+        write_atomically(journal_path, &to_json(journal)?)?;
+    }
     let mut orphans = orphan_messages(journal, outcome);
-    orphans.extend(sweep(telegram, journal).await?);
+    orphans.extend(journal.swept.iter().flatten());
     if !orphans.is_empty() {
         telegram.delete_messages(&orphans).await?;
+    }
+    Ok(())
+}
+
+/// A batch done: its sealed files go, its journal stays marked done.
+fn finish(journal: &mut Journal, journal_path: &Path, dir: &Path) -> Result<(), CoreError> {
+    journal.done = true;
+    write_atomically(journal_path, &to_json(journal)?)?;
+    for doc in &journal.docs {
+        let _ = std::fs::remove_file(dir.join(&doc.file));
     }
     Ok(())
 }
@@ -444,10 +498,17 @@ async fn abandon(telegram: &Arc<Telegram>, journal: &Journal, dir: &Path) {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Other batches' folders, a few a run: a finished batch whose clean-up failed
-/// tries it again; after 48 h nothing more can be deleted and the folder goes;
-/// a batch never finished goes after a week, with what it sent.
-async fn tidy(telegram: &Arc<Telegram>, current: &Path) {
+/// Other batches' folders, a few a run, never one in use: a finished batch
+/// whose clean-up failed tries it again (counted first, if it was not); after
+/// 48 h nothing more can be deleted and the folder goes; a batch never finished
+/// goes after a week (what it sent is over 48 h old: only the folder goes); a
+/// journal set aside as unreadable goes after a week too.
+async fn tidy(
+    telegram: &Arc<Telegram>,
+    index: &crate::index::Index,
+    uploading: &std::sync::Mutex<std::collections::HashSet<PathBuf>>,
+    current: &Path,
+) {
     const DELETE_WINDOW: std::time::Duration = std::time::Duration::from_secs(48 * 3600);
     const ABANDONED: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
     let Some(root) = current.parent() else { return };
@@ -457,36 +518,54 @@ async fn tidy(telegram: &Arc<Telegram>, current: &Path) {
     let mut done = 0;
     for entry in entries.flatten() {
         let dir = entry.path();
-        if dir == current || !entry.file_name().to_string_lossy().starts_with("v2-") || done >= 3 {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if dir == current || done >= 3 || crate::upload::lock(uploading).contains(&dir) {
             continue;
         }
+        let set_aside = name.starts_with("broken-");
         let path = dir.join("journal.json");
-        let age = std::fs::metadata(&path)
+        let age = std::fs::metadata(if set_aside { &dir } else { &path })
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.elapsed().ok())
             .unwrap_or_default();
-        let Some(journal) = std::fs::read(&path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Journal>(&b).ok())
-        else {
+        if set_aside {
+            if age > ABANDONED {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+            continue;
+        }
+        if !name.starts_with("v2-") {
+            continue;
+        }
+        let Ok(Some(mut journal)) = read_journal(&path) else {
             continue;
         };
         done += 1;
-        match &journal.created {
-            Some(_) if age > DELETE_WINDOW => {
+        if journal.done {
+            if age > DELETE_WINDOW {
                 let _ = std::fs::remove_dir_all(&dir);
             }
-            Some(_) => {
-                if clean_up(telegram, &journal, &outcome(&journal))
-                    .await
-                    .is_ok()
-                {
-                    let _ = std::fs::remove_dir_all(&dir);
-                }
+            continue;
+        }
+        let finished = journal.created.is_some();
+        if finished && !journal.counted {
+            let created = outcome(&journal).created.len() as u64;
+            if add_uploaded_today(index, created).is_ok() {
+                journal.counted = true;
+                let _ = to_json(&journal).and_then(|j| write_atomically(&path, &j));
             }
-            None if age > ABANDONED => abandon(telegram, &journal, &dir).await,
-            None => {}
+        }
+        if finished && age <= DELETE_WINDOW {
+            let outcome = outcome(&journal);
+            if clean_up(telegram, &mut journal, &path, &outcome)
+                .await
+                .is_ok()
+            {
+                let _ = finish(&mut journal, &path, &dir);
+            }
+        } else if finished || age > ABANDONED {
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }
@@ -514,6 +593,9 @@ fn check_items(items: &[BatchItem]) -> Result<(), CoreError> {
     for (i, item) in items.iter().enumerate() {
         if item.device_asset_id.is_empty() || item.device_id.is_empty() {
             return bad("needs every item's device ids");
+        }
+        if item.file_name.is_empty() || item.mime.is_empty() {
+            return bad("needs every item's file name and type");
         }
         if item.thumbnail.is_empty() || item.micro.is_empty() || item.preview.is_empty() {
             return bad("needs every item's preview, thumbnail and micro");
@@ -611,7 +693,8 @@ fn plan(items: &[BatchItem], master: &MasterKey, dir: &Path) -> Result<Journal, 
             is_favorite: item.favorite,
             visibility: "timeline".to_owned(),
             thumbhash: item.thumbhash.clone(),
-            date_time_original: item.date_time_original.clone(),
+            // one the worker cannot read would refuse the photo after it was sent: none instead
+            date_time_original: item.date_time_original.clone().filter(|d| wall_clock(d)),
             time_zone: item.time_zone.clone(),
             latitude: item.latitude,
             longitude: item.longitude,
@@ -670,6 +753,8 @@ fn plan(items: &[BatchItem], master: &MasterKey, dir: &Path) -> Result<Journal, 
         creating: false,
         created: None,
         counted: false,
+        swept: None,
+        done: false,
     })
 }
 
@@ -777,21 +862,38 @@ async fn sweep(telegram: &Arc<Telegram>, journal: &Journal) -> Result<Vec<i64>, 
         .iter()
         .filter_map(|d| d.sent.as_ref().map(|s| s.0))
         .collect();
-    let earliest = journal.lost.iter().map(|l| l.after).min().flatten();
-    let floor = earliest
-        .unwrap_or(top.saturating_sub(SWEEP_WINDOW))
+    let spread = i64::try_from(names.len())
+        .unwrap_or(i64::MAX)
+        .saturating_add(SWEEP_SLACK);
+    // each lost send lies above its own last known id; one sent before any (the first album) lies just
+    // below the batch's own documents, which came right after it
+    let lowest_ours = ours.iter().min().copied();
+    let floor = journal
+        .lost
+        .iter()
+        .map(|l| match (l.after, lowest_ours) {
+            (Some(after), _) => after,
+            (None, Some(low)) => low.saturating_sub(spread),
+            (None, None) => top.saturating_sub(SWEEP_WINDOW),
+        })
+        .min()
+        .unwrap_or(top)
         .max(top.saturating_sub(SWEEP_MAX))
         .max(0);
     // a slow lost send can land after its retry, and a cut-off sweep's forwards above it all
-    let ceiling = top
-        .saturating_add(i64::try_from(names.len()).unwrap_or(i64::MAX))
-        .saturating_add(SWEEP_SLACK);
+    let ceiling = top.saturating_add(spread);
+    let mut unmatched = names.clone();
     let mut found = Vec::new();
     for id in (floor + 1..=ceiling).rev() {
+        // every lost name found, and the ids above the batch (where stray copies land) already looked at
+        if unmatched.is_empty() && id <= top {
+            break;
+        }
         if !ours.contains(&id)
             && let Some(name) = probe(telegram, id).await?
             && names.contains(name.as_str())
         {
+            unmatched.remove(name.as_str());
             found.push(id);
         }
     }
@@ -887,6 +989,14 @@ fn outcome(journal: &Journal) -> BatchOutcome {
 /// What the library did not take: the documents of photos it had already or
 /// refused, and the pack when no photo of the batch was stored.
 fn orphan_messages(journal: &Journal, outcome: &BatchOutcome) -> Vec<i64> {
+    // a photo the library has in its trash (`deleted`) keeps its documents: restoring it needs them
+    let trashed: std::collections::HashSet<&str> = journal
+        .created
+        .iter()
+        .flat_map(|c| &c.results)
+        .filter(|r| r.error.as_deref() == Some("deleted"))
+        .map(|r| r.id.as_str())
+        .collect();
     let gone: std::collections::HashSet<usize> = outcome
         .duplicates
         .iter()
@@ -897,7 +1007,7 @@ fn orphan_messages(journal: &Journal, outcome: &BatchOutcome) -> Vec<i64> {
         .items
         .iter()
         .enumerate()
-        .filter(|(i, _)| gone.contains(i))
+        .filter(|(i, item)| gone.contains(i) && !trashed.contains(item.asset.id.as_str()))
         .flat_map(|(_, item)| item.parts.iter().chain([&item.preview]))
         .filter_map(|&d| journal.docs.get(d)?.sent.as_ref().map(|s| s.0))
         .collect();
@@ -921,12 +1031,7 @@ fn uploaded_today(index: &crate::index::Index) -> Result<u64, CoreError> {
 }
 
 fn add_uploaded_today(index: &crate::index::Index, n: u64) -> Result<(), CoreError> {
-    let key = today_key();
-    let now = index
-        .meta(&key)?
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(0);
-    index.set_meta(&key, &(now + n).to_string())
+    index.add_to_meta(&today_key(), i64::try_from(n).unwrap_or(i64::MAX))
 }
 
 /// Photos created per UTC day (D46), one meta row a day.
@@ -965,6 +1070,44 @@ fn moov_of(path: &Path) -> std::io::Result<Option<(u64, u64)>> {
         at += size;
     }
     Ok(None)
+}
+
+/// `YYYY-MM-DDTHH:MM:SS`, with fractions and a `Z` or `±HH:MM` allowed: the
+/// capture times the worker reads (R10's `WALL`).
+fn wall_clock(d: &str) -> bool {
+    let b = d.as_bytes();
+    let digits =
+        |r: std::ops::Range<usize>| b.get(r).is_some_and(|s| s.iter().all(u8::is_ascii_digit));
+    let at = |i: usize, c: u8| b.get(i) == Some(&c);
+    if !(digits(0..4)
+        && at(4, b'-')
+        && digits(5..7)
+        && at(7, b'-')
+        && digits(8..10)
+        && at(10, b'T')
+        && digits(11..13)
+        && at(13, b':')
+        && digits(14..16)
+        && at(16, b':')
+        && digits(17..19))
+    {
+        return false;
+    }
+    let mut rest = b.get(19..).unwrap_or_default();
+    if let Some(frac) = rest.strip_prefix(b".") {
+        let n = frac.iter().take_while(|c| c.is_ascii_digit()).count();
+        if n == 0 {
+            return false;
+        }
+        rest = frac.get(n..).unwrap_or_default();
+    }
+    match rest {
+        [] | [b'Z'] => true,
+        [b'+' | b'-', h1, h2, b':', m1, m2] | [b'+' | b'-', h1, h2, m1, m2] => {
+            [h1, h2, m1, m2].iter().all(|c| c.is_ascii_digit())
+        }
+        _ => false,
+    }
 }
 
 /// A version 4 UUID, lowercase: the ids R10 takes.
@@ -1127,6 +1270,8 @@ mod tests {
         let ok = BatchItem {
             device_asset_id: "a".into(),
             device_id: "d".into(),
+            file_name: "IMG_1.HEIC".into(),
+            mime: "image/heic".into(),
             preview: vec![1],
             thumbnail: vec![1],
             micro: vec![1],
@@ -1134,6 +1279,13 @@ mod tests {
         };
         assert!(check_items(std::slice::from_ref(&ok)).is_ok());
         assert!(check_items(&[]).is_err());
+        assert!(
+            check_items(&[BatchItem {
+                file_name: String::new(),
+                ..ok.clone()
+            }])
+            .is_err()
+        );
         assert!(check_items(&vec![ok.clone(); 11]).is_err());
         assert!(
             check_items(&[BatchItem {
@@ -1172,5 +1324,27 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn capture_times_are_the_ones_the_worker_reads() {
+        for ok in [
+            "2026-11-30T15:04:05",
+            "2026-11-30T15:04:05.123",
+            "2026-11-30T15:04:05Z",
+            "2026-11-30T15:04:05+05:00",
+            "2026-11-30T15:04:05-0330",
+        ] {
+            assert!(wall_clock(ok), "{ok}");
+        }
+        for bad in [
+            "2026:11:30 15:04:05",
+            "2026-11-30",
+            "2026-11-30T15:04:05.",
+            "2026-11-30T15:04:05+5",
+            "",
+        ] {
+            assert!(!wall_clock(bad), "{bad}");
+        }
     }
 }

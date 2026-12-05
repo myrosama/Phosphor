@@ -1066,6 +1066,21 @@ impl Core {
         let key = self.open_master(true).await?;
         // a master held from a read, or kept from an earlier launch, is checked too (K5b Gate 3)
         pin_master(&*self.index()?, &key.id(), true)?;
+        // and against the row as stored now (one read a batch): a kept master never wraps new photos
+        // after the row changed under it
+        let worker = self.worker()?;
+        let keys = self
+            .run(async move { worker.library_keys().await })
+            .await??;
+        let stored = keys
+            .master_key_wrap
+            .as_deref()
+            .and_then(crate::keys::blob_master_id);
+        if stored.as_deref() != Some(key.id().as_str()) {
+            return Err(CoreError::Corrupt(
+                "the library's stored master key is not the one this phone holds".to_owned(),
+            ));
+        }
         Ok(key)
     }
 
@@ -3141,6 +3156,14 @@ pub(crate) mod tests {
                     .set_body_json(serde_json::json!({"kdf": kdf, "masterKeyWrap": blob, "version": 1, "created": false})),
             )
             .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/v2/library"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"kdf": kdf, "masterKeyWrap": blob, "version": 1}),
+            ))
+            .up_to_n_times(1) // the check against the row as stored, once the master is open
             .mount(&server)
             .await;
         let opened = core.master_for_upload().await.unwrap();

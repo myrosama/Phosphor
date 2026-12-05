@@ -110,6 +110,8 @@ async fn backed_up(core: &Core, items: &[BatchItem], seed: u64) -> BatchOutcome 
             Ok(outcome) => return outcome,
             Err(e) => last = e.to_string(),
         }
+        // a sealing cut off keeps its batch until it ends (Gate 3 H1): give it a moment
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
     panic!("seed {seed}: a batch never finished: {last}");
 }
@@ -167,6 +169,22 @@ async fn every_photo_is_created_once_and_nothing_is_left_in_the_chat() {
                 "seed {seed}: {outcome:?}"
             );
             assert!(outcome.failed.is_empty() && outcome.duplicates.is_empty() && !outcome.capped);
+            // every photo created reads back, whatever was cut off on the way (Gate 3 H1)
+            for (i, id) in &outcome.created {
+                let preview = core
+                    .image(
+                        id,
+                        dc_core::reader::Rendition::Preview,
+                        dc_core::sched::Class::Opened,
+                    )
+                    .await
+                    .unwrap_or_else(|e| panic!("seed {seed}: photo {i} does not read back: {e}"));
+                assert_eq!(
+                    &preview.bytes[..],
+                    &items[*i].preview[..],
+                    "seed {seed}: photo {i}"
+                );
+            }
             batches.push(items);
         }
         let snap = fake.snapshot();
@@ -255,12 +273,32 @@ async fn every_photo_is_created_once_and_nothing_is_left_in_the_chat() {
             capped.capped,
             "seed {seed}: the day's count is {n}, not more"
         );
-        // the same photos again: the library has them; nothing new is left behind
+        // the same items asked again (the app lost the answer): the same answer, nothing sent
         fake.set_faults(Faults {
             encrypted: true,
             ..Faults::default()
         });
-        let again = backed_up(&core, &batches[0], seed).await;
+        let sends = fake.snapshot().stats.sends;
+        let repeat = backed_up(&core, &batches[0], seed).await;
+        assert_eq!(
+            repeat.created.len(),
+            batches[0].len(),
+            "seed {seed}: {repeat:?}"
+        );
+        assert_eq!(
+            fake.snapshot().stats.sends,
+            sends,
+            "seed {seed}: a finished batch sends nothing again"
+        );
+        // the same photos from another phone: the library has them; nothing new is left behind
+        let elsewhere: Vec<BatchItem> = batches[0]
+            .iter()
+            .map(|i| BatchItem {
+                device_id: "another-phone".to_owned(),
+                ..i.clone()
+            })
+            .collect();
+        let again = backed_up(&core, &elsewhere, seed).await;
         assert_eq!(
             again.duplicates.len(),
             batches[0].len(),
@@ -340,4 +378,56 @@ async fn what_a_batch_uploads_reads_back_through_the_v2_reader() {
         // every v2 object reads from the core, never the worker (the app asks this of videos only)
         assert!(core.video_from_core(id));
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn copies_older_than_48_hours_never_hold_up_a_batch() {
+    let mut rng = Rng::new(9);
+    let fake = Fake::start(
+        9,
+        Faults {
+            encrypted: true,
+            ..Faults::default()
+        },
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let core = started(dir.path(), &fake).await;
+    let items: Vec<BatchItem> = (0..3)
+        .map(|n| item(dir.path(), &mut rng, n, false).0)
+        .collect();
+    assert_eq!(
+        core.backup_batch(items.clone(), None)
+            .await
+            .unwrap()
+            .created
+            .len(),
+        3
+    );
+    // the same photos from another phone: sent, then the create waits two days (Cloudflare refusing)
+    let items: Vec<BatchItem> = items
+        .into_iter()
+        .map(|i| BatchItem {
+            device_id: "another-phone".to_owned(),
+            ..i
+        })
+        .collect();
+    fake.set_faults(Faults {
+        encrypted: true,
+        bulk_fail_every: 1,
+        ..Faults::default()
+    });
+    assert!(core.backup_batch(items.clone(), None).await.is_err());
+    fake.advance(49 * 3600);
+    fake.set_faults(Faults {
+        encrypted: true,
+        ..Faults::default()
+    });
+    // test 1c: the copies are too old to delete, and that holds nothing up
+    let again = core.backup_batch(items, None).await.unwrap();
+    assert_eq!(again.duplicates.len(), 3);
+    assert!(
+        fake.snapshot().stats.deletes_refused > 0,
+        "Telegram refused the old copies"
+    );
 }

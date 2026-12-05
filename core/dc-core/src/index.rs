@@ -405,6 +405,18 @@ impl Index {
             .map_err(failed)
     }
 
+    /// Adds `n` to a counter kept in meta, in one statement (two batches finishing at once both count).
+    pub fn add_to_meta(&self, key: &str, n: i64) -> Result<(), CoreError> {
+        self.conn()
+            .execute(
+                "INSERT INTO meta (key, value) VALUES (?1, CAST(?2 AS TEXT))
+                 ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + ?2 AS TEXT)",
+                params![key, n],
+            )
+            .map(|_| ())
+            .map_err(failed)
+    }
+
     pub fn set_meta(&self, key: &str, value: &str) -> Result<(), CoreError> {
         self.conn()
             .execute(
@@ -1793,6 +1805,18 @@ mod tests {
         assert!(
             index.manifest(P2, 0).unwrap().is_none(),
             "removed meanwhile: its key stays gone"
+        );
+    }
+
+    #[test]
+    fn a_meta_counter_adds_in_one_statement() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = open(&dir);
+        index.add_to_meta("uploaded:2026-12-05", 2).unwrap();
+        index.add_to_meta("uploaded:2026-12-05", 3).unwrap();
+        assert_eq!(
+            index.meta("uploaded:2026-12-05").unwrap().as_deref(),
+            Some("5")
         );
     }
 }

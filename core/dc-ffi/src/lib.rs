@@ -143,7 +143,6 @@ pub fn set_log_sink(sink: Arc<dyn LogSink>) -> bool {
     dc_core::logging::install(Some(Box::new(move |line: &str| sink.line(line.to_owned()))))
 }
 
-/// One per app process.
 /// One photo or video to back up in v2 (K5b): the original's file, the
 /// pictures the app made of it, and its metadata.
 #[derive(uniffi::Record)]
@@ -227,6 +226,7 @@ pub fn backup_estimate(photos_per_day: u32) -> CapEstimate {
     }
 }
 
+/// One per app process.
 #[derive(uniffi::Object)]
 pub struct Core {
     inner: Arc<dc_core::Core>,
