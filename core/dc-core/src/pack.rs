@@ -49,7 +49,10 @@ pub struct Entry {
     pub offset: u32,
     pub sealed_len: u32,
     pub plain_len: u32,
-    pub sha256: [u8; 32],
+    /// SHA-256 of the record's sealed bytes: checks what a range read brought
+    /// (and a copy made without keys), and says nothing about the picture, so
+    /// it outlives no shredded photo (K5b Gate 3; D36).
+    pub sealed_sha256: [u8; 32],
 }
 
 impl Entry {
@@ -117,7 +120,7 @@ fn seal_inner(
             offset: fits(bytes.len())?,
             sealed_len: fits(sealed.len())?,
             plain_len: fits(r.plaintext.len())?,
-            sha256: Sha256::digest(r.plaintext).into(),
+            sealed_sha256: Sha256::digest(&sealed).into(),
         });
         bytes.extend_from_slice(&sealed);
         if bytes.len() as u64 > v2::PART_SIZE {
@@ -171,11 +174,10 @@ pub fn open_trailer(
 
 /// One record's picture, from the bytes of its range, under its photo's key.
 pub fn open_record(key: &ObjectKey, entry: &Entry, sealed: Vec<u8>) -> Result<Vec<u8>, PackError> {
-    let plain = v2::open_part(key, &entry.context(), sealed, u64::from(entry.plain_len))?;
-    if Sha256::digest(&plain).as_slice() != entry.sha256 {
+    if Sha256::digest(&sealed).as_slice() != entry.sealed_sha256 {
         return Err(PackError::BadRecord);
     }
-    Ok(plain)
+    Ok(v2::open_part(key, &entry.context(), sealed, u64::from(entry.plain_len))?)
 }
 
 /// HKDF-Expand(HKDF-Extract("dc pack v1", master), "pack" ‖ pack id).
@@ -234,7 +236,7 @@ fn encode(index: &[Entry]) -> Result<Vec<u8>, PackError> {
         out.extend_from_slice(&e.offset.to_be_bytes());
         out.extend_from_slice(&e.sealed_len.to_be_bytes());
         out.extend_from_slice(&e.plain_len.to_be_bytes());
-        out.extend_from_slice(&e.sha256);
+        out.extend_from_slice(&e.sealed_sha256);
     }
     Ok(out)
 }
@@ -281,7 +283,7 @@ fn decode(mut plain: &[u8]) -> Result<Vec<Entry>, PackError> {
             u32_of(&mut plain)?,
             u32_of(&mut plain)?,
         );
-        let sha256: [u8; 32] = take(&mut plain, 32)?
+        let sealed_sha256: [u8; 32] = take(&mut plain, 32)?
             .try_into()
             .map_err(|_| PackError::BadIndex)?;
         if u64::from(offset) != next
@@ -301,7 +303,7 @@ fn decode(mut plain: &[u8]) -> Result<Vec<Entry>, PackError> {
             offset,
             sealed_len,
             plain_len,
-            sha256,
+            sealed_sha256,
         });
     }
     if !plain.is_empty() {
@@ -449,7 +451,7 @@ mod tests {
         };
         assert!(open_record(&keys[n], &moved, bytes.clone()).is_err());
         let wrong_hash = Entry {
-            sha256: [0; 32],
+            sealed_sha256: [0; 32],
             ..e.clone()
         };
         assert_eq!(
@@ -557,7 +559,7 @@ mod tests {
             .iter()
             .map(|e| {
                 json!({"objectId": e.object_id, "role": e.role as u8, "tier": e.tier, "offset": e.offset,
-                       "sealedLen": e.sealed_len, "plainLen": e.plain_len, "sha256Hex": hex(&e.sha256)})
+                       "sealedLen": e.sealed_len, "plainLen": e.plain_len, "sealedSha256Hex": hex(&e.sealed_sha256)})
             })
             .collect();
         json!({

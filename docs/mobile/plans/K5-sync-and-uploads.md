@@ -118,7 +118,10 @@ code; frozen by `core/compat/pack-vectors.json`, append-only):
 - **The index** (plaintext): `"DCP1"` ‖ count (u32) ‖ for each record:
   id length (u16) ‖ id (1–64 bytes, `[0-9a-f-]`) ‖ role (u8) ‖ tier (u8) ‖
   offset (u32) ‖ sealed length (u32) ‖ plaintext length (u32) ‖ SHA-256 of
-  the plaintext (32 bytes). No keys.
+  the record's **sealed** bytes (32 bytes). No keys, and nothing about the
+  picture. *(Gate 3, 2026-12-05: it was the plaintext's SHA-256, which the
+  master's key would have kept readable after a photo was shredded (D36);
+  changed before the format ever shipped, and the vectors written again.)*
   - Read strictly: records in offset order and contiguous from 0; each sealed
     length is exactly `sealed_len(plaintext length)`; the records end where
     the trailer starts; no id and role twice; at most 4,096 records; nothing
@@ -133,7 +136,7 @@ code; frozen by `core/compat/pack-vectors.json`, append-only):
   in two places. A phone reads the index from its feed row; the trailer in
   the file is for a phone rebuilding its index from Telegram alone.
 - **Reading one record:** a range of the pack file (offset, sealed length),
-  opened with the photo's key and its context, then its SHA-256 checked.
+  its SHA-256 checked, then opened with the photo's key and its context.
   The plaintext length always comes from the index.
 - **A retry** sends the same bytes (they are kept in the journal); a repack
   (K6) seals every record again with fresh salts.
