@@ -2,6 +2,7 @@
 //! into a URL only at the moment of a request; errors never carry it.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -428,8 +429,19 @@ impl Telegram {
     }
 
     /// A document message's file name: forwarded once to read it (a send, so
-    /// paced), the forward deleted at once.
-    pub async fn document_name(&self, message_id: i64) -> Result<Option<String>, CoreError> {
+    /// paced), the forward deleted at once. All of it in a task of its own: a
+    /// caller stopped halfway never leaves a forward nobody knows of.
+    pub async fn document_name(
+        self: &Arc<Self>,
+        message_id: i64,
+    ) -> Result<Option<String>, CoreError> {
+        let me = Arc::clone(self);
+        tokio::spawn(async move { me.forward_name(message_id).await })
+            .await
+            .map_err(|_| CoreError::Internal("reading a file name stopped".to_owned()))?
+    }
+
+    async fn forward_name(&self, message_id: i64) -> Result<Option<String>, CoreError> {
         #[derive(Deserialize)]
         struct Named {
             file_name: Option<String>,

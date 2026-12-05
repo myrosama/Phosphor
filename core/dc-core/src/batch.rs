@@ -169,6 +169,9 @@ struct Journal {
     /// Asked the worker to create the photos: from here, a retry sends the same request.
     creating: bool,
     created: Option<Created>,
+    /// The created photos were counted for the day (D46), once.
+    #[serde(default)]
+    counted: bool,
 }
 
 impl Journal {
@@ -195,6 +198,17 @@ impl Journal {
     }
 }
 
+struct Claim {
+    set: Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
+    dir: PathBuf,
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        crate::upload::lock(&self.set).remove(&self.dir);
+    }
+}
+
 fn broken() -> CoreError {
     CoreError::Internal("a backup journal does not add up".to_owned())
 }
@@ -209,64 +223,146 @@ impl Core {
         daily_cap: Option<u32>,
     ) -> Result<BatchOutcome, CoreError> {
         check_items(&items)?;
-        let worker = self.worker()?;
+        let (worker, index, alive) = self.library()?;
         let telegram = self.telegram().await?;
         self.signed_in_as(&worker)?;
-        let index = self.index()?;
         let dir = uploads_dir(self.data_dir(), &worker).join(batch_name(&items));
-        if !crate::upload::lock(self.uploading()).insert(dir.clone()) {
+        let journal = read_journal(&dir.join("journal.json"))?;
+        if journal.is_none()
+            && let Some(cap) = daily_cap
+            && uploaded_today(&index)?.saturating_add(items.len() as u64) > u64::from(cap)
+        {
+            return Ok(BatchOutcome {
+                capped: true,
+                ..BatchOutcome::default()
+            });
+        }
+        // the master only for a batch that will seal or create; opened once, then held
+        let master = match journal {
+            Some(j) if j.created.is_some() => None,
+            _ => Some(self.master_for_upload().await?),
+        };
+        let batch = Batch {
+            items,
+            worker,
+            telegram,
+            index,
+            alive,
+            scheduler: self.scheduler().await?,
+            master,
+            dir,
+            uploading: self.uploading().clone(),
+        };
+        // on the core's runtime (the app's calls are not on one), stopped when the caller drops the call
+        let task = self.handle().spawn(batch.run());
+        let _stop = AbortOnDrop(task.abort_handle());
+        task.await.map_err(|e| {
+            CoreError::Internal(if e.is_panic() {
+                "a backup task panicked".to_owned()
+            } else {
+                "a backup task stopped".to_owned()
+            })
+        })?
+    }
+}
+
+/// Everything a batch's task needs, owned: it runs on the core's runtime.
+struct Batch {
+    items: Vec<BatchItem>,
+    worker: Arc<Worker>,
+    telegram: Arc<Telegram>,
+    index: Arc<crate::index::Index>,
+    alive: Arc<std::sync::atomic::AtomicBool>,
+    scheduler: Arc<crate::sched::Scheduler>,
+    master: Option<Arc<MasterKey>>,
+    dir: PathBuf,
+    uploading: Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
+}
+
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// The journal, `None` when there is none yet; one that cannot be read is an
+/// error, never thrown away (its sends would never be swept).
+fn read_journal(path: &Path) -> Result<Option<Journal>, CoreError> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|_| broken()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io(e)),
+    }
+}
+
+impl Batch {
+    async fn run(self) -> Result<BatchOutcome, CoreError> {
+        if !crate::upload::lock(&self.uploading).insert(self.dir.clone()) {
             return Err(CoreError::Internal(
                 "this batch is already being backed up".to_owned(),
             ));
         }
-        let result = self
-            .run_batch(&items, daily_cap, &worker, &telegram, &index, &dir)
-            .await;
-        crate::upload::lock(self.uploading()).remove(&dir);
-        result
-    }
-
-    async fn run_batch(
-        &self,
-        items: &[BatchItem],
-        daily_cap: Option<u32>,
-        worker: &Arc<Worker>,
-        telegram: &Arc<Telegram>,
-        index: &crate::index::Index,
-        dir: &Path,
-    ) -> Result<BatchOutcome, CoreError> {
+        // released however the task ends, an abort included
+        let _claim = Claim {
+            set: self.uploading.clone(),
+            dir: self.dir.clone(),
+        };
+        tidy(&self.telegram, &self.dir).await;
+        let Self {
+            items,
+            worker,
+            telegram,
+            index,
+            alive,
+            scheduler,
+            master,
+            dir,
+            ..
+        } = &self;
+        let (worker, telegram, index, dir) = (worker, telegram, &**index, dir.as_path());
+        let signed_in = || {
+            if alive.load(std::sync::atomic::Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(CoreError::SignedOut)
+            }
+        };
         let journal_path = dir.join("journal.json");
-        let mut journal = match std::fs::read(&journal_path)
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Journal>(&b).ok())
-        {
-            Some(j) => j,
+        let mut journal = match read_journal(&journal_path)? {
+            Some(journal) => journal,
             None => {
-                let today = uploaded_today(index)?;
-                if daily_cap
-                    .is_some_and(|cap| today.saturating_add(items.len() as u64) > u64::from(cap))
-                {
-                    return Ok(BatchOutcome {
-                        capped: true,
-                        ..BatchOutcome::default()
-                    });
-                }
-                let master = self.master_for_upload().await?;
-                let (items, dir2) = (items.to_vec(), dir.to_path_buf());
-                let journal = self
-                    .handle()
-                    .spawn_blocking(move || plan(&items, &master, &dir2))
+                let master = master.clone().ok_or_else(broken)?;
+                let (items, dir2) = (items.clone(), dir.to_path_buf());
+                let journal = tokio::task::spawn_blocking(move || plan(&items, &master, &dir2))
                     .await
                     .map_err(|_| CoreError::Internal("sealing stopped".to_owned()))??;
                 write_atomically(&journal_path, &to_json(&journal)?)?;
                 journal
             }
         };
-        let scheduler = self.scheduler().await?;
+        // a send under way when the app stopped: its answer never came (test 6)
+        if let Some(sending) = journal.sending.take() {
+            journal.lost.push(sending);
+            write_atomically(&journal_path, &to_json(&journal)?)?;
+        }
+        if journal.created.is_none() {
+            // planned under a master uploads no longer use: its keys would open nowhere
+            let master = master.as_ref().ok_or_else(broken)?;
+            if master.id() != journal.master_id {
+                abandon(telegram, &journal, dir).await;
+                return Err(CoreError::Corrupt(
+                    "the library's master key changed under a backup; it starts over".to_owned(),
+                ));
+            }
+        }
         for a in 0..journal.albums.len() {
             let mut tries = 0;
             while journal.unsent(a)? {
-                self.signed_in_as(worker)?;
+                signed_in()?;
                 let _slot = scheduler.send_slot().await?;
                 match send_album(telegram, dir, &journal_path, &mut journal, a).await {
                     Ok(()) => {}
@@ -283,24 +379,131 @@ impl Core {
             journal.creating = true;
             write_atomically(&journal_path, &to_json(&journal)?)?;
             let (assets, pack) = request(&journal)?;
-            let w = worker.clone();
-            let created = self
-                .run(async move { w.create_assets(&assets, pack.as_ref()).await })
-                .await??;
+            let created = match worker.create_assets(&assets, pack.as_ref()).await {
+                Ok(created) => created,
+                // a pack id taken refuses the request before anything is written: plan afresh
+                Err(CoreError::Server(text)) if text.starts_with("409") => {
+                    abandon(telegram, &journal, dir).await;
+                    return Err(CoreError::Server(text));
+                }
+                Err(e) => return Err(e),
+            };
+            // an answer that does not say what became of a photo deletes nothing: the same request goes again
+            if !answers_every_item(&journal, &created) {
+                return Err(CoreError::Server(
+                    "the worker's answer left photos out".to_owned(),
+                ));
+            }
             journal.created = Some(created);
             write_atomically(&journal_path, &to_json(&journal)?)?;
         }
         let outcome = outcome(&journal);
-        // the copies the library did not take, and every lost send, go from the chat (within 48 h, test 1c)
-        let mut orphans = orphan_messages(&journal, &outcome);
-        orphans.extend(sweep(telegram, &journal).await?);
-        if !orphans.is_empty() {
-            telegram.delete_messages(&orphans).await?;
+        if !journal.counted {
+            add_uploaded_today(index, outcome.created.len() as u64)?;
+            journal.counted = true;
+            write_atomically(&journal_path, &to_json(&journal)?)?;
         }
-        add_uploaded_today(index, outcome.created.len() as u64)?;
-        let _ = std::fs::remove_dir_all(dir);
+        // the photos are in the library: a clean-up that fails now waits for a later run (`tidy`)
+        match clean_up(telegram, &journal, &outcome).await {
+            Ok(()) => {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+            Err(e) => log::warn!("a backup's clean-up waits for the next run: {e}"),
+        }
         Ok(outcome)
     }
+}
+
+/// The copies the library did not take, and every lost send, go from the chat
+/// (within 48 h, test 1c).
+async fn clean_up(
+    telegram: &Arc<Telegram>,
+    journal: &Journal,
+    outcome: &BatchOutcome,
+) -> Result<(), CoreError> {
+    let mut orphans = orphan_messages(journal, outcome);
+    orphans.extend(sweep(telegram, journal).await?);
+    if !orphans.is_empty() {
+        telegram.delete_messages(&orphans).await?;
+    }
+    Ok(())
+}
+
+/// A batch given up: what it sent goes from the chat, as far as Telegram lets,
+/// and its folder goes.
+async fn abandon(telegram: &Arc<Telegram>, journal: &Journal, dir: &Path) {
+    let sent = journal
+        .docs
+        .iter()
+        .filter_map(|d| d.sent.as_ref().map(|s| s.0));
+    let swept = sweep(telegram, journal).await.unwrap_or_default();
+    let all: Vec<i64> = sent.chain(swept).collect();
+    if !all.is_empty() {
+        let _ = telegram.delete_messages(&all).await;
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Other batches' folders, a few a run: a finished batch whose clean-up failed
+/// tries it again; after 48 h nothing more can be deleted and the folder goes;
+/// a batch never finished goes after a week, with what it sent.
+async fn tidy(telegram: &Arc<Telegram>, current: &Path) {
+    const DELETE_WINDOW: std::time::Duration = std::time::Duration::from_secs(48 * 3600);
+    const ABANDONED: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
+    let Some(root) = current.parent() else { return };
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut done = 0;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if dir == current || !entry.file_name().to_string_lossy().starts_with("v2-") || done >= 3 {
+            continue;
+        }
+        let path = dir.join("journal.json");
+        let age = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .unwrap_or_default();
+        let Some(journal) = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Journal>(&b).ok())
+        else {
+            continue;
+        };
+        done += 1;
+        match &journal.created {
+            Some(_) if age > DELETE_WINDOW => {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+            Some(_) => {
+                if clean_up(telegram, &journal, &outcome(&journal))
+                    .await
+                    .is_ok()
+                {
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+            }
+            None if age > ABANDONED => abandon(telegram, &journal, &dir).await,
+            None => {}
+        }
+    }
+}
+
+/// Whether the worker said, for every photo, that it was created, is a copy of
+/// a photo it names, or was refused.
+fn answers_every_item(journal: &Journal, created: &Created) -> bool {
+    journal.items.iter().all(|item| {
+        created.results.iter().any(|r| {
+            r.id == item.asset.id
+                && (r.created
+                    || r.duplicate_of
+                        .as_deref()
+                        .is_some_and(crate::worker::valid_asset_id)
+                    || r.error.is_some())
+        })
+    })
 }
 
 fn check_items(items: &[BatchItem]) -> Result<(), CoreError> {
@@ -466,6 +669,7 @@ fn plan(items: &[BatchItem], master: &MasterKey, dir: &Path) -> Result<Journal, 
         last_seen: None,
         creating: false,
         created: None,
+        counted: false,
     })
 }
 
@@ -550,45 +754,74 @@ async fn send_album(
     write_atomically(journal_path, &to_json(journal)?)
 }
 
-/// The messages of lost sends: from the highest id the batch saw down to just
-/// above each send's `after`, a message that is there and carries one of its
-/// names (read by a forward) is one of them. The batch's own documents are
-/// known and skipped.
-async fn sweep(telegram: &Telegram, journal: &Journal) -> Result<Vec<i64>, CoreError> {
+/// The messages of lost sends, in one pass over a bounded window: from just
+/// above the earliest such send's last known id (or 64 below the batch's
+/// highest) to a little above the highest, skipping the batch's own documents.
+/// Every message there carrying a lost name goes, not only the first: a
+/// forward a cut-off sweep left behind carries one too. A message Telegram will
+/// not show is not ours; only a network failure or a pause stops the sweep.
+async fn sweep(telegram: &Arc<Telegram>, journal: &Journal) -> Result<Vec<i64>, CoreError> {
     let Some(top) = journal.last_seen else {
         return Ok(Vec::new());
     };
+    let names: std::collections::HashSet<&str> = journal
+        .lost
+        .iter()
+        .flat_map(|l| l.names.iter().map(String::as_str))
+        .collect();
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
     let ours: std::collections::HashSet<i64> = journal
         .docs
         .iter()
         .filter_map(|d| d.sent.as_ref().map(|s| s.0))
         .collect();
+    let earliest = journal.lost.iter().map(|l| l.after).min().flatten();
+    let floor = earliest
+        .unwrap_or(top.saturating_sub(SWEEP_WINDOW))
+        .max(top.saturating_sub(SWEEP_MAX))
+        .max(0);
+    // a slow lost send can land after its retry, and a cut-off sweep's forwards above it all
+    let ceiling = top
+        .saturating_add(i64::try_from(names.len()).unwrap_or(i64::MAX))
+        .saturating_add(SWEEP_SLACK);
     let mut found = Vec::new();
-    for lost in &journal.lost {
-        let mut names: std::collections::HashSet<&str> =
-            lost.names.iter().map(String::as_str).collect();
-        let floor = lost
-            .after
-            .unwrap_or(top.saturating_sub(SWEEP_WINDOW))
-            .max(top.saturating_sub(SWEEP_WINDOW));
-        let mut id = top + names.len() as i64; // a slow lost send can land after the retry
-        while id > floor && !names.is_empty() {
-            if !ours.contains(&id)
-                && !found.contains(&id)
-                && telegram.message_exists(id).await?
-                && let Some(name) = telegram.document_name(id).await?
-                && names.remove(name.as_str())
-            {
-                found.push(id);
-            }
-            id -= 1;
+    for id in (floor + 1..=ceiling).rev() {
+        if !ours.contains(&id)
+            && let Some(name) = probe(telegram, id).await?
+            && names.contains(name.as_str())
+        {
+            found.push(id);
         }
     }
     Ok(found)
 }
 
-/// Message ids one sweep looks through at most below the batch's highest.
+/// A message's file name; `None` when it is not there, not a document, or not
+/// Telegram's to show us.
+async fn probe(telegram: &Arc<Telegram>, id: i64) -> Result<Option<String>, CoreError> {
+    let stops = |e: &CoreError| matches!(e, CoreError::Network(_) | CoreError::RateLimited { .. });
+    match telegram.message_exists(id).await {
+        Ok(true) => {}
+        Ok(false) => return Ok(None),
+        Err(e) if stops(&e) => return Err(e),
+        Err(_) => return Ok(None),
+    }
+    match telegram.document_name(id).await {
+        Ok(name) => Ok(name),
+        Err(e) if stops(&e) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Message ids a sweep looks through below the batch's highest when it knows
+/// no lower bound, and at most in all.
 const SWEEP_WINDOW: i64 = 64;
+const SWEEP_MAX: i64 = 512;
+/// Ids looked at above the highest a batch knows (probing an id not yet used
+/// costs one edit call and sends nothing).
+const SWEEP_SLACK: i64 = 16;
 
 /// The bulk-create request: every photo with its parts and preview as sent,
 /// and the pack.
@@ -641,9 +874,10 @@ fn outcome(journal: &Journal) -> BatchOutcome {
             Some(r) if r.duplicate_of.is_some() => out
                 .duplicates
                 .push((i, r.duplicate_of.clone().unwrap_or_default())),
-            Some(r) => out
-                .failed
-                .push((i, r.error.clone().unwrap_or_else(|| "refused".to_owned()))),
+            Some(r) => out.failed.push((
+                i,
+                crate::error::clean(r.error.as_deref().unwrap_or("refused")),
+            )),
             None => out.failed.push((i, "not answered".to_owned())),
         }
     }

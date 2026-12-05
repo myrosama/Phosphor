@@ -93,12 +93,25 @@ fn item(dir: &std::path::Path, rng: &mut Rng, n: usize, video: bool) -> (BatchIt
 }
 
 async fn backed_up(core: &Core, items: &[BatchItem], seed: u64) -> BatchOutcome {
-    for _ in 0..60 {
-        if let Ok(outcome) = core.backup_batch(items.to_vec(), None).await {
-            return outcome;
+    let mut rng = Rng::new(seed ^ 0x5eed);
+    let mut last = String::new();
+    for n in 0..80 {
+        // the app cuts a call off at any point (odd seeds), as iOS does; the next call resumes
+        let call = core.backup_batch(items.to_vec(), None);
+        let answer = if seed % 2 == 1 && n % 2 == 0 {
+            match tokio::time::timeout(Duration::from_millis(rng.below(40)), call).await {
+                Ok(answer) => answer,
+                Err(_) => continue,
+            }
+        } else {
+            call.await
+        };
+        match answer {
+            Ok(outcome) => return outcome,
+            Err(e) => last = e.to_string(),
         }
     }
-    panic!("seed {seed}: a batch never finished");
+    panic!("seed {seed}: a batch never finished: {last}");
 }
 
 fn chunks(fields: &BTreeMap<String, String>) -> Vec<String> {
@@ -119,6 +132,7 @@ async fn every_photo_is_created_once_and_nothing_is_left_in_the_chat() {
             drop_after_send: [0.0, 0.2, 0.35][rng.below(3) as usize],
             drop_after_create: [0.0, 0.3][rng.below(2) as usize],
             bulk_fail_every: [0, 2, 3][rng.below(3) as usize],
+            bulk_unclear_every: [0, 3][rng.below(2) as usize],
             ..Faults::default()
         };
         let fake = Fake::start(seed, faults).await;
@@ -199,9 +213,14 @@ async fn every_photo_is_created_once_and_nothing_is_left_in_the_chat() {
                 files.extend(chunks(a));
                 files.insert(a["telegramPreviewId"].clone());
             }
+            let mut seen = HashSet::new();
             for (id, file, name) in &snap.live {
                 if !files.contains(file) {
                     eprintln!("seed {seed}: left: message {id} {name}");
+                } else if !seen.insert(file.clone()) {
+                    eprintln!(
+                        "seed {seed}: left: message {id} {name}, a second copy of a stored file"
+                    );
                 }
             }
         }
@@ -225,6 +244,17 @@ async fn every_photo_is_created_once_and_nothing_is_left_in_the_chat() {
                 assert_eq!(still["livePhotoVideoId"], video["id"], "seed {seed}");
             }
         }
+        // the day's count was taken once per photo (D46): a cap of exactly that stops the next batch
+        fake.set_faults(Faults {
+            encrypted: true,
+            ..Faults::default()
+        });
+        let (next, _) = item(dir.path(), &mut rng, 10_000, false);
+        let capped = core.backup_batch(vec![next], Some(n as u32)).await.unwrap();
+        assert!(
+            capped.capped,
+            "seed {seed}: the day's count is {n}, not more"
+        );
         // the same photos again: the library has them; nothing new is left behind
         fake.set_faults(Faults {
             encrypted: true,

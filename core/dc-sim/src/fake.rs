@@ -44,6 +44,8 @@ pub struct Faults {
     pub changes_unserved: bool,
     /// Every Nth `POST /api/v2/assets` answers 500 before writing (Cloudflare refusing); 0 = never.
     pub bulk_fail_every: u64,
+    /// Every Nth `POST /api/v2/assets` writes, then leaves one item out of its answer; 0 = never.
+    pub bulk_unclear_every: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -782,6 +784,10 @@ impl State {
                 if self.rng.chance(self.faults.drop_after_create) {
                     self.stats.dropped_answers += 1;
                     return lost();
+                }
+                let unclear = self.faults.bulk_unclear_every;
+                if unclear > 0 && self.stats.bulk_creates.is_multiple_of(unclear) {
+                    results.pop();
                 }
                 reply(
                     StatusCode::OK,

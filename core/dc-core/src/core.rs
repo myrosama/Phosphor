@@ -510,7 +510,7 @@ impl Core {
         Ok(())
     }
 
-    fn library(&self) -> Result<Library, CoreError> {
+    pub(crate) fn library(&self) -> Result<Library, CoreError> {
         let account = self.account.read().map_err(|_| poisoned())?;
         let a = account.as_ref().ok_or(CoreError::SignedOut)?;
         Ok((a.worker.clone(), a.index.clone(), a.alive.clone()))

@@ -288,7 +288,8 @@ impl Core {
         for i in items {
             let exif = match i.exif_json {
                 Some(text) => Some(
-                    serde_json::from_str(&text).map_err(|_| CoreError::Failed("the EXIF given is not JSON".to_owned()))?,
+                    serde_json::from_str(&text)
+                        .map_err(|_| CoreError::Failed("the EXIF given is not JSON".to_owned()))?,
                 ),
                 None => None,
             };
