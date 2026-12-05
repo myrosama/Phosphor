@@ -557,7 +557,46 @@ session limit and was resumed on the fixed code.
   leaves bulk-create answers unclear, and checks the day's count exactly;
   six runs of the whole file in a row pass.
 
-**Correctness review:** resumed on the fixed code; its findings follow.
+**Correctness review** (resumed on the fixed code; `60a22d0`):
+- **HIGH, a sealing outlived its call:** a call dropped while sealing left
+  the sealing running but released the batch, so a quick retry sealed again
+  into the same folder under the same file names, and the first could
+  overwrite a file sealed under another key: a photo created but unreadable.
+  Now the sealing holds the batch until it ends and writes the journal
+  itself; the retry waits for it and resumes. The simulation now reads back
+  every created photo in every seed, calls cut off included.
+- **MEDIUM, test 1c ignored:** one message over 48 h old makes Telegram refuse
+  a whole delete call, and the fake hid it. Now a refused chunk goes again id
+  by id, skipping what Telegram will not delete; the fake refuses as Telegram
+  does; a batch whose copies are two days old still finishes (new test).
+- **MEDIUM, the sweep's window:** a lost first album (sent before any id was
+  known) collapsed the window to 64 ids below the top, too few for a batch
+  of videos. Now each lost send has its own lower bound; one sent before any
+  lies just below the batch's own documents.
+- **MEDIUM, the sweep's cost:** it never stopped early and started over after
+  a cut-off. Now it stops once every lost name is found below the top (the
+  ids above, where stray forward copies land, are always looked at), and what
+  it found is kept in the journal, so a run cut off afterwards only deletes.
+- **LOW, fixed:** `tidy` touched batches in use (now skipped), removed
+  uncounted ones (now counted first) and tried deletes it could no longer make
+  (a week-old batch's folder just goes); a batch whose create was asked is
+  never abandoned; a photo in the library's trash keeps its documents; an
+  unreadable journal is set aside (a dead end before); capture times the
+  worker cannot read are dropped rather than failing the photo after it was
+  sent; the day's count is one SQL statement; probes and forwards pause the
+  pacer on a 429; an upload checks the kept master against the row as stored
+  (one read a batch); the FFI doc comment moved back to `Core`.
+- **Found while fixing:** a call cut off just as its batch finished lost the
+  answer, and the next call with the same photos sent them all again. Now a
+  finished batch keeps its journal, marked done, for 48 h: the same items
+  asked again get the same answer and nothing is sent (the simulation checks
+  it).
+- **Left, recorded:** whether probing ids above the chat's last message costs
+  nothing was not measured (one live check in Gate 2); the outcome still
+  waits for the sweep (rare: only after a lost answer).
+- `cargo test --workspace` and `clippy` pass; the batch file passed four runs
+  in a row.
+
 
 ## K5b.4 as built (2026-12-05)
 
