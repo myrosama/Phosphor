@@ -121,6 +121,24 @@ struct Account {
 /// The master id this phone's index first opened (K5b): uploads refuse another.
 const MASTER_PIN: &str = "master_id";
 
+/// The pin's rule: the first master opened is pinned; an upload refuses another
+/// while the phone holds photos, and moves the pin only in an empty library;
+/// a read never moves it.
+fn pin_master(index: &Index, id: &str, create: bool) -> Result<(), CoreError> {
+    match index.meta(MASTER_PIN)? {
+        None => index.set_meta(MASTER_PIN, id),
+        Some(pinned) if pinned != id && create => {
+            if index.has_assets()? {
+                return Err(CoreError::Corrupt(
+                    "the library's master key is not the one its photos use".to_owned(),
+                ));
+            }
+            index.set_meta(MASTER_PIN, id)
+        }
+        Some(_) => Ok(()),
+    }
+}
+
 /// The library row's key fields over `/api/v2/library` (R10).
 struct WorkerMasters(Arc<Worker>);
 
@@ -1037,7 +1055,10 @@ impl Core {
     /// phone pinned while it holds photos: new photos would be wrapped where
     /// the others are not.
     pub(crate) async fn master_for_upload(&self) -> Result<Arc<MasterKey>, CoreError> {
-        self.open_master(true).await
+        let key = self.open_master(true).await?;
+        // a master held from a read, or kept from an earlier launch, is checked too (K5b Gate 3)
+        pin_master(&*self.index()?, &key.id(), true)?;
+        Ok(key)
     }
 
     async fn open_master(&self, create: bool) -> Result<Arc<MasterKey>, CoreError> {
@@ -1140,22 +1161,7 @@ impl Core {
         index: &Index,
         create: bool,
     ) -> Result<Arc<MasterKey>, CoreError> {
-        let id = opened.id();
-        match index.meta(MASTER_PIN)? {
-            None => index.set_meta(MASTER_PIN, &id)?,
-            Some(pinned) if pinned != id => {
-                if create && index.has_assets()? {
-                    return Err(CoreError::Corrupt(
-                        "the library's master key is not the one its photos use".to_owned(),
-                    ));
-                }
-                // reads never re-pin: only an upload into an empty library moves the pin
-                if create {
-                    index.set_meta(MASTER_PIN, &id)?;
-                }
-            }
-            Some(_) => {}
-        }
+        pin_master(index, &opened.id(), create)?;
         let store = self.key_store.get().cloned();
         if let Some(store) = &store {
             let mut value = Zeroizing::new(tag.to_vec());
@@ -3167,6 +3173,11 @@ pub(crate) mod tests {
             Err(CoreError::Corrupt(_))
         ));
         assert_eq!(core.master().await.unwrap().bytes(), other.bytes());
+        // the master a read opened and now holds is refused for uploads all the same
+        assert!(matches!(
+            core.master_for_upload().await,
+            Err(CoreError::Corrupt(_))
+        ));
         assert_eq!(
             core.index().unwrap().meta(MASTER_PIN).unwrap(),
             Some(winner.id()),
