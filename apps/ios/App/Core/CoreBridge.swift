@@ -93,6 +93,18 @@ enum CoreBridge {
         do { return try await core.syncLibrary() } catch { throw CoreFailure(message: message(error)) }
     }
 
+    /// Whether this account's worker takes v2 uploads (K5b); false without a core session.
+    static func v2Uploads() async -> Bool {
+        guard let core, sessionInCore else { return false }
+        return await core.v2Uploads()
+    }
+
+    /// Backs up 1 to 10 items in v2: the core seals, sends and creates them, and resumes its journal for the same items.
+    static func backupBatch(_ items: [BackupItem], dailyCap: UInt32?) async throws -> BackupOutcome {
+        guard let core, sessionInCore else { throw CoreFailure(message: startError ?? "") }
+        do { return try await core.backupBatch(items: items, dailyCap: dailyCap) } catch { throw CoreFailure(message: message(error)) }
+    }
+
     /// The months in the index (nil without a core session). Reads SQLite: off the main thread for big libraries.
     static func months() -> [TimeBucket]? {
         guard let core, sessionInCore, let m = try? core.months() else { return nil }

@@ -3,6 +3,7 @@ import UIKit
 import Photos
 import ImageIO
 import CryptoKit
+import UniformTypeIdentifiers
 import BackgroundTasks
 
 /// Sichert neue Fotos/Videos vom iPhone auf den eigenen Immich-Server (wie „iCloud-Fotos“, nur ohne Löschen).
@@ -262,6 +263,15 @@ final class BackupEngine {
         // Mehrere gleichzeitig: auf langen Strecken mit Paketverlust bringt eine einzelne Verbindung nur einen
         // Bruchteil der Leitung (siehe `parallelUploads`). Reihenfolge bleibt grob nach Aufnahmedatum.
         let list = todo.filter { !inFlight.contains($0.localIdentifier) }   // laufen schon im Hintergrund (frühere Sitzung)
+        // v2 (K5b): when the worker takes them, the core seals and sends batches of up to 10; otherwise v1 below
+        if await CoreBridge.v2Uploads() {
+            await runV2(list)
+            current = ""
+            lastRun = Date(); UserDefaults.standard.set(lastRun, forKey: "backup.lastRun")
+            storedPending = max(0, total - uploaded - duplicates); UserDefaults.standard.set(storedPending, forKey: "backup.pending")
+            if phase == .uploading { phase = Task.isCancelled ? .idle : .done }
+            return
+        }
         var next = 0
         var heldVideos: [PHAsset] = []
         func take(videosRunning: Int) -> PHAsset? {
@@ -293,6 +303,139 @@ final class BackupEngine {
         lastRun = Date(); UserDefaults.standard.set(lastRun, forKey: "backup.lastRun")
         storedPending = max(0, total - uploaded - duplicates); UserDefaults.standard.set(storedPending, forKey: "backup.pending")
         phase = Task.isCancelled ? .idle : .done
+    }
+
+    /// D46's optional daily cap (photos a day); nil = no cap (D45). Its screen comes with the iOS phase.
+    var dailyCap: UInt32? { (UserDefaults.standard.object(forKey: "backup.dailyCap") as? Int).map { UInt32(max(0, $0)) } }
+
+    /// One photo of a v2 run: its items (a Live Photo's video first, then the still) and their files.
+    private struct V2Group { let lid: String; let name: String; let hidden: Bool; var items: [BackupItem]; var files: [URL] }
+
+    /// v2 (K5b): photos in batches of at most 10 items, sealed and sent by the core.
+    private func runV2(_ list: [PHAsset]) async {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("backup-v2", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var groups: [V2Group] = []
+        var count = 0
+        for a in list {
+            if Task.isCancelled || paused { break }
+            let name = PHAssetResource.assetResources(for: a).first?.originalFilename ?? ""
+            current = name
+            do {
+                let group = try await prepareV2(a, name: name, in: dir)
+                if count + group.items.count > 10 {
+                    let go = await sendV2(groups)
+                    groups = []; count = 0
+                    if !go {
+                        for f in group.files { try? FileManager.default.removeItem(at: f) }
+                        break
+                    }
+                }
+                groups.append(group); count += group.items.count
+            } catch {
+                failed += 1; finished += 1
+                problems.append("\(name): \(error.localizedDescription)")
+            }
+        }
+        if !groups.isEmpty { _ = await sendV2(groups) }
+        for g in groups { for f in g.files { try? FileManager.default.removeItem(at: f) } }
+    }
+
+    /// The original (and a Live Photo's video) written to files, with the pictures and metadata the core needs.
+    private func prepareV2(_ a: PHAsset, name: String, in dir: URL) async throws -> V2Group {
+        let res = PHAssetResource.assetResources(for: a)
+        let mainType: PHAssetResourceType = a.mediaType == .video ? .video : .photo
+        guard let main = res.first(where: { $0.type == mainType }) else { throw BackupError.noOriginal }
+        let allowNetwork = importCutoff.map { (a.creationDate ?? .distantPast) >= $0 } ?? true
+        let device = UIDevice.current.identifierForVendor?.uuidString ?? "iphone"
+        let created = ISO8601DateFormatter().string(from: a.creationDate ?? Date())
+        var files: [URL] = []
+        func item(_ r: PHAssetResource, video: Bool, live: UInt32?) async throws -> BackupItem {
+            let file = dir.appendingPathComponent(UUID().uuidString)
+            files.append(file)
+            try await Self.write(r, to: file, network: allowNetwork)
+            let pictures = video ? try await ImageEngine.pictures(videoAt: file) : try ImageEngine.pictures(photoAt: file)
+            var capture = video ? ImageEngine.Capture() : ImageEngine.capture(photoAt: file)
+            // videos and screenshots carry no capture time of their own: the phone's wall clock and zone
+            if capture.dateTimeOriginal == nil {
+                let local = ImageEngine.capture(at: a.creationDate ?? Date())
+                capture.dateTimeOriginal = local.dateTimeOriginal; capture.timeZone = local.timeZone
+            }
+            return BackupItem(
+                path: file.path, fileName: r.originalFilename,
+                mime: UTType(r.uniformTypeIdentifier)?.preferredMIMEType ?? "application/octet-stream",
+                fileCreatedAt: created, dateTimeOriginal: capture.dateTimeOriginal, timeZone: capture.timeZone,
+                width: UInt32(a.pixelWidth), height: UInt32(a.pixelHeight),
+                durationMs: video && a.mediaType == .video ? UInt64(max(0, a.duration * 1000)) : nil,
+                livePhotoVideo: live, favorite: a.isFavorite, deviceAssetId: a.localIdentifier, deviceId: device,
+                thumbhash: pictures.thumbhash, exifJson: capture.exifJSON,
+                latitude: a.location?.coordinate.latitude, longitude: a.location?.coordinate.longitude,
+                preview: pictures.preview, thumbnail: pictures.thumbnail, micro: pictures.micro)
+        }
+        var items: [BackupItem] = []
+        do {
+            if a.mediaSubtypes.contains(.photoLive), let pv = res.first(where: { $0.type == .pairedVideo }) {
+                items.append(try await item(pv, video: true, live: nil))
+                items.append(try await item(main, video: false, live: 0))   // its video, first in the group
+            } else {
+                items.append(try await item(main, video: a.mediaType == .video, live: nil))
+            }
+        } catch {
+            for f in files { try? FileManager.default.removeItem(at: f) }
+            throw error
+        }
+        return V2Group(lid: a.localIdentifier, name: name, hidden: a.isHidden, items: items, files: files)
+    }
+
+    /// One batch through the core; false = stop the run (the daily cap).
+    private func sendV2(_ groups: [V2Group]) async -> Bool {
+        var items: [BackupItem] = []
+        var last: [Int: Int] = [:]   // a photo's answer is its last item's (a Live Photo's still)
+        for (g, group) in groups.enumerated() {
+            let offset = UInt32(items.count)
+            for var it in group.items {
+                if let v = it.livePhotoVideo { it.livePhotoVideo = v + offset }
+                items.append(it)
+            }
+            last[items.count - 1] = g
+        }
+        for g in groups { uploading[g.lid] = 0 }
+        defer {
+            for g in groups { uploading[g.lid] = nil; for f in g.files { try? FileManager.default.removeItem(at: f) } }
+            LocalPending.shared.refresh()
+        }
+        var outcome: BackupOutcome?
+        var lastError = ""
+        for attempt in 0..<3 where !Task.isCancelled {
+            do { outcome = try await CoreBridge.backupBatch(items, dailyCap: dailyCap); break } catch {
+                lastError = error.localizedDescription
+                try? await Task.sleep(for: .seconds(2 << attempt))
+            }
+        }
+        guard let outcome else {
+            if Task.isCancelled { return false }
+            failed += groups.count; finished += groups.count
+            problems.append(lastError)
+            return true
+        }
+        if outcome.capped {
+            phase = .failed(String(localized: "Tageslimit für Sicherungen erreicht"))
+            return false
+        }
+        for r in outcome.created { if let g = last[Int(r.index)] {
+            state[groups[g].lid] = Entry(remote: r.value, edited: nil, editedAt: nil); uploaded += 1
+            // the worker's create keeps `timeline`: a photo hidden on the iPhone is hidden afterwards
+            if groups[g].hidden { try? await ImmichClient.shared.update([r.value], ["visibility": "archive"]) }
+        } }
+        for r in outcome.duplicates { if let g = last[Int(r.index)] {
+            state[groups[g].lid] = Entry(remote: r.value, edited: nil, editedAt: nil); duplicates += 1
+        } }
+        for r in outcome.failed { if let g = last[Int(r.index)] {
+            failed += 1; problems.append("\(groups[g].name): \(r.value)")
+        } }
+        finished += groups.count
+        saveState()
+        return true
     }
 
     /// Ein Objekt des Laufs sichern und zählen. true = Lauf anhalten (pausiert/abgebrochen).

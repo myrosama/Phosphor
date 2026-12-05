@@ -284,6 +284,11 @@ impl Core {
         Ok(())
     }
 
+    /// Whether this account's worker takes v2 uploads; the app backs up in v1 otherwise.
+    pub async fn v2_uploads(&self) -> bool {
+        self.inner.v2_uploads().await
+    }
+
     /// Backs up 1 to 10 photos in v2 (K5b), in the foreground. Calling again
     /// with the same items resumes from the core's journal.
     pub async fn backup_batch(

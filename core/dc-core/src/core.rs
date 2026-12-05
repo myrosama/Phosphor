@@ -605,6 +605,14 @@ impl Core {
         Some(caps)
     }
 
+    /// Whether the worker takes v2 uploads (R10: the library row, bulk create and
+    /// packs); `false` when that cannot be told now (the app backs up in v1).
+    pub async fn v2_uploads(&self) -> bool {
+        self.capabilities()
+            .await
+            .is_some_and(|c| c.library && c.assets && c.packs)
+    }
+
     fn forget_capabilities(&self) {
         if let Ok(account) = self.account.read()
             && let Some(a) = account.as_ref()

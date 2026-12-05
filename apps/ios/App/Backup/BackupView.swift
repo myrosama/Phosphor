@@ -4,6 +4,8 @@ import SwiftUI
 struct BackupView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var engine = BackupEngine.shared
+    @State private var measured: String?
+    @State private var measuring = false
 
     var body: some View {
         @Bindable var engine = engine
@@ -62,6 +64,16 @@ struct BackupView: View {
                         Label(String(localized: "Leistungsprotokoll teilen"), systemImage: "waveform.path.ecg")
                     }
                     Button(String(localized: "Protokoll leeren"), role: .destructive) { PerfLog.clear() }
+                    // D44: the preview size, measured once on the phone (2,048 vs 2,560 px); goes into the log too
+                    Button {
+                        measuring = true
+                        Task {
+                            let line = await ImageEngine.measurePreviews()
+                            PerfLog.mark(line); measured = line; measuring = false
+                        }
+                    } label: { Text(verbatim: measuring ? "Measuring previews…" : "Measure previews (D44)") }
+                        .disabled(measuring)
+                    if let measured { Text(verbatim: measured).font(.footnote).foregroundStyle(.secondary) }
                 } header: { Text(String(localized: "Leistung")) } footer: {
                     Text(String(localized: "Die App merkt sich, wann sie hängt oder beim Scrollen ruckelt – ohne Fotos oder Namen. Schick das Protokoll, wenn etwas langsam ist."))
                 }
