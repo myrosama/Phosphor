@@ -281,3 +281,32 @@ until midnight UTC, the same failure the Mac's test reads caused on
   (10 million writes a month).
 - **D42** (the operator's 10,000 photos) runs under the same cap, over two
   days.
+
+## What a v2 photo still tells the worker in plain text (K5b Gate 3, 2026-12-05) — OPEN
+
+The security review of K5b found nothing new leaking compared with v1, but
+two things the worker receives in plain text work against what v2 seals:
+- **The ThumbHash** (a ~30-byte blurred 32 px picture of every photo), sent
+  as today so the grid can show a placeholder before the real thumbnail
+  arrives. v2 seals the micros and thumbnails in packs; the ThumbHash still
+  shows the worker (and anyone reading D1) a blurred copy of each photo.
+- **The SHA-1 of the original** (`checksum`), which the worker uses to spot a
+  photo backed up twice. Anyone holding a known file can check whether it is
+  in the library.
+
+**Options:**
+1. **Keep both as today** (as v1). Simplest; duplicate detection and
+   placeholders keep working everywhere, including on the website.
+2. **Seal the ThumbHash** (inside the pack's index, opened with the master):
+   the grid's placeholder needs the master first (already true for v2
+   photos' pictures), the website needs it too (K7).
+3. **A keyed checksum** (HMAC under a key from the master): duplicates are
+   still found on the worker, but a known file can no longer be tested by
+   anyone without the master. Old v1 rows keep their SHA-1; a v2 duplicate of
+   a v1 photo would then not be caught by the checksum (the device ids still
+   catch it on the same phone).
+
+**Recommended:** 3 now (cheap, before any v2 photo exists), and 2 with K7
+(the website's v2 reader) so both readers change together. Until decided, K5b
+sends both as v1 does.
+

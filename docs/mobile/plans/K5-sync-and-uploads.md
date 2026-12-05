@@ -476,3 +476,64 @@ core (estimated ~2 D1 rows: one feed page and the capabilities):
   thumbnails from packs on the grid (iOS phase); Linux's daily-limit code
   (asked).
 
+## K5b Gate 3 (2026-12-05)
+
+Two separate reviews of `core/k5-uploads..core/k5b-uploads`. The machine's
+disk filled during them (the Rust build folder had grown to 27 GB); the
+security reviewer finished by reading only, the correctness reviewer hit the
+session limit and was resumed on the fixed code.
+
+**Security review — fixed:**
+- **HIGH, the master pin bypassed:** a master opened by a read, or kept from
+  an earlier launch, reached the upload path without the pin check, so new
+  photos could be wrapped under a swapped master. Now `master_for_upload`
+  checks the pin whichever path gave the key; a test reads, then uploads,
+  after the row is swapped. A journal planned under another master is
+  abandoned before bulk create.
+- **MEDIUM, an unclear answer deleted photos:** a bulk-create answer that
+  left a photo out, or named nothing, deleted its documents. Now only a clear
+  `error` (or a copy of another photo) deletes; otherwise the same request
+  goes again.
+- **MEDIUM, a crash mid-send:** the send under way at a crash was never swept.
+  Now it counts as lost on resume.
+- **MEDIUM, the sweep and clean-up failing the batch:** one message Telegram
+  would not show, or a refused delete, failed the whole call after the photos
+  were created, and the sweep's work grew without bound. Now a per-message
+  refusal means "not ours"; only a network failure or a 429 stops a sweep; the
+  sweep walks one window (never below id 1, at most 512 ids); clean-up is
+  best effort, retried by later runs (`tidy`, three folders a run) and given
+  up after 48 h; a batch never finished goes after a week.
+- **MEDIUM, the pack index kept a plaintext hash:** the SHA-256 of each micro
+  and thumbnail, readable with the master after a photo was shredded. Now the
+  hash of the sealed bytes; the format had never shipped, so the vectors were
+  written again.
+- **LOW, fixed:** an overflow on a hostile message id; an unreadable journal
+  silently discarded (now an error); worker words cleaned before they reach
+  the app; a 409 on bulk create resent forever (now the batch starts over).
+- **LOW, kept:** the probe (`editMessageReplyMarkup` with no change) would
+  drop an inline keyboard, which no storage message has; failed master opens
+  on the create path are not remembered (the KDF runs again on the next try);
+  a forward whose answer is lost on the network stays in the chat (a double
+  fault: a lost send, then a lost forward).
+- **Asked of the operator:** the ThumbHash and the plaintext SHA-1 the worker
+  still receives (QUESTIONS.md).
+
+**Found while fixing (not by the reviews):**
+- **The batch ran its network calls on the caller's executor.** The app's
+  FFI calls are not polled on the core's runtime, so every send would have
+  panicked on the phone ("no reactor running"); the simulation runs inside
+  tokio and could not see it. Now each batch is one task on the core's
+  runtime, aborted when the caller drops the call.
+- **A cancelled call kept its batch locked** ("already being backed up"
+  forever). Now the claim is released when the task ends, however it ends.
+  Turned back to the old code, the simulation fails.
+- **A cut-off sweep left a forward copy** that then took the lost name, so the
+  real lost document was never found; and a forward cut off mid-request left
+  an untracked copy. Now the sweep deletes every copy carrying a lost name,
+  and a name is read by one task of its own (forward, read, delete).
+- **The simulation now** cuts calls off at random points (odd seeds) and
+  leaves bulk-create answers unclear, and checks the day's count exactly;
+  six runs of the whole file in a row pass.
+
+**Correctness review:** resumed on the fixed code; its findings follow.
+
