@@ -144,6 +144,82 @@ pub fn set_log_sink(sink: Arc<dyn LogSink>) -> bool {
 }
 
 /// One per app process.
+/// One photo or video to back up in v2 (K5b): the original's file, the
+/// pictures the app made of it, and its metadata.
+#[derive(uniffi::Record)]
+pub struct BackupItem {
+    pub path: String,
+    pub file_name: String,
+    pub mime: String,
+    pub file_created_at: String,
+    pub date_time_original: Option<String>,
+    pub time_zone: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub duration_ms: Option<u64>,
+    /// A Live Photo's still: the index of its video, earlier in the batch.
+    pub live_photo_video: Option<u32>,
+    pub favorite: bool,
+    pub device_asset_id: String,
+    pub device_id: String,
+    pub thumbhash: Option<String>,
+    /// The worker's EXIF shape, as JSON.
+    pub exif_json: Option<String>,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub preview: Vec<u8>,
+    pub thumbnail: Vec<u8>,
+    pub micro: Vec<u8>,
+}
+
+/// One item's result: its index in the batch, and the photo's id (or the
+/// worker's words when it was refused).
+#[derive(uniffi::Record)]
+pub struct BackupResult {
+    pub index: u32,
+    pub value: String,
+}
+
+#[derive(uniffi::Record)]
+pub struct BackupOutcome {
+    pub created: Vec<BackupResult>,
+    /// The library had these already, under these ids.
+    pub duplicates: Vec<BackupResult>,
+    pub failed: Vec<BackupResult>,
+    /// The daily cap (D46) is reached: nothing was done.
+    pub capped: bool,
+}
+
+#[derive(uniffi::Enum)]
+pub enum CapBand {
+    Green,
+    Yellow,
+    Red,
+}
+
+/// What a daily cap costs against the free plan's writes (D46's bar).
+#[derive(uniffi::Record)]
+pub struct CapEstimate {
+    pub writes: u64,
+    pub limit: u64,
+    pub band: CapBand,
+}
+
+/// The bar under the daily cap setting: the numbers live in the core alone.
+#[uniffi::export]
+pub fn backup_estimate(photos_per_day: u32) -> CapEstimate {
+    let e = dc_core::batch::estimate(photos_per_day);
+    CapEstimate {
+        writes: e.writes,
+        limit: e.limit,
+        band: match e.band {
+            dc_core::batch::Band::Green => CapBand::Green,
+            dc_core::batch::Band::Yellow => CapBand::Yellow,
+            dc_core::batch::Band::Red => CapBand::Red,
+        },
+    }
+}
+
 #[derive(uniffi::Object)]
 pub struct Core {
     inner: Arc<dc_core::Core>,
@@ -199,6 +275,61 @@ impl Core {
     pub fn sign_out(&self) -> Result<(), CoreError> {
         self.inner.sign_out()?;
         Ok(())
+    }
+
+    /// Backs up 1 to 10 photos in v2 (K5b), in the foreground. Calling again
+    /// with the same items resumes from the core's journal.
+    pub async fn backup_batch(
+        &self,
+        items: Vec<BackupItem>,
+        daily_cap: Option<u32>,
+    ) -> Result<BackupOutcome, CoreError> {
+        let mut batch = Vec::with_capacity(items.len());
+        for i in items {
+            let exif = match i.exif_json {
+                Some(text) => Some(
+                    serde_json::from_str(&text).map_err(|_| CoreError::Failed("the EXIF given is not JSON".to_owned()))?,
+                ),
+                None => None,
+            };
+            batch.push(dc_core::batch::BatchItem {
+                path: i.path.into(),
+                file_name: i.file_name,
+                mime: i.mime,
+                file_created_at: i.file_created_at,
+                date_time_original: i.date_time_original,
+                time_zone: i.time_zone,
+                width: i.width,
+                height: i.height,
+                duration_ms: i.duration_ms,
+                live_photo_video: i.live_photo_video.map(|v| v as usize),
+                favorite: i.favorite,
+                device_asset_id: i.device_asset_id,
+                device_id: i.device_id,
+                thumbhash: i.thumbhash,
+                exif,
+                latitude: i.latitude,
+                longitude: i.longitude,
+                preview: i.preview,
+                thumbnail: i.thumbnail,
+                micro: i.micro,
+            });
+        }
+        let outcome = self.inner.backup_batch(batch, daily_cap).await?;
+        let list = |v: Vec<(usize, String)>| {
+            v.into_iter()
+                .map(|(index, value)| BackupResult {
+                    index: u32::try_from(index).unwrap_or(u32::MAX),
+                    value,
+                })
+                .collect()
+        };
+        Ok(BackupOutcome {
+            created: list(outcome.created),
+            duplicates: list(outcome.duplicates),
+            failed: list(outcome.failed),
+            capped: outcome.capped,
+        })
     }
 
     /// Brings the library index up to date with the worker; the grid reads `months` and `month` meanwhile.

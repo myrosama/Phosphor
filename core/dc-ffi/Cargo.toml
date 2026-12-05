@@ -11,11 +11,11 @@ crate-type = ["staticlib", "lib"]
 
 [dependencies]
 dc-core = { path = "../dc-core" }
+serde_json = "=1.0.154"
 uniffi = "=0.32.2"
 
 [dev-dependencies]
 log = "=0.4.34"
-serde_json = "=1.0.154"
 tempfile = "=3.27.0"
 tokio = { version = "=1.53.3", features = ["macros", "rt-multi-thread"] }
 wiremock = "=0.6.5"
