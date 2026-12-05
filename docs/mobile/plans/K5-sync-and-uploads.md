@@ -236,6 +236,28 @@ before the code):
   ends created exactly once or reported, and no message is left that no row
   or sweep accounts for.
 
+**K5b.4 — the iPhone's side, as designed** (2026-12-05, before the code):
+- **The core** gains `thumbhash(width, height, rgba)`: the ThumbHash
+  algorithm (Evan Wallace's, MIT) in Rust, from at most 100×100 pixels, so
+  Android gets the same hash from the same pixels. Under v2 the worker never
+  sees a picture, so the phone makes it.
+- **The app's image engine** (`ImageEngine.swift`), per asset, with ImageIO
+  (photos) and `AVAssetImageGenerator` (videos, the frame at 1 s), oriented:
+  - the **preview**: longest side `P` px, JPEG quality 0.8, `P` = 2,048 until
+    the D44 measurement on the phone decides between 2,048 and 2,560;
+  - the **thumbnail**: 360 px, quality 0.7; the **micro**: 64 px, 0.6;
+  - the pixels for the ThumbHash (≤ 100 px), handed to the core.
+- **The backup engine:** when the core's capabilities list `assets`, new
+  photos go in v2 batches of up to 10 (a Live Photo's video first, then its
+  still); the outcome maps each local photo to its id (created or the
+  library's copy), as the v1 path's state does. Otherwise v1, unchanged.
+- **Measuring D44:** a debug action encodes the newest 50 photos' previews at
+  2,048 and 2,560 px and writes their sizes and times to the log, run once on
+  the operator's iPhone.
+- **Sending** stays in the core (foreground, with the engine's existing
+  keep-awake); the background `URLSession` hand-off follows once the
+  foreground path has passed Gate 2.
+
 **The app's background sends:**
 - **The core** writes each album's multipart body to a file;
 - **the app's background `URLSession`** sends it;
