@@ -263,8 +263,9 @@ final class BackupEngine {
         // Mehrere gleichzeitig: auf langen Strecken mit Paketverlust bringt eine einzelne Verbindung nur einen
         // Bruchteil der Leitung (siehe `parallelUploads`). Reihenfolge bleibt grob nach Aufnahmedatum.
         let list = todo.filter { !inFlight.contains($0.localIdentifier) }   // laufen schon im Hintergrund (frühere Sitzung)
-        // v2 (K5b): when the worker takes them, the core seals and sends batches of up to 10; otherwise v1 below
-        if await CoreBridge.v2Uploads() {
+        // v2 (K5b): when switched on and the worker takes them, the core seals and sends batches of up to 10;
+        // otherwise v1 below, as before
+        if v2Enabled, await CoreBridge.v2Uploads() {
             await runV2(list)
             current = ""
             lastRun = Date(); UserDefaults.standard.set(lastRun, forKey: "backup.lastRun")
@@ -303,6 +304,11 @@ final class BackupEngine {
         lastRun = Date(); UserDefaults.standard.set(lastRun, forKey: "backup.lastRun")
         storedPending = max(0, total - uploaded - duplicates); UserDefaults.standard.set(storedPending, forKey: "backup.pending")
         phase = Task.isCancelled ? .idle : .done
+    }
+
+    /// v2 backups (K5b), off until switched on on purpose: K5b's Gate 2, then D42 on the emptied test account.
+    var v2Enabled = UserDefaults.standard.bool(forKey: "backup.v2") {
+        didSet { UserDefaults.standard.set(v2Enabled, forKey: "backup.v2") }
     }
 
     /// D46's optional daily cap (photos a day); nil = no cap (D45). Its screen comes with the iOS phase.

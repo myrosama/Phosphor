@@ -64,6 +64,8 @@ struct BackupView: View {
                         Label(String(localized: "Leistungsprotokoll teilen"), systemImage: "waveform.path.ecg")
                     }
                     Button(String(localized: "Protokoll leeren"), role: .destructive) { PerfLog.clear() }
+                    // K5b: v2 backups stay off until switched on on purpose (Gate 2, then D42)
+                    Toggle(isOn: $engine.v2Enabled) { Text(verbatim: "Back up in the new format (v2)") }
                     // D44: the preview size, measured once on the phone (2,048 vs 2,560 px); goes into the log too
                     Button {
                         measuring = true
