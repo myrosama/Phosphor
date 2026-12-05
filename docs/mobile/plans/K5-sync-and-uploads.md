@@ -559,3 +559,28 @@ session limit and was resumed on the fixed code.
 
 **Correctness review:** resumed on the fixed code; its findings follow.
 
+## K5b.4 as built (2026-12-05)
+
+- **ThumbHash in the core** (`thumbhash.rs`), exported to the apps:
+  byte-identical to the reference `thumbhash` 0.1.1 (npm) on nine generated
+  images (square, portrait, landscape, 1 px, 100 px, with and without alpha).
+- **The app's image engine** (`ImageEngine.swift`): preview 2,048 px (q 0.8),
+  thumbnail 360 px (q 0.7), micro 64 px (q 0.6), oriented, never enlarged;
+  videos from the frame at 1 s; EXIF in the worker's shape; the capture wall
+  clock and zone from EXIF, or the phone's for videos and screenshots.
+- **The backup engine's v2 path:** batches of up to 10 items (a Live Photo
+  is its video, then its still), outcomes mapped to the local photos as the v1
+  path does, hidden photos archived after creation, the D46 cap read from
+  settings, the originals' temporary files deleted per batch.
+- **Behind a switch, off by default** ("Back up in the new format (v2)" in the
+  backup screen): installing the build changes nothing until it is switched on
+  on purpose, for Gate 2 and then D42.
+- **The D44 measurement:** "Measure previews (D44)" in the backup screen
+  measures the newest 50 photos at 2,048 and 2,560 px and writes the result to
+  the performance log, for the operator's iPhone.
+- **Tests:** the app's 22 unit tests pass on the Simulator, 3 new (sizes and
+  orientation, the ThumbHash through the core, zones and wall clocks).
+- **Not yet:** the background `URLSession` hand-off; the cap's screen (iOS
+  phase); a v2 run on the Simulator against the test account (Gate 2, after
+  the correctness review's fixes).
+
