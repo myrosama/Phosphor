@@ -420,3 +420,56 @@ core (estimated ~2 D1 rows: one feed page and the capabilities):
   October 2026, a screenshot of an Android splash screen (its cached
   thumbnail checked). Not a bug.
 
+## K5b as built so far (2026-12-05, branch `core/k5b-uploads`)
+
+- **K5b.1, packs** (`pack.rs`): as specified above; `compat/pack-vectors.json`
+  pinned; a fuzz target for the index parser (818,000 runs clean); unit tests
+  for wrong masters, pack ids, keys, moved records, broken indexes and
+  trailers.
+- **K5b.2, the master** (`core.rs`): `master_for_upload` creates the master
+  only through set-if-empty (`PUT /api/v2/library`) and opens what the worker
+  answers, ours or another device's. The opened master's id is pinned in the
+  index (`meta master_id`). An upload refuses a row naming another master
+  while the phone holds photos; reads still open it and never move the pin.
+- **K5b.3, the batch pipeline** (`batch.rs`):
+  - `backup_batch(items, daily_cap)` takes 1–10 items, each with its preview,
+    thumbnail and micro (the app makes them); a Live Photo's still names an
+    earlier video of the batch.
+  - Planning seals everything to files in the batch's folder (one folder per
+    set of device ids, so the same items resume the same journal); the
+    journal is written last, so a crash while sealing starts over cleanly.
+  - Albums by first fit; a lone document is sent alone. Every send writes its
+    random names to the journal before it leaves. A refusal or a 429 sent
+    nothing; any other failure marks the send lost, and it is sent again under
+    new names (backoff 1, 2, 4 s, then the call fails and a later call
+    resumes).
+  - Bulk create is written as "creating" first; its answers decide: created
+    (or `duplicateOf` its own id), a copy of a photo the library has (its
+    documents deleted), refused (its documents deleted, reported).
+  - **The sweep** looks through at most 64 message ids below the highest the
+    batch saw (and a few above, for a slow lost send that landed after its
+    retry), skipping the batch's own documents: a message that is there and
+    carries a lost send's name is deleted.
+  - The D46 cap counts photos created per UTC day in the index; `estimate()`
+    gives the bar's numbers (9 writes a photo, 100,000 a day; green to 8,000,
+    yellow to 11,000, red above).
+  - `moov` is found for videos by walking the top-level MP4 boxes.
+- **dc-sim:** the fake keeps file names, answers the probe and forwards,
+  serves R10's library row and bulk create (retries, copies by device id or
+  checksum, packs) and v2 manifest fields, and can fail every Nth bulk
+  create.
+  - `every_photo_is_created_once_and_nothing_is_left_in_the_chat`: 6 seeds,
+    3 batches each, with lost send answers (up to 35 %), lost create answers
+    and refused creates. Every photo is created once, every stored photo's
+    files are in the chat, and the chat holds nothing else. With the sweep
+    turned off it fails (10 lost sends left at seed 1). Backing the same
+    photos up again gives duplicates and leaves nothing behind.
+  - A daily cap stops a batch before anything is sent.
+  - A batch's photos read back through K4's v2 reader (manifest, key, preview).
+  - **It found a bug in the fake:** its multipart reader took a file name
+    across the line end, so no lost send could be matched by name.
+- **Not yet:** the FFI and the iPhone app (the image engine making previews,
+  thumbnails and micros; the background `URLSession` hand-off); reading
+  thumbnails from packs on the grid (iOS phase); Linux's daily-limit code
+  (asked).
+
