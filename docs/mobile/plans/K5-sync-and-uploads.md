@@ -684,3 +684,32 @@ viewer); the probe above the chat's last message (a clean run has no lost
 sends, so the sweep never probed); the chat itself (a clean run leaves
 nothing to delete).
 
+## Pack reading, moved before D42 (operator, 2026-12-06)
+
+Gate 2 showed every v2 grid tile was the 2 MB preview; the operator chose to
+read packs before D42 rather than in the iOS phase.
+
+**As built** (`a107867`):
+- `image(Thumbnail)` on a v2 photo looks up where its thumbnail sits in an
+  account-level map. The map is filled from the index's pack rows; each
+  `live` pack's `entries` is opened with the master once a session, under
+  one lock so a screen of tiles opens each pack once. A pack whose index does
+  not open, or has no usable size, is set aside (logged); a failure to reach
+  the master or the index is returned and nothing is set aside.
+- The record is one ranged read of the pack file through the scheduler (a
+  `pack:` job: its priority classes and limits), then `open_record` with the
+  photo's key off the async threads. It is kept on disk under one name per
+  photo, which a photo's removal clears (D36).
+- No record, or a pack gone or damaged: the preview stands in, as before,
+  with a warning in the log; network failures and pauses pass through.
+- Not done: the micro tier (64 px) and reading neighbouring records in one
+  range (the CORE_PLAN's 64 KiB reads) stay with the iOS phase.
+- Tests: the v2 preview test now also seals a pack, applies its row to the
+  index, and gets the record's bytes (not the preview's) with one download,
+  then from disk; removal clears it. The `pack:` job key round-trips.
+
+**Checked on the Simulator** against the Gate 2 photos (stale 2 MB files
+removed from the offline store first): the offline store fetched the four
+photos' thumbnails at 270×360, about 18 KB each, and the video's at 360×111,
+4.8 KB, against 1536×2048 and ~2 MB before. No fallback was logged.
+
