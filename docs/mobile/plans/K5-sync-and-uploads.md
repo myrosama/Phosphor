@@ -816,3 +816,19 @@ launches, in the Keychain beside the kept master, and check them against the
 worker in the background. The first tile would then need only Telegram, about
 0.3–0.45 s.
 
+## D44 measured on the operator's iPhone (2026-12-06)
+
+iPhone 15 Pro Max, release build installed with `devicectl` (operator's
+standing OK of 2026-11-29), launched with `-d44.measure YES`; the newest 50
+photos on the phone (only those stored locally), JPEG quality 0.8, longest
+side as given:
+
+| Preview | Median | Mean | Encoding |
+|---|---|---|---|
+| 2,048 px | 660 KB | 727 KB | 216 ms each |
+| 2,560 px | 1,008 KB | 1,111 KB | 234 ms each |
+
+2,560 px is about 53% larger for about 8% more encoding time. For ~10k
+photos: ~7.3 GB of previews at 2,048 px against ~11.1 GB at 2,560 px, and
+each first open reads ~384 KB more. Decision: the operator's (D44).
+
