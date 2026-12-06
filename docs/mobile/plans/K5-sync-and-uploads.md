@@ -596,6 +596,13 @@ session limit and was resumed on the fixed code.
   waits for the sweep (rare: only after a lost answer).
 - `cargo test --workspace` and `clippy` pass; the batch file passed four runs
   in a row.
+- **The FFI runtime trap now has a test** (2026-12-06, `4d20e64`): a batch
+  called from a plain thread, outside any tokio runtime, as UniFFI calls it
+  from the app. Put back to the old shape (the batch awaited on the caller),
+  it panics "no reactor running", the error the phone would have hit. Noted
+  while writing it: the fake advertises v2 only when it runs with a change
+  feed, so `v2_uploads()` is false against the batch fake (by design there,
+  not a core bug).
 
 
 ## K5b.4 as built (2026-12-05)
