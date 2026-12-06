@@ -713,3 +713,73 @@ removed from the offline store first): the offline store fetched the four
 photos' thumbnails at 270×360, about 18 KB each, and the video's at 360×111,
 4.8 KB, against 1536×2048 and ~2 MB before. No fallback was logged.
 
+## Opening speed, v1 against v2 (2026-12-06, Simulator on the Mac's connection)
+
+Measured with the debug probe `FOTOS_TEST_OPEN_TIMINGS` (`apps/ios/App/Core/OpenTimings.swift`):
+each item through the addresses the grid and viewer use, the core's picture
+cache emptied first, so the first read of each is from Telegram ("cold") and
+the second from the phone ("warm"). One connection, a few runs; spread shown.
+
+| | v1 | v2 |
+|---|---|---|
+| Thumbnail, cold | 12–13 KB, 142–154 ms | 17 KB, 128–158 ms; the first of a launch 700–1,800 ms (opening the master's pack indexes and the pack file's path) |
+| Thumbnail, warm | 1–2 ms | 1–3 ms |
+| Preview, cold | 96 KB–2.3 MB, 295–1,106 ms | 1.97 MB (generated noise), 201–1,017 ms |
+| Preview, warm | **151–730 ms** (a v1 photo without its own preview serves the original, which is never kept) | **1–6 ms** (always kept) |
+| Video start, 38 s phone video (v1, from the worker) vs 40 s 1080p 131 MB (v2, from the core) | ready 2.0–3.9 s, playing **3.0–5.1 s** | ready 0.02–3.4 s, playing **0.13–3.5 s** (the first open of a launch 3.5 s, then 0.13 s) |
+| Seek to the middle, then playing | **1.0–1.4 s** | **0.11 s** |
+| Short videos (v1, 2–3 s long) | playing 3.2–5.5 s | — |
+
+Uploads (v2): 4 photos (~43 MB) and a video in under a minute; the 131 MB
+1080p video in 79 s from launch to its row (launch, sync, pictures, sealing,
+7 parts sent, bulk create), about 1.7 MB/s on this connection.
+
+**Read:** v2 video starts faster and seeks about 10× faster (range reads of
+1 MiB checked blocks from Telegram, no worker in the path); a v2 photo opened
+again is instant; a first v2 tile of a launch pays ~1–1.5 s for opening the
+packs, which warming them after the sync would hide (not built).
+Not measured: the iPhone on mobile data; the micro tier and joined range
+reads (not built).
+
+## Pack reading, Gate 3 (2026-12-06)
+
+Two separate reviews of `b248412..9dee80d` (pack reading, the strict v2
+switch, the temp-file extension, the plain-thread test). No HIGH.
+
+**Fixed** (`d73d6e1`, `9dee80d`):
+- **MEDIUM (correctness): a wrong master set every pack aside for the
+  session.** A kept master from before a replaced library row opened every
+  pack, all failed, all were set aside: every tile the 2 MB preview again
+  until a restart. Now the records remember their master; another master
+  drops them and opens again.
+- **MEDIUM (both): D36.** The kept thumbnail was removed only when the photo's
+  manifest was known; now always (its name needs only the photo), and never
+  written back by a read under way. Its record also leaves memory.
+- **MEDIUM (security) / LOW (correctness): every miss re-read every pack
+  row**, under the lock all tiles take: with ~1,000 batch packs (D42), or a
+  hostile worker's thousands of large rows, megabytes to gigabytes per
+  miss. Now a miss reads the ids, then only new rows; packs are opened off
+  the async threads.
+- **LOW:** a photo with no record now logged (once a session); a pack gone or
+  damaged is not tried again for that photo; the cache name can no longer
+  equal a file id; the misplaced doc comment; the test now reads a record at
+  a real offset.
+- **iOS LOW:** the strict switch failed with nothing to back up, and in
+  English only; an original named without an extension still failed (the
+  file type's extension now); copies a stopped run left in `tmp/backup-v2`
+  were never cleared.
+
+**Kept, recorded:**
+- A key failure (another master) costs two attempts per tile, the pack's and
+  the preview's.
+- A kept v2 preview is still removed only when the manifest is known (its
+  name includes the preview's file id, by design); the months route drops
+  manifests without purging (older than this diff).
+- A pack row replaced under the same id is not reopened this session (pack
+  ids are written once; repacks make new ids, K6).
+- The mock serves 200, not 206, so the ranged answer itself is tested only
+  live (the Simulator runs use Telegram's 206).
+
+**Checked:** `cargo test --workspace` and clippy pass; the app's 22 unit tests
+pass; on the Simulator, cold thumbnails still come from packs (17 KB).
+
