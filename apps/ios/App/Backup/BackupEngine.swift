@@ -265,7 +265,12 @@ final class BackupEngine {
         let list = todo.filter { !inFlight.contains($0.localIdentifier) }   // laufen schon im Hintergrund (frühere Sitzung)
         // v2 (K5b): when switched on and the worker takes them, the core seals and sends batches of up to 10;
         // otherwise v1 below, as before
-        if v2Enabled, await CoreBridge.v2Uploads() {
+        if v2Enabled {
+            // never a silent v1 run when v2 was asked for: a library meant to be all v2 stays v2 (D42)
+            guard await CoreBridge.v2Uploads() else {
+                phase = .failed("v2 backups are unavailable now (no core session, or the worker does not take them)")
+                return
+            }
             await runV2(list)
             current = ""
             lastRun = Date(); UserDefaults.standard.set(lastRun, forKey: "backup.lastRun")
