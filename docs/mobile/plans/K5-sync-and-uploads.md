@@ -630,3 +630,57 @@ session limit and was resumed on the fixed code.
   phase); a v2 run on the Simulator against the test account (Gate 2, after
   the correctness review's fixes).
 
+## K5b Gate 2 (2026-12-06, Simulator → the test account, operator approved)
+
+One run, no loops, on the iPhone 18 Pro Simulator signed in through the core
+(no token path: that has no core session, so v2 would be unavailable).
+
+**Set-up:** 4 generated JPEGs (3024×4032, unique noise, EXIF capture time
+2026-12-05 at +05:00, GPS on one) and a 65 s H.264 video (a system movie
+re-exported, dated 2026-12-05 16:05 +05:00), added before the app started;
+import cutoff 2026-12-01, so the Simulator's six old sample photos stayed out;
+the v2 switch on.
+
+**Results:**
+- **First run:** the 4 photos were created in v2 in one batch. The video
+  failed: AVFoundation could not open the original's temporary file
+  (`-11828`), named by UUID with no extension. ImageIO sniffs photos;
+  AVFoundation needs the extension. Every video and Live Photo video would
+  have failed on the phone. Fixed (`apps/ios` commit after `7d9e564`): the
+  file keeps the original's extension.
+- **Second run** (fixed build): only the video went (the photos were in the
+  backup state), created in v2.
+- **The core's index after a sync:** 5 v2 rows with the right capture times
+  (11:01–14:04 and 16:05 at +05:00, `local_offset_hours` 5), ratios (0.75;
+  3.24 for the 480×148 video), the video's 65.8 s, a ThumbHash each; 2 packs
+  (one a batch); the day's count exactly 5; the master pinned
+  (`master_id` 12f2150097507f11). The first v2 upload created the test
+  account's library master.
+- **Read back through the v2 reader:** the offline store fetched every new
+  photo's picture as valid JPEG (1536×2048) and the video's frame (480×148,
+  not enlarged).
+
+**Found:**
+- **v2 thumbnails fall back to the preview.** The core's `image()` never reads
+  the pack: a v2 row has no `thumbId`, so the selector serves the 2 MB
+  preview for the grid and for the offline store's "thumbnail" (1536×2048,
+  ~2 MB each). The plan put pack reading with the iOS phase's thumbnail work;
+  for D42's ~10k photos this would mean ~20 GB of previews to fill the grid
+  or the offline store. Raised with the operator before D42.
+- **The strict v2 switch** (`7d9e564`): v2 asked for and not available now
+  stops the run with a visible failure instead of backing up in v1 (found by
+  the advisor's pre-run check; a silent v1 run would have mixed v1 rows into
+  D42's library).
+- **Tooling:** `simctl spawn … defaults write <bundle id>` writes the
+  Simulator's device-level preferences, not the app's container; the app
+  never sees them. Write to the container's plist by path
+  (`defaults write <container>/Library/Preferences/<bundle id>`).
+- `CVPixelBufferCreate returned err -6680` (RGBA, 1536×2048) once per new
+  photo while the grid decoded the previews it was given as thumbnails;
+  not followed up (it goes with the fallback above).
+
+**Not checked:** playing the video's original through the core (needs the
+viewer); the probe above the chat's last message (a clean run has no lost
+sends, so the sweep never probed); the chat itself (a clean run leaves
+nothing to delete).
+
