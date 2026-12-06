@@ -833,3 +833,31 @@ photos: ~7.3 GB of previews at 2,048 px against ~11.1 GB at 2,560 px, and
 each first open reads ~384 KB more. **Decided by the operator: 2,048 px**
 (SPEC D44), the value the build already uses.
 
+## D42 (operator: "Start now", 2026-12-07)
+
+**The wipe, done:** the test account emptied from the Mac by a one-off
+program (an ignored test, run by hand and deleted, never committed): signed
+in with the test account's password from the Keychain (only into the
+process's environment), refused to go on unless the worker was the test
+account's, a full sync listed 2,129 items in 10 months (the 2,126 v1 items
+and the v2 test items of Gate 2), and `DELETE /api/assets` took them in 24
+batches of up to 90, all `200 OK`; a fresh sync then found **0** items. The
+rows are in the Trash with their keys cleared; Telegram copies older than
+48 h stay in the chat, unreadable without the account (D42's rule), and the
+worker's later deletes keep trying them. Trashed rows never count as copies
+for new uploads (checksum and device matching both skip them). The
+library's master key stays (the same one D42 uses).
+
+**Before the upload, two app fixes** (`apps/ios`, this commit):
+- **"Wi-Fi only" was ignored by v2:** the v1 path sets it on every request;
+  the core's own connections can't be held to it. Now a v2 batch never starts
+  without Wi-Fi: the run stops with "Wartet auf WLAN".
+- **Measurements:** every v2 batch logs one line to the performance log:
+  items, MB, preparing time (iCloud downloads and pictures), sending time
+  and speed, new / already there / failed. Never a name or a place.
+
+**The upload:** the operator's iPhone (already on the test account, "whole
+library" on), on Wi-Fi and the charger, app open (no background sending
+yet): "Fotos sichern" and "Back up in the new format (v2)" on, then
+"Jetzt sichern". Progress is read from the phone's performance log.
+
