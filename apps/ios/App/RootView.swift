@@ -32,6 +32,10 @@ struct RootView: View {
         .task {
             // pictures and video from the core (I5); until its addresses are in, the worker's routes serve
             Task { await CoreBridge.refreshMedia() }
+            #if DEBUG
+            // before anything else reads pictures, so the timings are its own
+            if let spec = ProcessInfo.processInfo.environment["FOTOS_TEST_OPEN_TIMINGS"] { await OpenTimings.run(spec) }
+            #endif
             if timeline.buckets.isEmpty { await timeline.showCached() }
             var reloaded = false
             if let me = try? await ImmichClient.shared.me() {

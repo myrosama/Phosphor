@@ -267,8 +267,8 @@ final class BackupEngine {
         // otherwise v1 below, as before
         if v2Enabled {
             // never a silent v1 run when v2 was asked for: a library meant to be all v2 stays v2 (D42)
-            guard await CoreBridge.v2Uploads() else {
-                phase = .failed("v2 backups are unavailable now (no core session, or the worker does not take them)")
+            if !list.isEmpty, !(await CoreBridge.v2Uploads()) {
+                phase = .failed(String(localized: "Sicherung im neuen Format gerade nicht möglich"))
                 return
             }
             await runV2(list)
@@ -325,6 +325,8 @@ final class BackupEngine {
     /// v2 (K5b): photos in batches of at most 10 items, sealed and sent by the core.
     private func runV2(_ list: [PHAsset]) async {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("backup-v2", isDirectory: true)
+        // copies of originals a stopped run left behind (one run at a time: nothing here is in use)
+        try? FileManager.default.removeItem(at: dir)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         var groups: [V2Group] = []
         var count = 0
@@ -363,8 +365,9 @@ final class BackupEngine {
         var files: [URL] = []
         func item(_ r: PHAssetResource, video: Bool, live: UInt32?) async throws -> BackupItem {
             // the original's extension kept: AVFoundation opens a movie by its extension (Gate 2: -11828 without one)
+            let named = (r.originalFilename as NSString).pathExtension
             let file = dir.appendingPathComponent(UUID().uuidString)
-                .appendingPathExtension((r.originalFilename as NSString).pathExtension)
+                .appendingPathExtension(named.isEmpty ? UTType(r.uniformTypeIdentifier)?.preferredFilenameExtension ?? "" : named)
             files.append(file)
             try await Self.write(r, to: file, network: allowNetwork)
             let pictures = video ? try await ImageEngine.pictures(videoAt: file) : try ImageEngine.pictures(photoAt: file)
