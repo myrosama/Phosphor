@@ -362,7 +362,9 @@ final class BackupEngine {
         let created = ISO8601DateFormatter().string(from: a.creationDate ?? Date())
         var files: [URL] = []
         func item(_ r: PHAssetResource, video: Bool, live: UInt32?) async throws -> BackupItem {
+            // the original's extension kept: AVFoundation opens a movie by its extension (Gate 2: -11828 without one)
             let file = dir.appendingPathComponent(UUID().uuidString)
+                .appendingPathExtension((r.originalFilename as NSString).pathExtension)
             files.append(file)
             try await Self.write(r, to: file, network: allowNetwork)
             let pictures = video ? try await ImageEngine.pictures(videoAt: file) : try ImageEngine.pictures(photoAt: file)
