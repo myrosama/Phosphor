@@ -30,7 +30,7 @@ enum CoreBridge {
         do {
             let s = try await core.signIn(address: server, email: email, password: password)
             save(s)
-            adopt(s); sessionInCore = true
+            adopt(s); sessionInCore = true; warm()
             return s.name
         } catch { throw CoreFailure(message: message(error)) }
     }
@@ -45,8 +45,14 @@ enum CoreBridge {
         guard UserDefaults.standard.bool(forKey: installKey) else { save(nil); try? core.signOut(); return false }
         // a session the core refuses is dropped, and with it whatever the core kept for it (the library index)
         do { try core.restore(session: s) } catch { save(nil); try? core.signOut(); return false }
-        adopt(s); sessionInCore = true
+        adopt(s); sessionInCore = true; warm()
         return true
+    }
+
+    /// Starts what the first pictures need (settings, the packs, a connection to Telegram) before the grid asks:
+    /// its tiles then wait on this instead of starting it (the first tile of a launch was ~1.1 s).
+    private static func warm() {
+        Task.detached(priority: .userInitiated) { await core?.warm() }
     }
 
     static func signOut() {

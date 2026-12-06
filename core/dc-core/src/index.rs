@@ -876,6 +876,12 @@ impl Index {
             .collect())
     }
 
+    pub fn has_packs(&self) -> Result<bool, CoreError> {
+        self.conn()
+            .query_row("SELECT EXISTS(SELECT 1 FROM packs)", [], |r| r.get(0))
+            .map_err(failed)
+    }
+
     /// The pack rows whose ids are not in `known`: one scan of the ids, then
     /// only those rows' JSON, so a thumbnail with no record never re-reads every
     /// row (Gate 3). `None` for a row that does not parse.

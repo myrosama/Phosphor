@@ -284,6 +284,12 @@ impl Core {
         Ok(())
     }
 
+    /// Readies what the first pictures of a launch need (settings, packs, a connection to Telegram); call it
+    /// as soon as a session is restored or signed in. Best effort.
+    pub async fn warm(&self) {
+        self.inner.warm().await;
+    }
+
     /// Whether this account's worker takes v2 uploads; the app backs up in v1 otherwise.
     pub async fn v2_uploads(&self) -> bool {
         self.inner.v2_uploads().await

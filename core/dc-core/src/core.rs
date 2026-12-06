@@ -769,8 +769,9 @@ impl Core {
         };
         let scheduler = cell
             .get_or_try_init(|| async {
-                let telegram = self.telegram().await?;
-                let key = self.encryption().await?.key;
+                // two worker calls, at once: they are the first tile's wait (Gate 2 follow-up)
+                let (telegram, encryption) = tokio::try_join!(self.telegram(), self.encryption())?;
+                let key = encryption.key;
                 let (object_keys, headers) = {
                     let account = self.account.read().map_err(|_| poisoned())?;
                     let a = account.as_ref().ok_or(CoreError::SignedOut)?;
@@ -1090,21 +1091,70 @@ impl Core {
         Ok(Some(image(bytes)))
     }
 
-    /// Where a photo's thumbnail sits, from the index's pack rows. Packs not
-    /// opened yet this session are opened with the master under one lock, so a
-    /// screen of tiles opens each once; a pack whose row or index does not open
-    /// is set aside, a failure to reach the master or the index is not. Records
-    /// opened under another master are dropped and opened again (Gate 3).
-    async fn pack_record(&self, asset_id: &str) -> Result<Option<PackedThumbnail>, CoreError> {
-        let (records, index) = {
-            let account = self.account.read().map_err(|_| poisoned())?;
-            let a = account.as_ref().ok_or(CoreError::SignedOut)?;
-            (a.packs.clone(), a.index.clone())
+    /// Readies what a launch's first pictures need, started as soon as a
+    /// session is restored: the grid asks for tiles a moment later and waits on
+    /// this work instead of starting it. The storage and encryption settings;
+    /// for a library with packs, its master, the packs' indexes and the newest
+    /// pack's file path, which also opens the connection to Telegram. Best effort.
+    pub async fn warm(&self) {
+        if self.scheduler().await.is_err() {
+            return;
+        }
+        let Ok(index) = self.index() else { return };
+        // a library without packs (all v1) needs no master
+        if !matches!(
+            self.handle.spawn_blocking(move || index.has_packs()).await,
+            Ok(Ok(true))
+        ) {
+            return;
+        }
+        let Ok(records) = self.pack_records() else {
+            return;
         };
+        let newest = {
+            let mut records = records.lock().await;
+            if let Err(e) = self.open_new_packs(&mut records).await {
+                log::warn!("warming the thumbnail packs: {e}");
+                return;
+            }
+            records.newest.as_ref().map(|(_, file_id)| file_id.clone())
+        };
+        if let (Some(file_id), Ok(telegram)) = (newest, self.telegram().await) {
+            let _ = self
+                .run(async move { telegram.get_file(&file_id).await })
+                .await;
+        }
+    }
+
+    /// Where a photo's thumbnail sits, from the index's pack rows; a photo in
+    /// no pack the phone knows is logged once a session.
+    async fn pack_record(&self, asset_id: &str) -> Result<Option<PackedThumbnail>, CoreError> {
+        let records = self.pack_records()?;
         let mut records = records.lock().await;
         if let Some(record) = records.thumbnails.get(asset_id) {
             return Ok(Some(record.clone()));
         }
+        if !self.open_new_packs(&mut records).await? && !records.warned {
+            records.warned = true;
+            log::warn!(
+                "a v2 photo's thumbnail is in no pack the phone knows: its preview stands in"
+            );
+        }
+        Ok(records.thumbnails.get(asset_id).cloned())
+    }
+
+    fn pack_records(&self) -> Result<Arc<tokio::sync::Mutex<PackRecords>>, CoreError> {
+        let account = self.account.read().map_err(|_| poisoned())?;
+        Ok(account.as_ref().ok_or(CoreError::SignedOut)?.packs.clone())
+    }
+
+    /// Opens the pack rows not opened yet this session, under the caller's
+    /// lock, so a screen of tiles opens each once; false when there were none.
+    /// A pack whose row or index does not open is set aside, a failure to reach
+    /// the master or the index is not. Records opened under another master are
+    /// dropped and opened again (Gate 3).
+    async fn open_new_packs(&self, records: &mut PackRecords) -> Result<bool, CoreError> {
+        let index = self.index()?;
         let master = self.master().await?;
         if records.master_id.as_deref() != Some(master.id().as_str()) {
             *records = PackRecords {
@@ -1119,13 +1169,18 @@ impl Core {
             .await
             .map_err(|_| CoreError::Internal("the index read stopped".to_owned()))??;
         if rows.is_empty() {
-            if !records.warned {
-                records.warned = true;
-                log::warn!(
-                    "a v2 photo's thumbnail is in no pack the phone knows: its preview stands in"
-                );
+            return Ok(false);
+        }
+        // the newest pack holds the newest photos, the first on screen (`warm`)
+        for pack in rows.iter().filter_map(|(_, row)| row.as_ref()) {
+            if let Some(message_id) = pack.message_id
+                && records
+                    .newest
+                    .as_ref()
+                    .is_none_or(|(newest, _)| message_id > *newest)
+            {
+                records.newest = Some((message_id, pack.file_id.as_str().into()));
             }
-            return Ok(None);
         }
         // up to 4,096 records a pack, a thousand packs on a first screen: off the async threads
         let opened = self
@@ -1148,7 +1203,7 @@ impl Core {
             }
             records.opened.insert(id);
         }
-        Ok(records.thumbnails.get(asset_id).cloned())
+        Ok(true)
     }
 
     /// A pack gone or damaged: its record for this photo is not tried again this session.
@@ -1868,6 +1923,8 @@ struct PackRecords {
     thumbnails: HashMap<String, PackedThumbnail>,
     /// A photo with no record was logged once this session.
     warned: bool,
+    /// The newest pack's message id and file: its path is fetched at launch (`warm`).
+    newest: Option<(f64, Arc<str>)>,
 }
 
 #[derive(Clone)]
@@ -2886,6 +2943,10 @@ pub(crate) mod tests {
             1,
             "the pack row was kept"
         );
+        // a launch's warm-up opens the pack ahead of the first tile
+        core.warm().await;
+        let records = core.pack_records().unwrap();
+        assert!(records.lock().await.thumbnails.contains_key("a1"));
         for _ in 0..2 {
             let thumb = core
                 .image("a1", Rendition::Thumbnail, Class::Visible)

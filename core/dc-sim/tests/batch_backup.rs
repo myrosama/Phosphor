@@ -455,6 +455,7 @@ async fn a_batch_called_from_outside_any_runtime_works() {
     // a plain thread, as UniFFI's callers are: no runtime entered
     std::thread::spawn(move || {
         assert!(tokio::runtime::Handle::try_current().is_err());
+        block_on(c.warm()); // a launch's warm-up, called the same way
         let _ = tx.send(block_on(c.backup_batch(items, None)));
     });
     assert_eq!(rx.await.unwrap().unwrap().created.len(), 2);
