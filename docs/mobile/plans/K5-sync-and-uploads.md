@@ -830,5 +830,6 @@ side as given:
 
 2,560 px is about 53% larger for about 8% more encoding time. For ~10k
 photos: ~7.3 GB of previews at 2,048 px against ~11.1 GB at 2,560 px, and
-each first open reads ~384 KB more. Decision: the operator's (D44).
+each first open reads ~384 KB more. **Decided by the operator: 2,048 px**
+(SPEC D44), the value the build already uses.
 

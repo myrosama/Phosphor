@@ -18,7 +18,8 @@ enum ImageEngine {
 
     enum Failure: Error { case unreadable }
 
-    /// D44: the preview's longest side, 2,048 px until the measurement on the phone decides between 2,048 and 2,560.
+    /// D44: the preview's longest side, decided 2026-12-06 from the phone's measurement (727 KB mean, against 1,111 KB at
+    /// 2,560 px; zooming loads the original).
     static let previewSide = 2048
     static let thumbnailSide = 360
     static let microSide = 64
