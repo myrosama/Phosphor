@@ -431,3 +431,50 @@ async fn copies_older_than_48_hours_never_hold_up_a_batch() {
         "Telegram refused the old copies"
     );
 }
+
+/// The app's FFI calls are polled by UniFFI on the app's own threads, never inside a tokio runtime: a batch
+/// must do all its network work on the core's runtime (Gate 3: a direct send panicked "no reactor running").
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_called_from_outside_any_runtime_works() {
+    let mut rng = Rng::new(11);
+    let fake = Fake::start(
+        11,
+        Faults {
+            encrypted: true,
+            ..Faults::default()
+        },
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let core = std::sync::Arc::new(started(dir.path(), &fake).await);
+    let items: Vec<BatchItem> = (0..2)
+        .map(|n| item(dir.path(), &mut rng, n, false).0)
+        .collect();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let c = core.clone();
+    // a plain thread, as UniFFI's callers are: no runtime entered
+    std::thread::spawn(move || {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let _ = tx.send(block_on(c.backup_batch(items, None)));
+    });
+    assert_eq!(rx.await.unwrap().unwrap().created.len(), 2);
+}
+
+/// The smallest executor: polls on this thread, parks until woken.
+fn block_on<F: std::future::Future>(f: F) -> F::Output {
+    struct Unpark(std::thread::Thread);
+    impl std::task::Wake for Unpark {
+        fn wake(self: std::sync::Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = std::sync::Arc::new(Unpark(std::thread::current())).into();
+    let mut cx = std::task::Context::from_waker(&waker);
+    let mut f = std::pin::pin!(f);
+    loop {
+        if let std::task::Poll::Ready(v) = f.as_mut().poll(&mut cx) {
+            return v;
+        }
+        std::thread::park();
+    }
+}
