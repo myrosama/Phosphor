@@ -110,6 +110,8 @@ struct Account {
     master: Arc<tokio::sync::Mutex<MasterState>>,
     /// v2 photos' keys, opened as they are read; dropped when a photo goes (D36).
     object_keys: Arc<Mutex<HashMap<String, Arc<ObjectKey>>>>,
+    /// Where v2 photos' thumbnails sit in packs (K5b), from the index's pack rows opened this session.
+    packs: Arc<tokio::sync::Mutex<PackRecords>>,
     /// v2 parts' headers by file id, so a range costs one request, not two.
     headers: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     /// v2 videos whose start and `moov` were already fetched ahead.
@@ -367,6 +369,7 @@ impl Core {
             }),
             master: Arc::default(),
             object_keys: Arc::default(),
+            packs: Arc::default(),
             headers: Arc::default(),
             warmed: Arc::default(),
             capabilities: Arc::default(),
@@ -571,6 +574,8 @@ impl Core {
             if m.is_v2() {
                 self.media
                     .remove(&v2_cache_name(&session, asset_id, &m.preview_id));
+                self.media
+                    .remove(&v2_cache_name(&session, asset_id, PACKED_THUMBNAIL));
             }
             for rendition in [Rendition::Thumbnail, Rendition::Preview] {
                 if let Ok((_, file_id, stored, true)) = image_file(&m, rendition) {
@@ -770,6 +775,12 @@ impl Core {
                     let (telegram, key) = (telegram.clone(), key.clone());
                     let (object_keys, headers) = (object_keys.clone(), headers.clone());
                     Box::pin(async move {
+                        if let Some((file_id, size, start, end)) = reader::parse_pack_job(&job) {
+                            return telegram
+                                .download_range(file_id, start, end - 1, size)
+                                .await
+                                .map(Bytes::from);
+                        }
                         if let Some(read) = reader::V2Read::parse(&job) {
                             return read_v2(&telegram, &object_keys, &headers, read).await;
                         }
@@ -911,7 +922,9 @@ impl Core {
         let generation = self.media.generation();
         let manifest = self.manifest(asset_id, class <= Class::Visible).await?;
         if manifest.is_v2() {
-            return self.image_v2(asset_id, &manifest, class, generation).await;
+            return self
+                .image_v2(asset_id, &manifest, rendition, class, generation)
+                .await;
         }
         let (selection, file_id, stored, keep) = image_file(&manifest, rendition)?;
         // this read fetches its own path: the paths fetched ahead skip it
@@ -950,15 +963,35 @@ impl Core {
         })
     }
 
-    /// A v2 photo's picture (K4.3). Until packs exist (K5) its thumbnail is its
-    /// preview, as v1 does for a photo without one.
+    /// A v2 photo's picture (K4.3). Its thumbnail comes from its pack (K5b);
+    /// without one the preview stands in, as v1 does for a photo without one.
     async fn image_v2(
         &self,
         asset_id: &str,
         manifest: &AssetManifest,
+        rendition: Rendition,
         class: Class,
         generation: u64,
     ) -> Result<Image, CoreError> {
+        if rendition == Rendition::Thumbnail {
+            match self
+                .packed_thumbnail(asset_id, manifest, class, generation)
+                .await
+            {
+                Ok(Some(image)) => return Ok(image),
+                Ok(None) => {}
+                // the preview would meet the same failure
+                Err(
+                    e @ (CoreError::Network(_)
+                    | CoreError::RateLimited { .. }
+                    | CoreError::SignedOut),
+                ) => {
+                    return Err(e);
+                }
+                // never silent: a pack path that keeps failing would cost a preview per tile (Gate 2)
+                Err(e) => log::warn!("a v2 thumbnail falls back to its preview: {e}"),
+            }
+        }
         let len = manifest
             .preview_size
             .filter(|_| !manifest.preview_id.is_empty())
@@ -995,6 +1028,116 @@ impl Core {
                 .await;
         }
         Ok(image(bytes))
+    }
+
+    /// A v2 photo's thumbnail from its pack: one ranged read of the pack file,
+    /// opened with the photo's key, kept on disk. `None` when no pack the phone
+    /// knows holds it.
+    async fn packed_thumbnail(
+        &self,
+        asset_id: &str,
+        manifest: &AssetManifest,
+        class: Class,
+        generation: u64,
+    ) -> Result<Option<Image>, CoreError> {
+        let name = v2_cache_name(self.worker()?.session(), asset_id, PACKED_THUMBNAIL);
+        let image = |bytes| Image {
+            bytes,
+            mime: "image/jpeg".to_owned(),
+        };
+        let (media, cached) = (self.media.clone(), name.clone());
+        if let Ok(Some(bytes)) = self.handle.spawn_blocking(move || media.get(&cached)).await {
+            return Ok(Some(image(bytes)));
+        }
+        let Some(record) = self.pack_record(asset_id).await? else {
+            return Ok(None);
+        };
+        self.object_key(asset_id, manifest).await?;
+        let key = {
+            let account = self.account.read().map_err(|_| poisoned())?;
+            let a = account.as_ref().ok_or(CoreError::SignedOut)?;
+            lock(&a.object_keys).get(asset_id).cloned()
+        }
+        .ok_or_else(|| CoreError::Internal("a v2 read without its key".to_owned()))?;
+        let job = reader::pack_job(&record.file_id, record.size, &record.entry.range());
+        let sealed = self.scheduler().await?.read(job, class).wait().await?;
+        let entry = record.entry;
+        let bytes = self
+            .handle
+            .spawn_blocking(move || crate::pack::open_record(&key, &entry, sealed.to_vec()))
+            .await
+            .map_err(|_| CoreError::Internal("decryption stopped".to_owned()))?
+            .map(Bytes::from)
+            .map_err(|e| CoreError::Corrupt(format!("a thumbnail pack: {e}")))?;
+        if bytes.len() <= MAX_KEPT {
+            let (media, kept) = (self.media.clone(), bytes.clone());
+            let _ = self
+                .handle
+                .spawn_blocking(move || media.put(&name, &kept, generation))
+                .await;
+        }
+        Ok(Some(image(bytes)))
+    }
+
+    /// Where a photo's thumbnail sits, from the index's pack rows. Packs not
+    /// opened yet this session are opened with the master under one lock, so a
+    /// screen of tiles opens each once; a pack whose index does not open is
+    /// set aside, a failure to reach the master or the index is not.
+    async fn pack_record(&self, asset_id: &str) -> Result<Option<PackedThumbnail>, CoreError> {
+        let (records, index) = {
+            let account = self.account.read().map_err(|_| poisoned())?;
+            let a = account.as_ref().ok_or(CoreError::SignedOut)?;
+            (a.packs.clone(), a.index.clone())
+        };
+        let mut records = records.lock().await;
+        if let Some(record) = records.thumbnails.get(asset_id) {
+            return Ok(Some(record.clone()));
+        }
+        let rows = self
+            .handle
+            .spawn_blocking(move || index.packs())
+            .await
+            .map_err(|_| CoreError::Internal("the index read stopped".to_owned()))??;
+        let new: Vec<_> = rows
+            .into_iter()
+            .filter(|p| {
+                !records.opened.contains(&p.id) && (p.state == "live" || p.state.is_empty())
+            })
+            .collect();
+        if new.is_empty() {
+            return Ok(None);
+        }
+        let master = self.master().await?;
+        for pack in new {
+            let entries = match (
+                pack_size(pack.size),
+                crate::pack::open_entries(&master, &pack.id, &pack.entries),
+            ) {
+                (Some(size), Ok(entries)) => entries.into_iter().map(|e| (size, e)).collect(),
+                (None, _) => {
+                    log::warn!("a thumbnail pack without its size is set aside");
+                    Vec::new()
+                }
+                (_, Err(e)) => {
+                    log::warn!("a thumbnail pack whose index does not open is set aside: {e}");
+                    Vec::new()
+                }
+            };
+            for (size, entry) in entries {
+                if entry.role == crate::v2::Role::Thumbnail {
+                    let record = PackedThumbnail {
+                        file_id: pack.file_id.clone(),
+                        size,
+                        entry,
+                    };
+                    records
+                        .thumbnails
+                        .insert(record.entry.object_id.clone(), record);
+                }
+            }
+            records.opened.insert(pack.id);
+        }
+        Ok(records.thumbnails.get(asset_id).cloned())
     }
 
     /// A v2 video's first chunk and the chunks holding its `moov` box, asked
@@ -1696,6 +1839,32 @@ fn account_tag(session: &Session) -> [u8; 8] {
 /// Where a v2 picture is kept on disk: its own namespace beside v1's.
 /// Named by the photo too: a manifest for another photo naming the same file
 /// never gets this one's picture without its own key (Gate 3).
+/// The thumbnail packs opened this session, and where each photo's thumbnail sits.
+#[derive(Default)]
+struct PackRecords {
+    opened: std::collections::HashSet<String>,
+    thumbnails: HashMap<String, PackedThumbnail>,
+}
+
+#[derive(Clone)]
+struct PackedThumbnail {
+    file_id: String,
+    /// The pack file's stored size: a ranged read must name it (`download_range`).
+    size: u64,
+    entry: crate::pack::Entry,
+}
+
+/// A v2 photo's thumbnail from its pack, kept on disk under one name whatever
+/// pack holds it (a repack moves the record, never changes the picture).
+const PACKED_THUMBNAIL: &str = "pack-thumbnail";
+
+/// A pack's stored size from the feed: a whole number of bytes, at most 4 GiB.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // bounded just above
+fn pack_size(size: Option<f64>) -> Option<u64> {
+    size.filter(|s| s.fract() == 0.0 && (1.0..=f64::from(u32::MAX)).contains(s))
+        .map(|s| s as u64)
+}
+
 fn v2_cache_name(session: &Session, asset_id: &str, file_id: &str) -> String {
     format!(
         "{}\n{}\nv2:{asset_id}:{file_id}",
@@ -2613,18 +2782,71 @@ pub(crate) mod tests {
                 "downloaded once, then from disk"
             );
         }
-        // its thumbnail is its preview until packs exist (K5)
+        // no pack holds its thumbnail yet: the preview stands in, as for a v1 photo without one
         let thumb = core
             .image("a1", Rendition::Thumbnail, Class::Visible)
             .await
             .unwrap();
         assert_eq!(&thumb.bytes[..], &jpeg[..]);
+        // once the feed brings its pack (K5b) the thumbnail is the pack's record: one ranged read, then from disk
+        let small = b"\xff\xd8 a 360 px thumbnail".to_vec();
+        let pack_id = "6f1c2b9e-0d3a-4c5e-8f7a-1b2c3d4e5f60";
+        let packed = crate::pack::seal(
+            &master,
+            pack_id,
+            &[crate::pack::Record {
+                object_id: "a1",
+                role: crate::v2::Role::Thumbnail,
+                key: &key,
+                plaintext: &small,
+            }],
+        )
+        .unwrap();
+        mount_file(&server, "pk_file", packed.bytes.clone(), 1, Duration::ZERO).await;
+        let page = crate::worker::ChangesPage {
+            packs: vec![crate::worker::ChangedPack {
+                id: pack_id.to_owned(),
+                file_id: "pk_file".to_owned(),
+                message_id: Some(7.0),
+                size: Some(f64::from(u32::try_from(packed.bytes.len()).unwrap())),
+                entries: packed.entries.clone(),
+                state: "live".to_owned(),
+                version: Some(0.0),
+            }],
+            ..Default::default()
+        };
+        core.index().unwrap().apply_changes(&page).unwrap();
+        assert_eq!(
+            core.index().unwrap().packs().unwrap().len(),
+            1,
+            "the pack row was kept"
+        );
+        for _ in 0..2 {
+            let thumb = core
+                .image("a1", Rendition::Thumbnail, Class::Visible)
+                .await
+                .unwrap();
+            assert_eq!(
+                &thumb.bytes[..],
+                &small[..],
+                "the pack's record, downloaded once"
+            );
+        }
         // a v2 photo plays from the core; deleting it leaves nothing readable on the phone (D36)
         assert!(core.video_from_core("a1"));
         let session = core.worker().unwrap().session().clone();
         assert!(core.media.contains(&v2_cache_name(&session, "a1", "pv")));
+        assert!(
+            core.media
+                .contains(&v2_cache_name(&session, "a1", PACKED_THUMBNAIL))
+        );
         core.asset_removed("a1").unwrap();
         assert!(!core.media.contains(&v2_cache_name(&session, "a1", "pv")));
+        assert!(
+            !core
+                .media
+                .contains(&v2_cache_name(&session, "a1", PACKED_THUMBNAIL))
+        );
         let keys = core
             .account
             .read()

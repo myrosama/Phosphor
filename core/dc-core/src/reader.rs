@@ -170,6 +170,21 @@ pub(crate) fn job_key(file_id: &str, stored: Stored) -> String {
     format!("{how}{file_id}")
 }
 
+/// A ranged read of a thumbnail pack (K5b): a record's sealed bytes, `start..end`
+/// of a stored file of `size` bytes; the caller opens them with the photo's key.
+pub(crate) fn pack_job(file_id: &str, size: u64, range: &std::ops::Range<u64>) -> String {
+    format!("pack:{file_id}:{size}:{}:{}", range.start, range.end)
+}
+
+pub(crate) fn parse_pack_job(key: &str) -> Option<(&str, u64, u64, u64)> {
+    let mut f = key.strip_prefix("pack:")?.split(':');
+    let file_id = f.next().filter(|id| !id.is_empty())?;
+    let size = f.next()?.parse().ok()?;
+    let start = f.next()?.parse().ok()?;
+    let end = f.next()?.parse().ok()?;
+    (f.next().is_none() && start < end).then_some((file_id, size, start, end))
+}
+
 pub(crate) fn parse_job_key(key: &str) -> Option<(&str, Stored)> {
     match key.split_at_checked(2)? {
         ("p:", id) => Some((id, Stored::Plain)),
@@ -756,5 +771,20 @@ mod tests {
         assert_eq!(lens, [Some(19 * MIB), Some(19 * MIB), Some(2 * MIB)]);
         let s = select(&manifest(json!({"thumbId": "t"})), Rendition::Thumbnail).unwrap();
         assert_eq!(s.part_len(0), None, "a thumbnail's length is not known");
+    }
+
+    #[test]
+    fn a_pack_job_says_exactly_one_range() {
+        let job = pack_job("BQAC-x_1", 77_900, &(120..4_216));
+        assert_eq!(parse_pack_job(&job), Some(("BQAC-x_1", 77_900, 120, 4_216)));
+        for bad in [
+            "pack::1:0:2",
+            "pack:f:1:5:5",
+            "pack:f:1:0:2:9",
+            "pack:f:x:0:2",
+            "v2:f:1:0:2",
+        ] {
+            assert_eq!(parse_pack_job(bad), None, "{bad}");
+        }
     }
 }
