@@ -876,6 +876,34 @@ impl Index {
             .collect())
     }
 
+    /// The pack rows whose ids are not in `known`: one scan of the ids, then
+    /// only those rows' JSON, so a thumbnail with no record never re-reads every
+    /// row (Gate 3). `None` for a row that does not parse.
+    pub fn packs_not_in(
+        &self,
+        known: &std::collections::HashSet<String>,
+    ) -> Result<Vec<(String, Option<crate::worker::ChangedPack>)>, CoreError> {
+        let conn = self.conn();
+        let mut ids = conn.prepare("SELECT id FROM packs").map_err(failed)?;
+        let new: Vec<String> = ids
+            .query_map([], |r| r.get(0))
+            .map_err(failed)?
+            .collect::<Result<Vec<String>, _>>()
+            .map_err(failed)?
+            .into_iter()
+            .filter(|id| !known.contains(id))
+            .collect();
+        let mut one = conn
+            .prepare("SELECT json FROM packs WHERE id = ?1")
+            .map_err(failed)?;
+        new.into_iter()
+            .map(|id| {
+                let json: String = one.query_row([&id], |r| r.get(0)).map_err(failed)?;
+                Ok((id, serde_json::from_str(&json).ok()))
+            })
+            .collect()
+    }
+
     pub fn set_manifest(&self, id: &str, json: &str, fetched_at: u64) -> Result<(), CoreError> {
         put_manifest(&self.conn(), id, json, fetched_at)
     }
