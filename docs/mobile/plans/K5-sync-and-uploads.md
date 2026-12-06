@@ -783,3 +783,36 @@ switch, the temp-file extension, the plain-thread test). No HIGH.
 **Checked:** `cargo test --workspace` and clippy pass; the app's 22 unit tests
 pass; on the Simulator, cold thumbnails still come from packs (17 KB).
 
+## The first tile of a launch (2026-12-06, operator: "do the faster first tile")
+
+**Where the time went** (Simulator, temporary timing lines in the core, a
+normal launch with an empty picture cache; the first tile ~1.1 s):
+- **The Telegram client's start, 454 ms:** one worker call (`telegram_config`),
+  including the first connection to the worker.
+- **The encryption settings, 189 ms:** a second worker call, made after the
+  first.
+- **Key derivation 8 ms, the master 2 ms:** both kept on the device already.
+- **The remaining ~450 ms:** the first Telegram request (path, download, and
+  the connection's handshake).
+
+It was not packs: a v1 tile opened first was just as slow; packs only added
+~150 ms to the first tile of each pack (its file path). One launch right
+after an install took 7.6–7.8 s (not followed up).
+
+**Built** (`a321b87`):
+- `Core::warm()`, called by the app as soon as a session is restored or
+  signed in: the scheduler (both worker calls), then, for a library with
+  packs, the master, the packs' indexes, and the newest pack's file path,
+  which also opens the connection to Telegram.
+- The scheduler's two worker calls now run at once.
+
+**Measured after** (4 launches): a tile from the newest pack 280 → 143–156 ms;
+the first tile of a launch 1.04–1.16 → 0.85–1.05 s. The grid asks almost as
+soon as the warm-up starts, so it still waits for the two worker calls.
+
+**What would remove the rest** (not built, the operator's call): keep the
+Telegram settings (the bot token) and the v1 library key on the device between
+launches, in the Keychain beside the kept master, and check them against the
+worker in the background. The first tile would then need only Telegram, about
+0.3–0.45 s.
+
