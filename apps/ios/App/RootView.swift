@@ -52,6 +52,9 @@ struct RootView: View {
             BackupEngine.shared.runIfDue()
             OfflineSync.shared.timeline = timeline
             OfflineSync.shared.kick()
+            // D44 on the phone without a tap: `devicectl device process launch … -- -d44.measure YES` (a launch argument,
+            // never set by a normal launch); the result goes to the performance log
+            if UserDefaults.standard.bool(forKey: "d44.measure") { Task { PerfLog.mark(await ImageEngine.measurePreviews()) } }
             #if DEBUG
             if ProcessInfo.processInfo.environment["FOTOS_BACKUP_NOW"] != nil { BackupEngine.shared.start() }
             if let d = ProcessInfo.processInfo.environment["FOTOS_BACKUP_DEMO"] { BackupEngine.shared.demo(d) }
