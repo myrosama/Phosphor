@@ -330,6 +330,8 @@ final class BackupEngine {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         var groups: [V2Group] = []
         var count = 0
+        var filling = Date()   // when this batch began: its iCloud downloads and pictures (D42's measurements)
+        _ = Connectivity.shared   // its Wi-Fi monitor reports while the first batch is prepared (`sendV2` asks it)
         for a in list {
             if Task.isCancelled || paused { break }
             let name = PHAssetResource.assetResources(for: a).first?.originalFilename ?? ""
@@ -337,8 +339,8 @@ final class BackupEngine {
             do {
                 let group = try await prepareV2(a, name: name, in: dir)
                 if count + group.items.count > 10 {
-                    let go = await sendV2(groups)
-                    groups = []; count = 0
+                    let go = await sendV2(groups, preparing: Date().timeIntervalSince(filling))
+                    groups = []; count = 0; filling = Date()
                     if !go {
                         for f in group.files { try? FileManager.default.removeItem(at: f) }
                         break
@@ -350,7 +352,7 @@ final class BackupEngine {
                 problems.append("\(name): \(error.localizedDescription)")
             }
         }
-        if !groups.isEmpty { _ = await sendV2(groups) }
+        if !groups.isEmpty { _ = await sendV2(groups, preparing: Date().timeIntervalSince(filling)) }
         for g in groups { for f in g.files { try? FileManager.default.removeItem(at: f) } }
     }
 
@@ -403,8 +405,9 @@ final class BackupEngine {
         return V2Group(lid: a.localIdentifier, name: name, hidden: a.isHidden, items: items, files: files)
     }
 
-    /// One batch through the core; false = stop the run (the daily cap).
-    private func sendV2(_ groups: [V2Group]) async -> Bool {
+    /// One batch through the core; false = stop the run (the daily cap, no Wi-Fi). One line per batch in the
+    /// performance log: sizes, times and results only, never a name (D42).
+    private func sendV2(_ groups: [V2Group], preparing: TimeInterval) async -> Bool {
         var items: [BackupItem] = []
         var last: [Int: Int] = [:]   // a photo's answer is its last item's (a Live Photo's still)
         for (g, group) in groups.enumerated() {
@@ -420,6 +423,13 @@ final class BackupEngine {
             for g in groups { uploading[g.lid] = nil; for f in g.files { try? FileManager.default.removeItem(at: f) } }
             LocalPending.shared.refresh()
         }
+        // "Nur im WLAN": the core's own connections can't be held to it, so a batch never starts on mobile data
+        if wifiOnly, !Connectivity.shared.onWiFi {
+            phase = .failed(String(localized: "Wartet auf WLAN"))
+            return false
+        }
+        let bytes = items.reduce(0) { $0 + ((try? FileManager.default.attributesOfItem(atPath: $1.path)[.size] as? Int) ?? 0) }
+        let sending = Date()
         var outcome: BackupOutcome?
         var lastError = ""
         for attempt in 0..<3 where !Task.isCancelled {
@@ -428,6 +438,10 @@ final class BackupEngine {
                 try? await Task.sleep(for: .seconds(2 << attempt))
             }
         }
+        let mb = Double(bytes) / 1_048_576, secs = Date().timeIntervalSince(sending)
+        PerfLog.mark(String(format: "v2 batch: %d items, %.1f MB; preparing %.0f s, sending %.0f s (%.1f MB/s); new %d, already there %d, failed %d%@",
+                            items.count, mb, preparing, secs, mb / max(secs, 0.1), outcome?.created.count ?? 0,
+                            outcome?.duplicates.count ?? 0, outcome?.failed.count ?? groups.count, outcome == nil ? " (batch error)" : ""))
         guard let outcome else {
             if Task.isCancelled { return false }
             failed += groups.count; finished += groups.count
