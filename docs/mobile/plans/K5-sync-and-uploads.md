@@ -883,3 +883,11 @@ yet): "Fotos sichern" and "Back up in the new format (v2)" on, then
 
   Neither is changed during D42 unless the operator asks, since the running
   build stays as it is.
+- **Batch 1 finished at ~08:04:** 10 items, 2,494.2 MB, preparing 1 s, sending 1,270 s (2.0 MB/s), 10 new,
+  0 already there, 0 failed.
+- **Batch 2 was slower to prepare:** sampled at 08:08–08:09 (sizes only), the batch folder grew from 8 to 11
+  files of 2–12 MB in about a minute, so roughly one photo every 20–30 s. A preview and thumbnail took
+  ~0.2 s per photo in D44, so this points at iCloud downloads of originals (to confirm with the operator:
+  "Optimize iPhone Storage"). Overlapping preparing with sending is proposed for K8 Phase C.
+- **The Simulator, signed in to the same account,** showed the cloud items growing (12 → 49 incl. 12 of its
+  own phone photos, 08:00–08:17), with thumbnails read from the packs.
