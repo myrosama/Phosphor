@@ -8,6 +8,7 @@ struct SettingsScreen: View {
     @State private var engine = BackupEngine.shared
     @State private var confirmSignOut = false
     @State private var showBackup = false
+    @AppStorage(CoreMediaLibrary.originalsOnMobileData) private var originalsOnMobile = false
 
     var body: some View {
         @Bindable var app = app
@@ -38,6 +39,12 @@ struct SettingsScreen: View {
                     Toggle(isOn: $engine.wifiOnly) { Label("Nur im WLAN", systemImage: "wifi") }
                     DailyLimit()
                 } header: { Text("Backup") }
+
+                Section {
+                    Toggle(isOn: $originalsOnMobile) { Label("Download originals on mobile data", systemImage: "antenna.radiowaves.left.and.right") }
+                } header: { Text("Viewing") } footer: {
+                    Text("On Wi-Fi a photo's original loads after a moment on it. On mobile data only when you zoom in, unless this is on.")
+                }
 
                 Section {
                     Picker(selection: $app.theme) {

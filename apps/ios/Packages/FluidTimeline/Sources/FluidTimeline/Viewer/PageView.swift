@@ -7,6 +7,8 @@ final class PageView: UIView {
     let scrollView = UIScrollView()
     let playButton = Glass.button(symbol: "play.fill", label: localized("Play"))
     private(set) var index = -1
+    /// The item shown: a page keeps it when the library inserts items before it (`move(to:)`).
+    private(set) var itemID: String?
     private(set) var aspect: CGFloat = 1
     private var isVideo = false
     var onZoom: (() -> Void)?
@@ -14,6 +16,7 @@ final class PageView: UIView {
     private let imageView = UIImageView()
     private var request: (any MediaRequest)?
     private var detailRequest: (any MediaRequest)?
+    private var dwellRequest: (any MediaRequest)?
     private var imagePixels = 0
     private weak var library: (any MediaLibrary)?
 
@@ -45,6 +48,7 @@ final class PageView: UIView {
 
     func configure(index: Int, item: MediaItem, placeholder: CGImage?, library: any MediaLibrary, maxPixels: Int) {
         self.index = index
+        itemID = item.id
         self.library = library
         aspect = item.aspectRatio
         imagePixels = 0
@@ -57,8 +61,11 @@ final class PageView: UIView {
         request?.cancel()
         detailRequest?.cancel()
         detailRequest = nil
+        dwellRequest?.cancel()
+        dwellRequest = nil
+        let id = item.id
         request = library.requestImage(at: index, kind: .full(maxPixels: maxPixels)) { [weak self] image, _ in
-            guard let self, self.index == index else { return }
+            guard let self, itemID == id else { return }
             show(image)
         }
         setNeedsLayout()
@@ -75,12 +82,18 @@ final class PageView: UIView {
 
     func videoDetached() { playButton.isHidden = !isVideo }
 
+    /// The same item at a new place in the library (items were inserted or removed before it).
+    func move(to index: Int) { self.index = index }
+
     func prepareForReuse() {
         request?.cancel()
         detailRequest?.cancel()
+        dwellRequest?.cancel()
         request = nil
         detailRequest = nil
+        dwellRequest = nil
         index = -1
+        itemID = nil
         imageView.image = nil
     }
 
@@ -171,9 +184,19 @@ final class PageView: UIView {
 
     private func loadDetailIfNeeded() {
         guard detailRequest == nil, scrollView.zoomScale > 1.3, let library, index >= 0 else { return }
-        let index = index
-        detailRequest = library.requestImage(at: index, kind: .full(maxPixels: 4800)) { [weak self] image, _ in
-            guard let self, self.index == index else { return }
+        let id = itemID
+        detailRequest = library.requestImage(at: index, kind: .original(zoomed: true)) { [weak self] image, _ in
+            guard let self, itemID == id else { return }
+            show(image)
+        }
+    }
+
+    /// After a moment on the photo: the original, swapped in without a jump (it fills the same frame).
+    func loadOriginal() {
+        guard dwellRequest == nil, detailRequest == nil, let library, index >= 0 else { return }
+        let id = itemID
+        dwellRequest = library.requestImage(at: index, kind: .original(zoomed: false)) { [weak self] image, _ in
+            guard let self, itemID == id else { return }
             show(image)
         }
     }

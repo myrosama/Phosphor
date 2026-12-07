@@ -131,6 +131,11 @@ struct FluidGrid: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: PhotoGridController, context: Context) {
         controller.bars = UIEdgeInsets(top: insets.top, left: insets.leading, bottom: insets.bottom, right: insets.trailing)
     }
+
+    /// The grid goes (sign-out, a session that expired, Hidden locking again): its viewer goes with it.
+    static func dismantleUIViewController(_ controller: PhotoGridController, coordinator: ()) {
+        controller.closeViewer()
+    }
 }
 
 /// The grid and the viewer it opens. The viewer is presented over everything (the tab bar too) without UIKit's own
@@ -194,8 +199,9 @@ final class PhotoGridController: UIViewController {
 
     private func updateHeader() {
         guard let header else { return }
-        header.canZoomIn = timelineView.canZoomIn
-        header.canZoomOut = timelineView.canZoomOut
+        // every scroll frame lands here: write only changes, or SwiftUI redraws the header each frame
+        if header.canZoomIn != timelineView.canZoomIn { header.canZoomIn = timelineView.canZoomIn }
+        if header.canZoomOut != timelineView.canZoomOut { header.canZoomOut = timelineView.canZoomOut }
         let visible = timelineView.visibleItems
         let key = timelineView.isAtEnd ? "end-\(library.count)" : visible.map { "\($0)" } ?? ""
         guard key != subtitleKey else { return }
@@ -210,8 +216,7 @@ final class PhotoGridController: UIViewController {
 
     private static let range: DateIntervalFormatter = {
         let f = DateIntervalFormatter()
-        f.dateTemplate = "MMM d y"
-        f.timeZone = TimeZone(identifier: "UTC")   // dates are wall-clock times (`Asset.date`)
+        f.dateTemplate = "MMM d y"   // the items' dates are already in this phone's zone (`wallClockHere`)
         return f
     }()
 }
@@ -313,6 +318,13 @@ extension PhotoGridController: ViewerControllerDelegate {
         sheet.addAction(UIAlertAction(title: String(localized: "Abbrechen"), style: .cancel))
         sheet.popoverPresentationController?.sourceView = source ?? presenter.view
         presenter.present(sheet, animated: true)
+    }
+
+    func closeViewer() {
+        guard let viewer else { return }
+        self.viewer = nil
+        timelineView.setHiddenItem(nil)
+        viewer.dismiss(animated: false)
     }
 
     func viewerDidClose(_ viewer: ViewerController) {

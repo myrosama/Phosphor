@@ -80,6 +80,8 @@ final class AppModel {
     /// Abmelden (Konto-Menü, oder „Server nicht erreichbar“ in der Mediathek → anderen Server wählen)
     func signOut(_ timeline: TimelineStore) {
         CoreBridge.signOut(); ImmichClient.shared.logout(); timeline.clearCache(); LocalCopy.reset()
+        // nothing of this account's screens carries into the next sign-in (a search for a place, a selection)
+        searchText = ""; tab = .library; lastTab = .library; endSelection(); LocalPending.shared.clear()
         // alles vom Konto vom Gerät löschen: Offline-Vorschauen, Bild-Speicher (GitHub-Issue #8)
         OfflineSync.shared.stop(); OfflineStore.shared.clear(); ImageCache.shared.purge()
         // Liste heikler Fotos (IDs) des Kontos

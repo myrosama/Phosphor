@@ -59,7 +59,11 @@ public final class TimelineView: UIView {
 
     /// Taps select (the delegate decides) and a sideways drag selects a run of photos; vertical drags still scroll.
     public var isSelecting = false {
-        didSet { if isSelecting != oldValue { reloadSelection() } }
+        didSet {
+            guard isSelecting != oldValue else { return }
+            selectPan.isEnabled = isSelecting
+            reloadSelection()
+        }
     }
     private lazy var driver = DisplayLinkDriver { [weak self] in self?.tick($0) }
 
@@ -113,6 +117,8 @@ public final class TimelineView: UIView {
         tap.delegate = self
         scrollView.addGestureRecognizer(tap)
         selectPan.addTarget(self, action: #selector(handleSelectPan))
+        selectPan.maximumNumberOfTouches = 1
+        selectPan.isEnabled = false   // only while selecting: otherwise scrolling never waits on it
         selectPan.delegate = self
         scrollView.addGestureRecognizer(selectPan)
         // scrolling waits for the select drag to decline (at once, unless selecting and moving sideways)
@@ -127,16 +133,24 @@ public final class TimelineView: UIView {
         old?.onChange = nil
         library?.onChange = { [weak self] in
             guard let self else { return }
-            reloadData()
-            layoutIfNeeded()
-            delegate?.timelineViewDidReload(self)
-            // the tiles VoiceOver (and UI tests) know about are rebuilt only when told
-            UIAccessibility.post(notification: .layoutChanged, argument: nil)
+            // never under the fingers or mid-settle (it would reset the zoom): once the grid is at rest
+            guard engine.phase == .resting else { pendingReload = true; return }
+            libraryDidChange()
         }
         store.removeAll()
         hasPositioned = false
         preparedCenter = nil
         reloadData()
+    }
+
+    private var pendingReload = false
+
+    private func libraryDidChange() {
+        reloadData()
+        layoutIfNeeded()
+        delegate?.timelineViewDidReload(self)
+        // the tiles VoiceOver (and UI tests) know about are rebuilt only when told
+        UIAccessibility.post(notification: .layoutChanged, argument: nil)
     }
 
     /// Reads the library again, staying where we are if possible.
@@ -396,7 +410,10 @@ public final class TimelineView: UIView {
             UIAccessibility.post(notification: .layoutChanged, argument: nil)
         }
         refresh()
-        if engine.phase == .resting { driver.stop() }
+        if engine.phase == .resting {
+            driver.stop()
+            if pendingReload { pendingReload = false; libraryDidChange() }
+        }
     }
 
     private func fadeOutBackdrop(_ renderer: GridRenderer) {

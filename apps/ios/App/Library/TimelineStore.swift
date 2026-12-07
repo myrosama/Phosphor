@@ -23,6 +23,9 @@ struct DayGroup: Identifiable, Hashable, Sendable {
 final class BucketData {
     private(set) var assets: [Asset]?
     private(set) var days: [DayGroup] = []
+    /// The month's hidden photos, kept out of the library: their phone copies must stay out too (D48).
+    @ObservationIgnored private(set) var hidden: Set<String> = []
+    func setHidden(_ ids: Set<String>) { hidden = ids }
     /// Objekte ohne Server-Vorschau (kein thumbhash) → Monat wird später erneut abgefragt.
     @ObservationIgnored private(set) var missing = 0
     /// Zuletzt angezeigt (Wächter fragt zuerst die Monate nach, die man gerade ansieht).
@@ -35,6 +38,14 @@ final class BucketData {
         missing = a.reduce(0) { $0 + (ImageCache.shared.isMissing($1.id) ? 1 : 0) }
         days = d ?? Self.group(a)
     }
+    /// A month as loaded: the photos the library shows, their days, and the hidden ones left out.
+    /// Oldest first whatever the source: the core's index returns a month newest first, the worker oldest first, and
+    /// the grid, the viewer and the phone-photo merge all read it in date order.
+    nonisolated static func split(_ all: [Asset]) -> (shown: [Asset], days: [DayGroup], hidden: Set<String>) {
+        let shown = all.filter { !$0.isHidden }.sorted { ($0.date, $0.id) < ($1.date, $1.id) }
+        return (shown, group(shown), Set(all.lazy.filter(\.isHidden).map(\.id)))
+    }
+
     /// Tage eines Monats (im Hintergrund vorberechnet, wenn viele Monate auf einmal kommen).
     nonisolated static func group(_ a: [Asset]) -> [DayGroup] {
         let g = Dictionary(grouping: a) { Calendar.wall.startOfDay(for: $0.date) }
@@ -167,14 +178,16 @@ final class TimelineStore {
         // höchstens 24 je Start) – sonst bleiben sie ohne Vorschau, bis man sie ansieht (z. B. „Heute vor 3 Jahren“ fehlte)
         var refresh = 24
         Task { [weak self] in
-            let stream = AsyncStream<(String, [Asset], [DayGroup])> { cont in
+            let stream = AsyncStream<(String, [Asset], [DayGroup], Set<String>)> { cont in
                 Task.detached(priority: .userInitiated) {
                     await withTaskGroup(of: Void.self) { g in
                         var running = 0
                         for (k, f) in files {
                             if running >= 4 { await g.next(); running -= 1 }
                             g.addTask {
-                                if let d = try? Data(contentsOf: f), let a = ImmichClient.decodeBucket(d)?.filter({ !$0.isHidden }) { cont.yield((k, a, BucketData.group(a))) }
+                                if let d = try? Data(contentsOf: f), let all = ImmichClient.decodeBucket(d) {
+                                    let m = BucketData.split(all); cont.yield((k, m.shown, m.days, m.hidden))
+                                }
                             }
                             running += 1
                         }
@@ -182,7 +195,7 @@ final class TimelineStore {
                     cont.finish()
                 }
             }
-            for await (k, a, days) in stream {
+            for await (k, a, days, hidden) in stream {
                 guard let self, self.generation == gen else { return }
                 // Frisch vom Server Geholtes nie mit dem älteren Stand vom iPhone überschreiben
                 guard self.bucket(k).assets == nil else { continue }
@@ -190,7 +203,7 @@ final class TimelineStore {
                 if let n = self.buckets.first(where: { $0.timeBucket == k })?.count, n != a.count {
                     self.forget(k); Task { await self.load(k) }; continue
                 }
-                self.bucket(k).set(a, days: days); self.scheduleRebuild()
+                self.bucket(k).set(a, days: days); self.bucket(k).setHidden(hidden); self.scheduleRebuild()
                 if self.bucket(k).missing > 0, refresh > 0 { refresh -= 1; Task { await self.load(k, force: true) } }
             }
             self?.restoring = false
@@ -244,12 +257,13 @@ final class TimelineStore {
         let gen = generation
         if CoreBridge.hasLibrary {
             let r = await Task.detached(priority: .userInitiated) {
-                CoreBridge.month(b).map { all in let a = all.filter { !$0.isHidden }; return (a, BucketData.group(a)) }
+                CoreBridge.month(b).map(BucketData.split)
             }.value
             let count = buckets.first { $0.timeBucket == b }?.count ?? 0
             // a month the index does not hold yet (its first sync still running) comes from the worker as before
-            if let (a, days) = r, !(a.isEmpty && count > 0) {
+            if let (a, days, hidden) = r, !(a.isEmpty && count > 0) {
                 guard gen == generation else { return }
+                bucket(b).setHidden(hidden)
                 if let old = bucket(b).assets, old == a { bucket(b).refreshMissing(); return }
                 bucket(b).set(a, days: days)
                 scheduleRebuild()
@@ -259,9 +273,10 @@ final class TimelineStore {
         guard let d = try? await ImmichClient.shared.bucketData(b) else { return }
         // hidden photos stay out of the library (the worker's month route ignores `visibility`)
         let r = await Task.detached(priority: .userInitiated) {
-            ImmichClient.decodeBucket(d).map { $0.filter { !$0.isHidden } }.map { ($0, BucketData.group($0)) }
+            ImmichClient.decodeBucket(d).map(BucketData.split)
         }.value
-        guard let (a, days) = r, gen == generation else { return }
+        guard let (a, days, hidden) = r, gen == generation else { return }
+        bucket(b).setHidden(hidden)
         save(d, to: file(b))
         // Nur neue Vorschauen (thumbhash) → Kacheln melden sich selbst (.thumbChanged); das 80k-Raster nicht neu bauen
         if let old = bucket(b).assets, old == a { bucket(b).refreshMissing(); return }
@@ -442,6 +457,16 @@ final class TimelineStore {
         }
     }
 
+    /// Every hidden cloud photo the store knows of, and the ones just hidden here (before their month is read again).
+    var hiddenIDs: Set<String> { data.values.reduce(into: hiddenNow) { $0.formUnion($1.hidden) } }
+    @ObservationIgnored private var hiddenNow: Set<String> = []
+    func markHidden(_ ids: [String], _ hidden: Bool) {
+        if hidden { hiddenNow.formUnion(ids) } else {
+            hiddenNow.subtract(ids)
+            for d in data.values where !d.hidden.isDisjoint(with: ids) { d.setHidden(d.hidden.subtracting(ids)) }
+        }
+    }
+
     func remove(_ id: String) {
         CoreBridge.assetRemoved(id)
         for (k, d) in data where d.assets?.contains(where: { $0.id == id }) == true {
@@ -456,7 +481,7 @@ final class TimelineStore {
         user = ""; UserDefaults.standard.removeObject(forKey: "timeline.user")
         generation += 1
         loadAllTask?.cancel(); loadAllTask = nil
-        buckets = []; data = [:]; restored = false
+        buckets = []; data = [:]; restored = false; hiddenNow = []; localAssets = []
         allLoaded = []; gridCells = []; gridIndex = [:]; version += 1
     }
 }

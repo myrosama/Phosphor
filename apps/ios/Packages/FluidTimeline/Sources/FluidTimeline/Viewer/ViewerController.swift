@@ -89,14 +89,18 @@ public final class ViewerController: UIViewController {
 
     private static let pageGap: CGFloat = 40
 
+    /// Waits a moment on a settled photo, then asks for its original (D44); swiping on cancels it.
+    private var dwell: Task<Void, Never>?
+
     /// The native player in the current video's page.
     private var video: VideoPlayback?
     @MainActor private final class VideoPlayback {
-        let index: Int
+        var index: Int
+        let id: String
         let controller = AVPlayerViewController()
         var task: Task<Void, Never>?
         var ready: NSKeyValueObservation?
-        init(index: Int) { self.index = index }
+        init(index: Int, id: String) { self.index = index; self.id = id }
     }
 
     public init(library: any MediaLibrary, index: Int) {
@@ -107,6 +111,13 @@ public final class ViewerController: UIViewController {
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    /// However the viewer goes (closed, or dismissed with its grid at sign-out), nothing keeps playing.
+    public override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        detachVideo()
+        driver.stop()
+    }
 
     public override var prefersStatusBarHidden: Bool { !chromeVisible || info.target > 0.5 }
     public override var preferredStatusBarUpdateAnimation: UIStatusBarAnimation { .fade }
@@ -244,6 +255,33 @@ public final class ViewerController: UIViewController {
     public func libraryDidChange() {
         guard state != .closing else { return }
         guard library.count > 0 else { return finishClosing() }
+        // the photo on screen is still there (a backup landing, say): move the pages, keep the video and the zoom
+        if state == .open, let id = currentID, let now = library.index(of: id), pages[currentIndex]?.itemID == id {
+            var moved: [Int: PageView] = [:]
+            for (_, page) in pages {
+                if let pid = page.itemID, let i = library.index(of: pid), moved[i] == nil {
+                    page.move(to: i)
+                    moved[i] = page
+                } else {
+                    page.prepareForReuse()
+                    page.removeFromSuperview()
+                    pagePool.append(page)
+                }
+            }
+            pages = moved
+            if let video {
+                if let i = library.index(of: video.id) { video.index = i } else { detachVideo() }
+            }
+            currentIndex = now
+            filmstrip.count = library.count
+            filmstrip.reload()
+            updateItemDetails()
+            view.setNeedsLayout()
+            view.layoutIfNeeded()
+            updatePages()
+            delegate?.viewer(self, didShowItemAt: currentIndex)
+            return
+        }
         for (_, page) in pages {
             page.prepareForReuse()
             page.removeFromSuperview()
@@ -746,20 +784,23 @@ public final class ViewerController: UIViewController {
 extension ViewerController {
     /// Plays the current page's video in Apple's native player, inside the page: it starts once the page has settled.
     private func attachVideo() {
+        settled()
         guard state == .open, library.count > 0, library.item(at: currentIndex).isVideo else { return }
-        if let video, video.index == currentIndex {
-            video.controller.player?.play()   // back from a drag that did not close
+        // back from a drag that did not close: the same player plays on (if it was in place; else load it again)
+        if let video, video.index == currentIndex, video.controller.parent != nil {
+            video.controller.player?.play()
             return
         }
         detachVideo()
-        let index = currentIndex, playback = VideoPlayback(index: index)
+        let index = currentIndex, playback = VideoPlayback(index: index, id: library.item(at: index).id)
         video = playback
         playback.task = Task { [weak self, library] in
             let item = await library.playerItem(at: index)
             guard let self, let item, video === playback, state == .open, currentIndex == index, let page = pages[index] else { return }
             let controller = playback.controller
-            controller.allowsPictureInPicturePlayback = true
-            controller.canStartPictureInPictureAutomaticallyFromInline = true
+            // no picture in picture: without background audio it does nothing, and with it a video would play on
+            // where no clean-up reaches it (after sign-out, say)
+            controller.allowsPictureInPicturePlayback = false
             controller.entersFullScreenWhenPlaybackBegins = false
             controller.view.backgroundColor = .clear
             controller.view.alpha = 0
@@ -781,7 +822,20 @@ extension ViewerController {
         }
     }
 
+    /// The page came to rest: after a second there, its photo's original (fast swiping fetches nothing extra).
+    private func settled() {
+        dwell?.cancel()
+        guard state == .open, library.count > 0, !library.item(at: currentIndex).isVideo else { return }
+        let index = currentIndex
+        dwell = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard let self, !Task.isCancelled, state == .open, currentIndex == index else { return }
+            pages[index]?.loadOriginal()
+        }
+    }
+
     private func detachVideo() {
+        dwell?.cancel()
         guard let playback = video else { return }
         video = nil
         playback.task?.cancel()

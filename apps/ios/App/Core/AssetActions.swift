@@ -70,6 +70,7 @@ enum AssetActions {
     }
 
     static func hide(_ ids: [String], app: AppModel, timeline: TimelineStore) {
+        timeline.markHidden(ids, true)   // its phone copy must not take its place in the library (D48)
         ids.forEach(timeline.remove)
         Task { try? await ImmichClient.shared.update(ids, ["visibility": "archive"]) }
         app.toast(ids.count == 1 ? String(localized: "Ausgeblendet") : String(localized: "\(ids.count) ausgeblendet"))
@@ -77,6 +78,7 @@ enum AssetActions {
 
     static func unhide(_ ids: [String], app: AppModel, timeline: TimelineStore) {
         app.toast(ids.count == 1 ? String(localized: "Eingeblendet") : String(localized: "\(ids.count) eingeblendet"))
+        timeline.markHidden(ids, false)
         Task {
             try? await ImmichClient.shared.update(ids, ["visibility": "timeline"])
             await timeline.reload()

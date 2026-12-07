@@ -49,12 +49,20 @@ final class LocalPending {
     private(set) var badges: [String: Badge] = [:]
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var reloadTask: Task<Void, Never>?
+    @ObservationIgnored private var marks = MarkState()
+
+    /// Signed out: nothing of the previous account's phone marks stays.
+    func clear() {
+        task?.cancel(); reloadTask?.cancel(); reloadTask = nil
+        badges = [:]; marks = MarkState()
+    }
 
     func refresh() {
         task?.cancel()
         task = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(300))
-            guard !Task.isCancelled, let input = snapshot() else { return apply([]) }
+            guard !Task.isCancelled else { return }   // a newer refresh runs instead (never "no photos" for this)
+            guard let input = snapshot() else { return apply([]) }
             // PhotoKit is read off the main thread: a whole library (85,000 photos) takes a few hundred ms
             let items = await Task.detached(priority: .userInitiated) { Self.collect(input) }.value
             guard !Task.isCancelled else { return }
@@ -67,6 +75,11 @@ final class LocalPending {
         let backedUp: [String: (remote: String, edited: String?)]
         let uploading: [String: Double]
         let inTimeline: [String: Int]
+        /// Cloud photos hidden (the library leaves them out): their phone copies stay out too.
+        let hidden: Set<String>
+        /// "Older photos are already on the server" (another import, e.g. icloudpd): the backup never looks before this
+        /// date, so it cannot pair those phone photos with their cloud copies; they stay out rather than show twice.
+        let cutoff: Date?
     }
 
     private func snapshot() -> Input? {
@@ -74,7 +87,8 @@ final class LocalPending {
         guard s == .authorized || s == .limited, let timeline, !timeline.account.isEmpty else { return nil }
         let engine = BackupEngine.shared
         engine.useAccount(timeline.account)
-        return Input(backedUp: engine.backedUp, uploading: engine.uploading, inTimeline: timeline.gridIndex)
+        return Input(backedUp: engine.backedUp, uploading: engine.uploading, inTimeline: timeline.gridIndex, hidden: timeline.hiddenIDs,
+                     cutoff: engine.fullLibrary ? nil : engine.importCutoff)
     }
 
     private nonisolated static func collect(_ input: Input) -> [(Asset, Badge)] {
@@ -83,12 +97,13 @@ final class LocalPending {
         o.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
         var out: [(Asset, Badge)] = []
         PHAsset.fetchAssets(with: o).enumerateObjects { a, _, _ in
+            if let cutoff = input.cutoff, (a.creationDate ?? .distantPast) < cutoff { return }
             let lid = a.localIdentifier
             let done = input.backedUp[lid]
             // schon gesichert und in der Zeitleiste → das Server-Objekt zeigt es. Bei Bearbeiteten zeigt die Zeitleiste
             // nur die Fassung oben auf dem Stapel, das Original selbst nie → auch nach der bearbeiteten Fassung schauen.
-            if let r = done?.remote, input.inTimeline[r] != nil { return }
-            if let e = done?.edited, input.inTimeline[e] != nil { return }
+            if let r = done?.remote, input.inTimeline[r] != nil || input.hidden.contains(r) { return }
+            if let e = done?.edited, input.inTimeline[e] != nil || input.hidden.contains(e) { return }
             let badge: Badge = input.uploading[lid].map { .uploading($0) } ?? (done != nil ? .processing : .waiting)
             out.append((asset(a), badge))
         }
@@ -97,7 +112,8 @@ final class LocalPending {
 
     /// A phone photo as the app's `Asset` (`local:` id, wall-clock date like the cloud's).
     nonisolated static func asset(_ a: PHAsset) -> Asset {
-        let created = a.creationDate ?? Date()
+        // a fixed date for a photo without one: "now" would change on every refresh and rebuild the library each time
+        let created = a.creationDate ?? a.modificationDate ?? .distantPast
         let wall = created.addingTimeInterval(TimeInterval(TimeZone.current.secondsFromGMT(for: created)))
         let ratio = a.pixelHeight > 0 ? Double(a.pixelWidth) / Double(a.pixelHeight) : 1
         return Asset(id: prefix + a.localIdentifier, isImage: a.mediaType == .image, isFavorite: a.isFavorite, date: wall, ratio: ratio,
@@ -105,10 +121,10 @@ final class LocalPending {
     }
 
     private func apply(_ items: [(Asset, Badge)]) {
-        let b = Dictionary(items.map { ($0.0.id, $0.1) }, uniquingKeysWith: { a, _ in a })
+        let b = marks.settle(Dictionary(items.map { ($0.0.id, $0.1) }, uniquingKeysWith: { a, _ in a }), at: Date())
         if b != badges { badges = b; NotificationCenter.default.post(name: .localBadgesChanged, object: nil) }
         timeline?.setLocal(items.map(\.0))
-        // Hochgeladen, aber noch nicht in der Zeitleiste → kurz danach die neuesten Monate frisch holen
+        // uploaded, not in the timeline yet: fetch the newest months shortly (bounded by the window above)
         if b.values.contains(.processing) { reloadSoon() }
     }
 
@@ -127,10 +143,10 @@ final class LocalPending {
     func progressChanged(_ lid: String) {
         guard let p = BackupEngine.shared.uploading[lid] else { return }
         let id = Self.prefix + lid
-        if badges[id] != nil {
-            badges[id] = .uploading(p)
-            NotificationCenter.default.post(name: .localBadgesChanged, object: nil)
-        }
+        // only the change into "uploading" shows (one tile, named in the notice); every sent chunk lands here
+        guard let old = badges[id], old == .waiting else { return }
+        badges[id] = .uploading(p)
+        NotificationCenter.default.post(name: .localBadgesChanged, object: nil, userInfo: ["id": id])
     }
 
     /// Vorschau direkt aus der Fotos-Mediathek
@@ -150,6 +166,28 @@ final class LocalPending {
                 c.resume(returning: img)
             }
         }
+    }
+}
+
+/// The phone marks' memory between refreshes (D48, fail closed): "backed up" only for an upload that finished here a
+/// moment ago, so the library never claims a cloud copy that may be gone (deleted on the website, say). The engine's
+/// own record says `.processing` for every photo it once sent; this keeps that only right after the change.
+struct MarkState {
+    /// How long a just-uploaded photo shows "backed up" while the library fetches its cloud copy.
+    static let window: TimeInterval = 180
+    /// The previous refresh as the engine saw it (never the settled marks: those would make every refresh look new).
+    private(set) var raw: [String: LocalPending.Badge] = [:]
+    private(set) var finished: [String: Date] = [:]
+
+    mutating func settle(_ now: [String: LocalPending.Badge], at time: Date) -> [String: LocalPending.Badge] {
+        finished = finished.filter { time.timeIntervalSince($0.value) <= Self.window }
+        var out = now
+        for (id, badge) in now where badge == .processing && finished[id] == nil {
+            if let before = raw[id], before != .processing { finished[id] = time }   // it was waiting or uploading
+            else { out[id] = .waiting }
+        }
+        raw = now
+        return out
     }
 }
 

@@ -21,7 +21,8 @@ struct SearchScreen: View {
             .navigationTitle("Search")
         }
         .onAppear { if found == nil { found = CoreMediaLibrary(timeline: timeline, assets: []) } }
-        .task(id: app.searchText) {
+        // again when the library changes: a photo hidden or deleted meanwhile leaves the results
+        .task(id: "\(timeline.version)|\(app.searchText)") {
             try? await Task.sleep(for: .milliseconds(200))   // typing: search once it pauses
             guard !Task.isCancelled else { return }
             let all = timeline.gridCells, q = query

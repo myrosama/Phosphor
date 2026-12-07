@@ -29,8 +29,9 @@ final class CoreMediaLibrary: MediaLibrary {
         self.timeline = timeline
         fixed = assets
         if let assets { show(assets) } else { rebuild(); observe() }
-        NotificationCenter.default.addObserver(forName: .localBadgesChanged, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.badgesChanged() }
+        NotificationCenter.default.addObserver(forName: .localBadgesChanged, object: nil, queue: .main) { [weak self] note in
+            let id = note.userInfo?["id"] as? String
+            MainActor.assumeIsolated { self?.badgesChanged(id) }
         }
     }
 
@@ -42,16 +43,25 @@ final class CoreMediaLibrary: MediaLibrary {
     }
 
     func item(at i: Int) -> MediaItem {
+        guard cells.indices.contains(i) else { return MediaItem(id: "", creationDate: nil, pixelSize: CGSize(width: 1, height: 1)) }
         switch cells[i] {
         case .asset(let a, _):
-            MediaItem(id: a.id, creationDate: a.date, pixelSize: CGSize(width: 1000 * a.ratio, height: 1000),
+            // the ratio comes from the server: a hostile one must not reach UIKit's geometry
+            let ratio = a.ratio.isFinite ? min(max(a.ratio, 0.05), 20) : 1
+            return MediaItem(id: a.id, creationDate: a.date.wallClockHere, pixelSize: CGSize(width: 1000 * ratio, height: 1000),
                       duration: a.durationMs.map { Double($0) / 1000 }, isFavorite: a.isFavorite, badgeSymbol: mark(a.id))
         case .placeholder(let b, let n):
-            MediaItem(id: "\(b)#\(n)", creationDate: TimeBucket(timeBucket: b, count: 0).monthDate, pixelSize: CGSize(width: 1, height: 1))
+            return MediaItem(id: "\(b)#\(n)", creationDate: TimeBucket(timeBucket: b, count: 0).monthDate.wallClockHere,
+                             pixelSize: CGSize(width: 1, height: 1))
         }
     }
 
-    func index(of id: String) -> Int? { index[id] }
+    /// A phone photo whose upload just landed is now its cloud copy: the viewer and the grid stay on it.
+    func index(of id: String) -> Int? {
+        if let i = index[id] { return i }
+        guard id.hasPrefix(LocalPending.prefix) else { return nil }
+        return BackupEngine.shared.remoteID(forLocal: String(id.dropFirst(LocalPending.prefix.count))).flatMap { index[$0] }
+    }
 
     // MARK: Contents
 
@@ -100,8 +110,14 @@ final class CoreMediaLibrary: MediaLibrary {
         return justBackedUp[id] != nil ? "checkmark.icloud" : nil
     }
 
-    private func badgesChanged() {
+    /// `id`: just this tile changed (an upload started); nil: compare every mark.
+    private func badgesChanged(_ id: String?) {
         let now = LocalPending.shared.badges
+        if let id {
+            lastBadges[id] = now[id]
+            if let i = index[id] { onMarksChanged?([i]) }
+            return
+        }
         let changed = Set(now.keys).union(lastBadges.keys).filter { now[$0] != lastBadges[$0] }
         lastBadges = now
         onMarksChanged?(Set(changed.compactMap { index[$0] }))
@@ -127,8 +143,8 @@ final class CoreMediaLibrary: MediaLibrary {
                       handler: @escaping @MainActor (CGImage, Bool) -> Void) -> any MediaRequest {
         guard let a = asset(at: i) else { return Request(task: nil) }
         let id = a.id
-        // grid tiles up to 480 px take the thumbnail (a pack's 270×360 in v2); bigger tiles and the viewer the preview
-        let size: ImmichClient.Size = if case .thumbnail(let p) = kind, p <= 480 { .thumbnail } else { .preview }
+        if case .original(let zoomed) = kind { return original(id, zoomed: zoomed, handler: handler) }
+        let size = Self.size(for: kind)
         let cache = ImageCache.shared
         let task = Task { @MainActor in
             await Task.yield()   // the handler never runs before this method returns
@@ -141,6 +157,34 @@ final class CoreMediaLibrary: MediaLibrary {
         }
         return Request(task: task)
     }
+
+    /// Grid tiles up to 480 px take the thumbnail (a pack's 270×360 in v2); bigger tiles and the viewer the preview
+    /// (2,048 px, D44); originals go through `original(_:zoomed:handler:)`. The overview never asks for previews.
+    nonisolated static func size(for kind: MediaImageKind) -> ImmichClient.Size {
+        switch kind {
+        case .thumbnail(let p): p <= 480 ? .thumbnail : .preview
+        case .full: .preview
+        case .original: .original
+        }
+    }
+
+    /// D44: zooming in fetches the original at once; a moment on the photo fetches it on Wi-Fi, on mobile data only
+    /// with the setting on. Originals stay in memory (the last few), never on disk.
+    private func original(_ id: String, zoomed: Bool, handler: @escaping @MainActor (CGImage, Bool) -> Void) -> any MediaRequest {
+        guard zoomed || Connectivity.shared.onWiFi || UserDefaults.standard.bool(forKey: Self.originalsOnMobileData) else {
+            return Request(task: nil)
+        }
+        let task = Task { @MainActor in
+            await Task.yield()
+            let img = id.hasPrefix(LocalPending.prefix) ? await ImageCache.shared.load(id, .original) : await OriginalImages.shared.load(id)
+            guard !Task.isCancelled, let cg = img?.cgImage else { return }
+            handler(cg, true)
+        }
+        return Request(task: task)
+    }
+
+    /// Settings → "Download originals on mobile data" (D44, off by default).
+    static let originalsOnMobileData = "viewer.originalsOnMobileData"
 
     func prepareThumbnails(for indices: Range<Int>, pixels: Int) {
         guard pixels <= 480 else { return }
@@ -158,7 +202,7 @@ final class CoreMediaLibrary: MediaLibrary {
             case .asset(let a, _): a.date
             case .placeholder(let b, _): TimeBucket(timeBucket: b, count: 0).monthDate
             }
-        }, calendar: .wall)
+        }, calendar: .wall).map { MonthSection(date: $0.date.wallClockHere, firstIndex: $0.firstIndex) }
     }
 
     func setFavorite(_ favorite: Bool, at i: Int) async throws {
@@ -172,6 +216,8 @@ final class CoreMediaLibrary: MediaLibrary {
     func playerItem(at i: Int) async -> AVPlayerItem? {
         guard let a = asset(at: i), a.isVideo else { return nil }
         let av: AVAsset? = if LocalCopy.allowed, let local = await LocalCopy.video(a.id) { local }
+            // a phone-only video not on this phone (in iCloud only) has no cloud copy to ask the worker for
+            else if a.id.hasPrefix(LocalPending.prefix) { nil }
             else { ImmichClient.shared.videoURL(a.id).map { ImmichClient.shared.avAsset($0) } }
         return av.map { AVPlayerItem(asset: $0) }
     }
@@ -186,4 +232,10 @@ final class CoreMediaLibrary: MediaLibrary {
         init(task: Task<Void, Never>?) { self.task = task }
         func cancel() { task?.cancel() }
     }
+}
+
+extension Date {
+    /// A wall-clock date (`Asset.date`: the time on the camera's clock, kept in a UTC calendar) as the instant that
+    /// shows the same clock time in this phone's time zone: FluidTimeline formats dates in the phone's zone.
+    var wallClockHere: Date { addingTimeInterval(-TimeInterval(TimeZone.current.secondsFromGMT(for: self))) }
 }

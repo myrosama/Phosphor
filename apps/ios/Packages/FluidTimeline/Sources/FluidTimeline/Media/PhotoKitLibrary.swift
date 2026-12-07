@@ -80,6 +80,10 @@ public final class PhotoKitLibrary: NSObject, MediaLibrary {
             options.resizeMode = .exact
             size = CGSize(width: maxPixels, height: maxPixels)
             mode = .aspectFit
+        case .original:
+            options.resizeMode = .none
+            size = PHImageManagerMaximumSize
+            mode = .default
         }
 
         let request = Request(manager: manager)

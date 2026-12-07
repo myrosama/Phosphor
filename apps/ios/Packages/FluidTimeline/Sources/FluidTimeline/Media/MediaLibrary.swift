@@ -53,6 +53,9 @@ public enum MediaImageKind: Hashable, Sendable {
     case thumbnail(pixels: Int)
     /// The whole picture, no larger than this many pixels on its long edge.
     case full(maxPixels: Int)
+    /// The original at full resolution. `zoomed`: the photo was zoomed into, so it is wanted now; otherwise it is an
+    /// upgrade after a moment on the photo, which a library may skip (e.g. on mobile data).
+    case original(zoomed: Bool)
 }
 
 /// Where the timeline gets its photos. Items are ordered oldest to newest.

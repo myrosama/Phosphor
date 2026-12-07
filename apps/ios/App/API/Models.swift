@@ -272,13 +272,15 @@ enum DateParsing {
         return Date(timeIntervalSince1970: TimeInterval(days * 86_400 + h * 3600 + mi * 60 + sec))
     }
 
-    static func day(_ s: String) -> Date? {
+    /// Called for every tile of a month not loaded yet: one formatter (parsing is thread-safe), not one per call.
+    static func day(_ s: String) -> Date? { dayFormatter.date(from: String(s.prefix(10))) }
+    private static let dayFormatter: DateFormatter = {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.timeZone = utc
         f.dateFormat = "yyyy-MM-dd"
-        return f.date(from: String(s.prefix(10)))
-    }
+        return f
+    }()
 
 }
 

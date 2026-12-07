@@ -115,7 +115,8 @@ struct SampleScene: Sendable {
         case .thumbnail(let pixels):
             let size = MotionMath.aspectFill(aspect, covering: CGSize(width: pixels, height: pixels))
             output = CGSize(width: size.width.rounded(), height: size.height.rounded())
-        case .full(let maxPixels):
+        case .full, .original:
+            let maxPixels = if case .full(let m) = request { m } else { 2400 }
             let long = CGFloat(min(maxPixels, 2400))
             output = aspect < 1 ? CGSize(width: (long * aspect).rounded(), height: long)
                                 : CGSize(width: long, height: (long / aspect).rounded())
