@@ -376,7 +376,10 @@ struct PhoneAlbum: Identifiable, Sendable {
     /// Phone photos whose cloud copy is hidden: never shown outside Hidden's lock, not even as a cover (D48 fails closed).
     @MainActor static func hiddenInCloud(_ timeline: TimelineStore) -> Set<String> {
         let hidden = timeline.hiddenIDs
-        return Set(BackupEngine.shared.backedUp.compactMap { hidden.contains($0.value.remote) ? $0.key : nil })
+        // the edited version is the one the library shows: hidden either way counts
+        return Set(BackupEngine.shared.backedUp.compactMap {
+            hidden.contains($0.value.remote) || $0.value.edited.map(hidden.contains) == true ? $0.key : nil
+        })
     }
 
     static func all(without hidden: Set<String>) async -> [PhoneAlbum] {

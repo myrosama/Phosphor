@@ -487,10 +487,10 @@ final class TimelineStore {
     /// Abmelden: Speicher auf dem iPhone löschen.
     func clearCache() {
         if let d = cacheDir { try? FileManager.default.removeItem(at: d) }
+        UserDefaults.standard.removeObject(forKey: "hiddenNow.\(user)")   // before `user` is cleared: its own key
         user = ""; UserDefaults.standard.removeObject(forKey: "timeline.user")
         generation += 1
         loadAllTask?.cancel(); loadAllTask = nil
-        UserDefaults.standard.removeObject(forKey: "hiddenNow.\(user)")
         buckets = []; data = [:]; restored = false; hiddenNow = []; localAssets = []; removedIDs = []
         allLoaded = []; gridCells = []; gridIndex = [:]; version += 1
     }

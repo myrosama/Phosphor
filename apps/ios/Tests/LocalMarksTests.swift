@@ -49,6 +49,19 @@ final class LocalMarksTests: XCTestCase {
         XCTAssertEqual(merged.map(\.id), ["a", "b", "phone", "c"])
     }
 
+    /// Sign-out takes the account's list of photos hidden here with it (the key is the account's, read before clearing).
+    @MainActor func testSignOutForgetsThePhotosHiddenHere() {
+        // the tests run inside the app: put back the signed-in account's own setting afterwards
+        let saved = UserDefaults.standard.string(forKey: "timeline.user")
+        UserDefaults.standard.set("tester", forKey: "timeline.user")
+        defer { UserDefaults.standard.set(saved, forKey: "timeline.user"); UserDefaults.standard.removeObject(forKey: "hiddenNow.tester") }
+        let store = TimelineStore()
+        store.markHidden(["x"], true)
+        XCTAssertEqual(UserDefaults.standard.stringArray(forKey: "hiddenNow.tester"), ["x"])
+        store.clearCache()
+        XCTAssertNil(UserDefaults.standard.stringArray(forKey: "hiddenNow.tester"))
+    }
+
     @MainActor func testHidingHereCountsAtOnce() {
         let store = TimelineStore()
         store.markHidden(["x"], true)

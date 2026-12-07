@@ -107,7 +107,7 @@ final class LibraryK8Tests: XCTestCase {
         XCTAssert(app.buttons["View Options"].waitForExistence(timeout: 30))
         app.buttons["View Options"].tap(); sleep(1)
         app.buttons["Settings"].tap(); sleep(2); shot("st1-settings")
-        app.swipeUp(); sleep(1); shot("st2-scrolled")
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Backup'")).firstMatch.tap(); sleep(2); shot("st3-backup")
     }
 
     /// The viewer's actions: the "…" menu and the delete question. Always cancelled: the test account holds the

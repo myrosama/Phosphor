@@ -175,11 +175,13 @@ private struct OfflineSection: View {
 /// the last few minutes). The operator during D42: the backup "gives 0 info about the status".
 private struct BackupProgress: View {
     let engine: BackupEngine
+    @Environment(TimelineStore.self) private var timeline
     @State private var onPhone: Int?
+    /// Phone photos whose cloud copy is in the library: the engine's own record outlives a delete (D48 fails closed).
+    @State private var done = 0
     @State private var samples: [(at: Date, done: Int)] = []
 
     var body: some View {
-        let done = engine.backedUpCount
         let share = onPhone.map { $0 > 0 ? min(Double(done) / Double($0), 1) : 0 } ?? 0
         HStack(spacing: 18) {
             ZStack {
@@ -207,6 +209,10 @@ private struct BackupProgress: View {
             // the phone's own count, read again now and then (photos come and go)
             while !Task.isCancelled {
                 onPhone = await Task.detached(priority: .utility) { Self.photosOnPhone() }.value
+                let shown = timeline.gridIndex
+                done = engine.backedUp.values.reduce(0) { n, e in
+                    n + (shown[e.remote] != nil || e.edited.map { shown[$0] != nil } == true ? 1 : 0)
+                }
                 try? await Task.sleep(for: .seconds(30))
             }
         }
