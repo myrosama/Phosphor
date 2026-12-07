@@ -6,6 +6,7 @@ struct LibraryScreen: View {
     @Environment(TimelineStore.self) private var timeline
     @Environment(AppModel.self) private var app
     @State private var header = LibraryTopBar.Model()
+    @State private var confirmSignOut = false
 
     var body: some View {
         // the grid runs under the bars; it is told where they are (a hosted view under `ignoresSafeArea` is not)
@@ -15,6 +16,11 @@ struct LibraryScreen: View {
         }
             .overlay(alignment: .top) { LibraryTopBar(model: header) }
             .overlay { emptyState }
+            // signing out wipes the offline copies: a server out of reach for a moment must not cost that on one tap
+            .confirmationDialog("Abmelden", isPresented: $confirmSignOut, titleVisibility: .visible) {
+                Button("Abmelden", role: .destructive) { app.signOut(timeline) }
+                Button("Abbrechen", role: .cancel) {}
+            }
             .sheet(isPresented: Binding(get: { app.showBackup }, set: { app.showBackup = $0 })) { BackupView() }
     }
 }
@@ -28,7 +34,7 @@ extension LibraryScreen {
                     Label("Can't Load Your Library", systemImage: "wifi.exclamationmark")
                 } description: { Text(error) } actions: {
                     Button("Erneut versuchen") { Task { await timeline.reload() } }.buttonStyle(.glassProminent)
-                    Button("Abmelden / anderer Server", role: .destructive) { app.signOut(timeline) }
+                    Button("Abmelden / anderer Server", role: .destructive) { confirmSignOut = true }
                 }
             } else if timeline.loading || timeline.restoring {
                 ProgressView().controlSize(.large)
@@ -143,13 +149,19 @@ private struct BackupLine: View {
 /// The UIKit grid hosted in SwiftUI: the library, search results, an album.
 struct FluidGrid: UIViewControllerRepresentable {
     @Environment(AppModel.self) private var app
+    /// Inside a cloud album: its photos can be removed from it and made its key photo.
+    var albumID: String?
     /// Made once, with the controller.
     let library: () -> CoreMediaLibrary
     /// The library's big header (title, dates, menu), or nil for a plain grid under a navigation bar.
     var header: LibraryTopBar.Model?
     let insets: EdgeInsets
 
-    func makeUIViewController(context: Context) -> PhotoGridController { PhotoGridController(library: library(), header: header, app: app) }
+    func makeUIViewController(context: Context) -> PhotoGridController {
+        let c = PhotoGridController(library: library(), header: header, app: app)
+        c.albumID = albumID
+        return c
+    }
     func updateUIViewController(_ controller: PhotoGridController, context: Context) {
         controller.bars = UIEdgeInsets(top: insets.top, left: insets.leading, bottom: insets.bottom, right: insets.trailing)
     }
@@ -168,9 +180,12 @@ final class PhotoGridController: UIViewController {
     let library: CoreMediaLibrary
     private let header: LibraryTopBar.Model?
     private let app: AppModel
+    var albumID: String?
     /// A drag-select's starting point: what was selected before it, and whether it adds or removes.
     private var drag: (before: Set<String>, adds: Bool)?
     private let tick = UISelectionFeedbackGenerator()
+    /// A share started in the viewer: cancelled when the viewer goes (sign-out, Hidden locking again).
+    private var shareTask: Task<Void, Never>?
     private weak var viewer: ViewerController?
     private var subtitleKey = ""
     /// The status bar above, the tab bar below (from SwiftUI).
@@ -271,7 +286,23 @@ extension PhotoGridController: TimelineViewDelegate {
 
     func timelineView(_ view: FluidTimeline.TimelineView, menuForItemAt index: Int) -> UIMenu? {
         guard let a = library.asset(at: index), !a.id.hasPrefix(LocalPending.prefix) else { return nil }
-        return AssetMenuUIKit.context(a, app: app, timeline: library.timeline)
+        let base = AssetMenuUIKit.context(a, app: app, timeline: library.timeline) { [weak self] in self?.library.remove([a.id]) }
+        return albumItems(a).isEmpty ? base : UIMenu(children: base.children + [UIMenu(options: .displayInline, children: albumItems(a))])
+    }
+
+    /// In a cloud album: remove from it (the photo stays in the library), make it the album's key photo.
+    private func albumItems(_ a: Asset) -> [UIMenuElement] {
+        guard let albumID else { return [] }
+        return [
+            UIAction(title: String(localized: "Aus Album entfernen"), image: UIImage(systemName: "rectangle.stack.badge.minus")) { [weak self, app] _ in
+                self?.library.remove([a.id])
+                Task { await AlbumActions.remove(albumID, [a.id]) }
+                app.toast(String(localized: "Aus Album entfernt"))
+            },
+            UIAction(title: String(localized: "Als Schlüsselfoto festlegen"), image: UIImage(systemName: "photo.badge.checkmark")) { _ in
+                Task { await AlbumActions.setCover(albumID, a.id) }
+            },
+        ]
     }
 
     func timelineView(_ view: FluidTimeline.TimelineView, isItemSelectedAt index: Int) -> Bool {
@@ -295,10 +326,9 @@ extension PhotoGridController: TimelineViewDelegate {
     func timelineView(_ view: FluidTimeline.TimelineView, didSelectItemAt index: Int) {
         guard let a = library.asset(at: index) else { return }   // a month still loading
         if app.selecting { app.toggle(a.id); tick.selectionChanged(); return }
-        if let viewer { viewer.dismiss(animated: false) }
+        viewer?.presentingViewController?.dismiss(animated: false)   // the viewer and whatever it shows (a share sheet, a question)
         let viewer = ViewerController(library: library, index: index)
         viewer.delegate = self
-        viewer.showsDeleteButton = true
         viewer.modalPresentationStyle = .overFullScreen
         viewer.modalPresentationCapturesStatusBarAppearance = true
         self.viewer = viewer
@@ -327,6 +357,21 @@ extension PhotoGridController: ViewerControllerDelegate {
     func viewer(_ viewer: ViewerController, menuForItemAt index: Int) -> UIMenu? {
         guard let a = library.asset(at: index), !a.id.hasPrefix(LocalPending.prefix) else { return nil }
         func img(_ n: String) -> UIImage? { UIImage(systemName: n) }
+        // in Hidden: show it again (no question: nothing is lost)
+        let hideItem: UIMenuElement = a.isHidden
+            ? UIAction(title: String(localized: "Einblenden"), image: img("eye")) { [weak self, app] _ in
+                guard let self else { return }
+                library.remove([a.id])
+                AssetActions.unhide([a.id], app: app, timeline: library.timeline)
+            }
+            : UIAction(title: String(localized: "Ausblenden"), image: img("eye.slash")) { [weak self, weak viewer] _ in
+                guard let self, let viewer else { return }
+                confirm(on: viewer, title: AssetActions.hideQuestion([a]), action: String(localized: "\(AssetActions.noun([a])) ausblenden"),
+                        source: nil) { [app, library] in
+                    library.remove([a.id])
+                    AssetActions.hide([a.id], app: app, timeline: library.timeline)
+                }
+            }
         return UIMenu(children: [
             UIAction(title: String(localized: "Kopieren"), image: img("doc.on.doc")) { [app] _ in Task { await AssetActions.copy([a], app: app) } },
             UIAction(title: String(localized: "Zum Album hinzufügen"), image: img("rectangle.stack.badge.plus")) { [weak self, weak viewer] _ in
@@ -334,23 +379,27 @@ extension PhotoGridController: ViewerControllerDelegate {
                 let sheet = UIHostingController(rootView: AddToAlbumSheet(ids: [a.id]).environment(app).environment(library.timeline))
                 viewer.present(sheet, animated: true)
             },
-            UIAction(title: String(localized: "Ausblenden"), image: img("eye.slash")) { [weak self, weak viewer] _ in
-                guard let self, let viewer else { return }
-                confirm(on: viewer, title: AssetActions.hideQuestion([a]), action: String(localized: "\(AssetActions.noun([a])) ausblenden"),
-                        source: nil) { [app, library] in AssetActions.hide([a.id], app: app, timeline: library.timeline) }
-            },
-        ])
+            hideItem,
+        ] + albumItems(a))
+    }
+
+    func viewer(_ viewer: ViewerController, canDeleteItemAt index: Int) -> Bool {
+        library.asset(at: index).map { !$0.id.hasPrefix(LocalPending.prefix) } ?? false
     }
 
     func viewer(_ viewer: ViewerController, shareItemAt index: Int, from source: UIView) -> Bool {
         guard let a = library.asset(at: index), !a.id.hasPrefix(LocalPending.prefix) else { return false }
-        Task { [app] in await ShareService.share([a.id], app: app) }
+        shareTask?.cancel()
+        shareTask = Task { [app] in await ShareService.share([a.id], app: app) }
         return true
     }
 
     func viewer(_ viewer: ViewerController, deleteItemAt index: Int, from source: UIView) {
         guard let a = library.asset(at: index), !a.id.hasPrefix(LocalPending.prefix) else { return }
-        confirm(on: viewer, title: nil, action: String(localized: "\(AssetActions.noun([a])) löschen"), source: source) { [app, library] in
+        // the worker keeps no trash (D30): say so, as the old question did
+        confirm(on: viewer, title: String(localized: "Dieses Objekt wird endgültig gelöscht. Dieser Vorgang kann nicht widerrufen werden."),
+                action: String(localized: "\(AssetActions.noun([a])) löschen"), source: source) { [app, library] in
+            library.remove([a.id])
             AssetActions.deleteForever([a.id], app: app, timeline: library.timeline)
         }
     }
@@ -365,14 +414,15 @@ extension PhotoGridController: ViewerControllerDelegate {
     }
 
     func closeViewer() {
+        shareTask?.cancel()
         guard let viewer else { return }
         self.viewer = nil
         timelineView.setHiddenItem(nil)
-        viewer.dismiss(animated: false)
+        viewer.presentingViewController?.dismiss(animated: false)   // the viewer and whatever it shows
     }
 
     func viewerDidClose(_ viewer: ViewerController) {
         timelineView.setHiddenItem(nil)
-        viewer.dismiss(animated: false)
+        viewer.presentingViewController?.dismiss(animated: false)   // the viewer and whatever it shows
     }
 }

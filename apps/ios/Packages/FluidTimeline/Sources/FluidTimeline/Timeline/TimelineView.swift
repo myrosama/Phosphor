@@ -58,6 +58,9 @@ public final class TimelineView: UIView {
     private let pinch = UIPinchGestureRecognizer()
     private let tap = UITapGestureRecognizer()
     private let selectPan = UIPanGestureRecognizer()
+    private lazy var menuInteraction = UIContextMenuInteraction(delegate: self)
+    /// The tile lifted by a long press: a stand-in at its frame, gone when the menu ends.
+    private var lifted: UIImageView?
     private var selectStart: Int?
 
     /// Taps select (the delegate decides) and a sideways drag selects a run of photos; vertical drags still scroll.
@@ -126,7 +129,7 @@ public final class TimelineView: UIView {
         scrollView.addGestureRecognizer(selectPan)
         // scrolling waits for the select drag to decline (at once, unless selecting and moving sideways)
         scrollView.panGestureRecognizer.require(toFail: selectPan)
-        scrollView.addInteraction(UIContextMenuInteraction(delegate: self))
+        scrollView.addInteraction(menuInteraction)
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
@@ -148,6 +151,12 @@ public final class TimelineView: UIView {
     }
 
     private var pendingReload = false
+
+    /// Leaving the screen (the app locking a private grid, say): an open long-press menu and its preview go too.
+    public override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil { menuInteraction.dismissMenu() }
+    }
 
     private func libraryDidChange() {
         reloadData()
@@ -199,6 +208,7 @@ public final class TimelineView: UIView {
 
     private func configure(keeping anchor: Int?, atEnd wasAtEnd: Bool) {
         needsConfiguration = false
+        pendingReload = false   // the library is read afresh here
         let center = CGPoint(x: bounds.midX, y: bounds.midY)
         let oldColumns = engine.levels.isEmpty ? nil : engine.levels[engine.level].columns
 
@@ -388,6 +398,7 @@ public final class TimelineView: UIView {
             engine.finishSettling()
             syncScrollView()
             refresh()
+            if pendingReload { pendingReload = false; libraryDidChange() }   // at rest without a settle
             return
         }
         engine.zoom(to: level, at: focus)
@@ -643,10 +654,23 @@ extension TimelineView: UIContextMenuInteractionDelegate {
         stand.contentMode = .scaleAspectFill
         stand.clipsToBounds = true
         addSubview(stand)
-        Task { @MainActor [weak stand] in try? await Task.sleep(for: .seconds(1)); stand?.removeFromSuperview() }
+        lifted = stand
         let parameters = UIPreviewParameters()
         parameters.visiblePath = UIBezierPath(roundedRect: stand.bounds, cornerRadius: 6)
         return UITargetedPreview(view: stand, parameters: parameters)
+    }
+
+    /// The menu closing: it shrinks back into the stand-in, which then goes.
+    public func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
+                                       previewForDismissingMenuWithConfiguration configuration: UIContextMenuConfiguration) -> UITargetedPreview? {
+        lifted.map { UITargetedPreview(view: $0) }
+    }
+
+    public func contextMenuInteraction(_ interaction: UIContextMenuInteraction, willEndFor configuration: UIContextMenuConfiguration,
+                                       animator: (any UIContextMenuInteractionAnimating)?) {
+        let stand = lifted
+        lifted = nil
+        if let animator { animator.addCompletion { stand?.removeFromSuperview() } } else { stand?.removeFromSuperview() }
     }
 
     public func contextMenuInteraction(_ interaction: UIContextMenuInteraction,

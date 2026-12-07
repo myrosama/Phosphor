@@ -336,7 +336,11 @@ enum AssetMenuUIKit {
         }
         common += [
             UIAction(title: String(localized: "Kopieren"), image: img("doc.on.doc")) { _ in Task { await AssetActions.copy([a], app: app) } },
-            UIAction(title: String(localized: "Ausblenden"), image: img("eye.slash")) { _ in app.sheet = .confirmHide([a], done: { onRemove?() }) },
+            a.isHidden
+                ? UIAction(title: String(localized: "Einblenden"), image: img("eye")) { _ in
+                    AssetActions.unhide(ids, app: app, timeline: timeline); onRemove?()
+                }
+                : UIAction(title: String(localized: "Ausblenden"), image: img("eye.slash")) { _ in app.sheet = .confirmHide([a], done: { onRemove?() }) },
             UIAction(title: String(localized: "Zum Album hinzufügen"), image: img("rectangle.stack.badge.plus")) { _ in app.sheet = .addToAlbum(ids) },
         ]
         return UIMenu(children: [top] + common)

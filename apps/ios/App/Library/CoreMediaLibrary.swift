@@ -1,5 +1,6 @@
 import AVKit
 import FluidTimeline
+import Photos
 import SwiftUI
 
 /// Photos as FluidTimeline sees them (K8): the whole library (the store's grid, oldest first, phone photos merged in
@@ -60,14 +61,20 @@ final class CoreMediaLibrary: MediaLibrary {
     func index(of id: String) -> Int? {
         if let i = index[id] { return i }
         guard id.hasPrefix(LocalPending.prefix) else { return nil }
-        return BackupEngine.shared.remoteID(forLocal: String(id.dropFirst(LocalPending.prefix.count))).flatMap { index[$0] }
+        return Self.cloudID(ofLocal: id).flatMap { index[$0] }
     }
 
     // MARK: Contents
 
+    /// Hidden, deleted or taken out of an album here: gone from a fixed list at once (the library follows the store).
+    func remove(_ ids: Set<String>) {
+        guard let fixed else { return }
+        show(fixed.filter { !ids.contains($0.id) })
+    }
+
     /// A fixed list, oldest first (only for a library made with one).
     func show(_ assets: [Asset]) {
-        guard fixed != nil else { return }
+        guard fixed != nil, assets != fixed else { return }
         fixed = assets
         cells = assets.map { .asset($0, bucket: "") }
         index = Dictionary(assets.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
@@ -88,12 +95,17 @@ final class CoreMediaLibrary: MediaLibrary {
         index = timeline.gridIndex
         // a phone photo that left the grid because its cloud copy arrived: that copy shows "backed up" for a moment
         for lid in previous where lid.hasPrefix(LocalPending.prefix) && index[lid] == nil {
-            guard let remote = BackupEngine.shared.remoteID(forLocal: String(lid.dropFirst(LocalPending.prefix.count))),
-                  index[remote] != nil else { continue }
+            guard let remote = Self.cloudID(ofLocal: lid), index[remote] != nil else { continue }
             justBackedUp[remote] = Date(); twin[remote] = lid
         }
         scheduleFade()
         onChange?()
+    }
+
+    /// The cloud photo a phone photo became: its edited version where there is one (the library shows that one).
+    static func cloudID(ofLocal id: String) -> String? {
+        let lid = String(id.dropFirst(LocalPending.prefix.count))
+        return BackupEngine.shared.editedID(forLocal: lid) ?? BackupEngine.shared.remoteID(forLocal: lid)
     }
 
     /// D48's marks: not backed up, uploading, backed up (then gone after a few seconds). Cloud photos carry none.
@@ -103,8 +115,10 @@ final class CoreMediaLibrary: MediaLibrary {
             case .uploading: return "arrow.up.circle"
             case .processing: return "checkmark.icloud"
             case .waiting: return "icloud.slash"
-            // not in the library's list (a phone album shows every photo): backed up ones carry no mark
-            case nil: return BackupEngine.shared.remoteID(forLocal: String(id.dropFirst(LocalPending.prefix.count))) == nil ? "icloud.slash" : nil
+            // not in the library's list (a phone album shows every photo): no mark only with its cloud copy in the
+            // library (the engine's record alone outlives a delete on the website)
+            case nil:
+                return Self.cloudID(ofLocal: id).flatMap { timeline.gridIndex[$0] } == nil ? "icloud.slash" : nil
             }
         }
         return justBackedUp[id] != nil ? "checkmark.icloud" : nil
@@ -179,13 +193,23 @@ final class CoreMediaLibrary: MediaLibrary {
         let task = Task { @MainActor in
             await Task.yield()
             let img = id.hasPrefix(LocalPending.prefix) ? await ImageCache.shared.load(id, .original) : await OriginalImages.shared.load(id)
-            guard !Task.isCancelled, let cg = img?.cgImage else { return }
+            guard !Task.isCancelled, let img else { return }
+            // the page draws a CGImage as is: a camera's sideways original is turned upright first
+            guard let cg = img.imageOrientation == .up ? img.cgImage
+                    : await Task.detached(priority: .userInitiated, operation: { Self.upright(img) }).value,
+                  !Task.isCancelled else { return }
             #if DEBUG
             PerfLog.mark("D44 original arrived: \(cg.width)×\(cg.height)")
             #endif
             handler(cg, true)
         }
         return Request(task: task)
+    }
+
+    nonisolated private static func upright(_ img: UIImage) -> CGImage? {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        return UIGraphicsImageRenderer(size: img.size, format: format).image { _ in img.draw(at: .zero) }.cgImage
     }
 
     /// Settings → "Download originals on mobile data" (D44, off by default).
@@ -220,11 +244,22 @@ final class CoreMediaLibrary: MediaLibrary {
     /// the cloud — a v2 video from the core, a v1 video from the worker (D38).
     func playerItem(at i: Int) async -> AVPlayerItem? {
         guard let a = asset(at: i), a.isVideo else { return nil }
+        // a phone-only video kept in iCloud (Optimize Storage): PhotoKit fetches it; never the worker for a local id
+        if a.id.hasPrefix(LocalPending.prefix) { return await Self.phoneVideo(String(a.id.dropFirst(LocalPending.prefix.count))) }
         let av: AVAsset? = if LocalCopy.allowed, let local = await LocalCopy.video(a.id) { local }
-            // a phone-only video not on this phone (in iCloud only) has no cloud copy to ask the worker for
-            else if a.id.hasPrefix(LocalPending.prefix) { nil }
             else { ImmichClient.shared.videoURL(a.id).map { ImmichClient.shared.avAsset($0) } }
         return av.map { AVPlayerItem(asset: $0) }
+    }
+
+    nonisolated private static func phoneVideo(_ lid: String) async -> AVPlayerItem? {
+        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [lid], options: nil).firstObject else { return nil }
+        let o = PHVideoRequestOptions()
+        o.isNetworkAccessAllowed = true
+        o.deliveryMode = .automatic
+        let item: SendableItem = await withCheckedContinuation { c in
+            PHImageManager.default().requestPlayerItem(forVideo: asset, options: o) { item, _ in c.resume(returning: SendableItem(item: item)) }
+        }
+        return item.item
     }
 
     /// Sound as in Photos: on with the silent switch on, other apps' audio back once it stops.
@@ -242,5 +277,14 @@ final class CoreMediaLibrary: MediaLibrary {
 extension Date {
     /// A wall-clock date (`Asset.date`: the time on the camera's clock, kept in a UTC calendar) as the instant that
     /// shows the same clock time in this phone's time zone: FluidTimeline formats dates in the phone's zone.
-    var wallClockHere: Date { addingTimeInterval(-TimeInterval(TimeZone.current.secondsFromGMT(for: self))) }
+    var wallClockHere: Date { wallClock(in: .current) }
+
+    func wallClock(in zone: TimeZone) -> Date {
+        // the offset at the resulting instant (not at the wall-clock reading), so times near a DST change are right
+        let guess = addingTimeInterval(-TimeInterval(zone.secondsFromGMT(for: self)))
+        return addingTimeInterval(-TimeInterval(zone.secondsFromGMT(for: guess)))
+    }
 }
+
+/// PhotoKit's player item, across the callback (it is only handed over, never shared).
+private struct SendableItem: @unchecked Sendable { let item: AVPlayerItem? }

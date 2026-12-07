@@ -24,6 +24,8 @@ struct ShareOptions: Codable, Equatable {
 enum ShareService {
     static func share(_ ids: [String], app: AppModel) async {
         guard !ids.isEmpty else { return }
+        // Hidden unlocked now: if it locks again (the app left the screen) before the files are ready, nothing opens
+        let unlocked = app.privateUnlocked
         let api = ImmichClient.shared
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("teilen", isDirectory: true)
         try? FileManager.default.removeItem(at: dir)
@@ -42,7 +44,14 @@ enum ShareService {
             RecentStore.add(id, to: .recentlyShared)
         }
         app.busy = nil
+        // cancelled (the viewer went), signed out, or Hidden locked again meanwhile: the share sheet must not open
+        guard !Task.isCancelled, ImmichClient.shared.isLoggedIn, !(unlocked && !app.privateUnlocked) else { clear(); return }
         present(files)
+    }
+
+    /// The shared originals' copies (hidden ones too): gone when the share sheet closes and at sign-out.
+    static func clear() {
+        try? FileManager.default.removeItem(at: FileManager.default.temporaryDirectory.appendingPathComponent("teilen", isDirectory: true))
     }
 
     /// Datei nach den Optionen umschreiben: Ort/Bildunterschrift entfernen, Fotos als JPEG, Videos als H.264 (MP4).
@@ -93,6 +102,7 @@ enum ShareService {
     static func present(_ files: [URL]) {
         guard !files.isEmpty, let top = topController() else { return }
         let vc = UIActivityViewController(activityItems: files, applicationActivities: nil)
+        vc.completionWithItemsHandler = { _, _, _, _ in clear() }
         vc.popoverPresentationController?.sourceView = top.view
         top.present(vc, animated: true)
     }

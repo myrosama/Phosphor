@@ -63,8 +63,10 @@ final class LocalPending {
             try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled else { return }   // a newer refresh runs instead (never "no photos" for this)
             guard let input = snapshot() else { return apply([]) }
-            // PhotoKit is read off the main thread: a whole library (85,000 photos) takes a few hundred ms
-            let items = await Task.detached(priority: .userInitiated) { Self.collect(input) }.value
+            // PhotoKit is read off the main thread: a whole library (85,000 photos) takes a few hundred ms; a newer
+            // refresh cancels this one, its PhotoKit pass included
+            let work = Task.detached(priority: .userInitiated) { Self.collect(input) }
+            let items = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
             guard !Task.isCancelled else { return }
             apply(items)
         }
@@ -72,7 +74,7 @@ final class LocalPending {
 
     /// What `collect` needs from the main actor, copied once.
     private struct Input: Sendable {
-        let backedUp: [String: (remote: String, edited: String?)]
+        let backedUp: [String: BackupEngine.Entry]
         let uploading: [String: Double]
         let inTimeline: [String: Int]
         /// Cloud photos hidden (the library leaves them out): their phone copies stay out too.
@@ -96,7 +98,8 @@ final class LocalPending {
         o.predicate = NSPredicate(format: "mediaType == %d OR mediaType == %d", PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
         o.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
         var out: [(Asset, Badge)] = []
-        PHAsset.fetchAssets(with: o).enumerateObjects { a, _, _ in
+        PHAsset.fetchAssets(with: o).enumerateObjects { a, _, stop in
+            if Task.isCancelled { stop.pointee = true; return }
             if let cutoff = input.cutoff, (a.creationDate ?? .distantPast) < cutoff { return }
             let lid = a.localIdentifier
             let done = input.backedUp[lid]
@@ -133,6 +136,7 @@ final class LocalPending {
         guard reloadTask == nil else { return }
         reloadTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(6))
+            guard !Task.isCancelled else { return }   // cleared at sign-out: no reload of the old account
             reloadTask = nil
             await timeline?.reload()
             refresh()
@@ -155,6 +159,8 @@ final class LocalPending {
         let px: CGSize = switch size {
         case .thumbnail: CGSize(width: 360, height: 360)
         case .preview: CGSize(width: 1440, height: 1440)
+        // the viewer's original, as the cloud's (`OriginalImages`): 4096 px at most, a 48 MP photo is ~190 MB decoded
+        case .original: CGSize(width: 4096, height: 4096)
         default: PHImageManagerMaximumSize
         }
         let o = PHImageRequestOptions()

@@ -81,3 +81,38 @@ final class PictureSizeTests: XCTestCase {
         XCTAssertEqual(CoreMediaLibrary.size(for: .original(zoomed: true)), .original)
     }
 }
+
+/// A collection's grid is a fixed list: a photo hidden, deleted or taken out of the album here leaves it at once, and
+/// an unchanged list does not reload the grid (K8 Gate 3 round 2).
+@MainActor final class FixedListTests: XCTestCase {
+    private func a(_ id: String) -> Asset {
+        Asset(id: id, isImage: true, isFavorite: false, date: Date(timeIntervalSince1970: 0), ratio: 1, durationMs: nil,
+              livePhotoVideoId: nil, city: nil, country: nil)
+    }
+
+    func testRemovedPhotosLeaveAndUnchangedListsStay() {
+        let lib = CoreMediaLibrary(timeline: TimelineStore(), assets: [a("1"), a("2"), a("3")])
+        var reloads = 0
+        lib.onChange = { reloads += 1 }
+        lib.remove(["2"])
+        XCTAssertEqual((0..<lib.count).map { lib.item(at: $0).id }, ["1", "3"])
+        XCTAssertEqual(lib.index(of: "3"), 1)
+        XCTAssertNil(lib.index(of: "2"))
+        lib.show([a("1"), a("3")])
+        XCTAssertEqual(reloads, 1, "the same list again must not reload the grid")
+        XCTAssertEqual(lib.item(at: 99).id, "", "out of range: an empty item, never a crash")
+    }
+}
+
+/// Near a daylight-saving change the offset of the resulting instant counts, not the wall-clock reading's.
+final class WallClockDSTTests: XCTestCase {
+    func testTheHourAfterTheSpringChangeKeepsItsReading() {
+        let berlin = TimeZone(identifier: "Europe/Berlin")!
+        var cal = Calendar(identifier: .gregorian); cal.timeZone = berlin
+        for (h, m) in [(3, 30), (1, 30), (12, 0)] {   // after the 02:00→03:00 jump, before it, and midday
+            let wall = DateParsing.day("2026-03-29")!.addingTimeInterval(TimeInterval(h * 3600 + m * 60))
+            let c = cal.dateComponents([.hour, .minute], from: wall.wallClock(in: berlin))
+            XCTAssertEqual([c.hour, c.minute], [h, m], "\(h):\(m)")
+        }
+    }
+}

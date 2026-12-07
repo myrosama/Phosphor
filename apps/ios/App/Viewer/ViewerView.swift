@@ -397,6 +397,12 @@ final class OriginalImages {
 
     func cached(_ id: String) -> UIImage? { cache.first { $0.0 == id }?.1 }
 
+    /// Sign-out: the last account's originals leave memory.
+    func clear() {
+        running.values.forEach { $0.cancel() }
+        running = [:]; cache = []
+    }
+
     func load(_ id: String) async -> UIImage? {
         if let hit = cached(id) { return hit }
         if Connectivity.shared.serverOffline { return nil }

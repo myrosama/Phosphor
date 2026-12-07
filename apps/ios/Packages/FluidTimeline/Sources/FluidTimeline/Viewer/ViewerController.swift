@@ -17,13 +17,16 @@ public protocol ViewerControllerDelegate: AnyObject {
     func viewer(_ viewer: ViewerController, menuForItemAt index: Int) -> UIMenu?
     /// Shares the item (e.g. its original). False: the viewer shares the picture on screen.
     func viewer(_ viewer: ViewerController, shareItemAt index: Int, from source: UIView) -> Bool
-    /// The trash button (`showsDeleteButton`) was tapped: confirm and delete.
+    /// Whether this item has a trash button (checked on every page).
+    func viewer(_ viewer: ViewerController, canDeleteItemAt index: Int) -> Bool
+    /// The trash button was tapped: confirm and delete.
     func viewer(_ viewer: ViewerController, deleteItemAt index: Int, from source: UIView)
 }
 
 public extension ViewerControllerDelegate {
     func viewer(_ viewer: ViewerController, menuForItemAt index: Int) -> UIMenu? { nil }
     func viewer(_ viewer: ViewerController, shareItemAt index: Int, from source: UIView) -> Bool { false }
+    func viewer(_ viewer: ViewerController, canDeleteItemAt index: Int) -> Bool { false }
     func viewer(_ viewer: ViewerController, deleteItemAt index: Int, from source: UIView) {}
 }
 
@@ -60,9 +63,6 @@ public final class ViewerController: UIViewController {
     private let moreButton = Glass.button(symbol: "ellipsis", label: localized("More"))
     private let deleteButton = Glass.button(symbol: "trash", label: localized("Delete"))
 
-    /// A trash button at the bottom right; the delegate confirms and deletes.
-    public var showsDeleteButton = false
-
     private lazy var driver = DisplayLinkDriver { [weak self] in self?.tick($0) }
     private var heroRect = SpringRect(.zero)
     private var heroRequest: (any MediaRequest)?
@@ -96,7 +96,7 @@ public final class ViewerController: UIViewController {
     private var video: VideoPlayback?
     @MainActor private final class VideoPlayback {
         var index: Int
-        let id: String
+        var id: String
         let controller = AVPlayerViewController()
         var task: Task<Void, Never>?
         var ready: NSKeyValueObservation?
@@ -230,12 +230,10 @@ public final class ViewerController: UIViewController {
         topBar.frame = CGRect(x: x, y: top + 4, width: wide, height: 44)
         backButton.frame = CGRect(x: 20, y: 0, width: 44, height: 44)
         moreButton.frame = CGRect(x: wide - 20 - 44, y: 0, width: 44, height: 44)
-        moreButton.isHidden = delegate.map { $0.viewer(self, menuForItemAt: currentIndex) == nil } ?? true
         layoutTitle()
         bottomBar.frame = CGRect(x: x, y: bounds.height - bottom - 48, width: wide, height: 48)
         shareButton.frame = CGRect(x: 28, y: 0, width: 48, height: 48)
         deleteButton.frame = CGRect(x: wide - 28 - 48, y: 0, width: 48, height: 48)
-        deleteButton.isHidden = !showsDeleteButton
         actionPill.frame = CGRect(x: wide / 2 - 58, y: 0, width: 116, height: 48)
         favoriteButton.frame = CGRect(x: 4, y: 0, width: 54, height: 48)
         infoButton.frame = CGRect(x: 58, y: 0, width: 54, height: 48)
@@ -260,7 +258,7 @@ public final class ViewerController: UIViewController {
             var moved: [Int: PageView] = [:]
             for (_, page) in pages {
                 if let pid = page.itemID, let i = library.index(of: pid), moved[i] == nil {
-                    page.move(to: i)
+                    page.move(to: i, id: library.item(at: i).id)
                     moved[i] = page
                 } else {
                     page.prepareForReuse()
@@ -270,16 +268,18 @@ public final class ViewerController: UIViewController {
             }
             pages = moved
             if let video {
-                if let i = library.index(of: video.id) { video.index = i } else { detachVideo() }
+                if let i = library.index(of: video.id) { video.index = i; video.id = library.item(at: i).id } else { detachVideo() }
             }
             currentIndex = now
             filmstrip.count = library.count
             filmstrip.reload()
+            filmstrip.setPosition(CGFloat(currentIndex))
             updateItemDetails()
             view.setNeedsLayout()
             view.layoutIfNeeded()
             updatePages()
             delegate?.viewer(self, didShowItemAt: currentIndex)
+            if video == nil { attachVideo() }   // a player still in place keeps its state (paused stays paused)
             return
         }
         for (_, page) in pages {
@@ -293,10 +293,12 @@ public final class ViewerController: UIViewController {
         currentIndex = currentID.flatMap { library.index(of: $0) } ?? min(currentIndex, library.count - 1)
         filmstrip.count = library.count
         filmstrip.reload()
+        filmstrip.setPosition(CGFloat(currentIndex))
         updateItemDetails()
         view.setNeedsLayout()
         view.layoutIfNeeded()
         delegate?.viewer(self, didShowItemAt: currentIndex)
+        attachVideo()
     }
 
     private func layoutTitle() {
@@ -732,6 +734,9 @@ public final class ViewerController: UIViewController {
 
     private func updateItemDetails() {
         let item = library.item(at: currentIndex)
+        // per photo: a phone-only photo and a cloud photo can sit side by side
+        moreButton.isHidden = delegate?.viewer(self, menuForItemAt: currentIndex) == nil
+        deleteButton.isHidden = delegate?.viewer(self, canDeleteItemAt: currentIndex) != true
         if let date = item.creationDate {
             let calendar = Calendar.current
             let isRecent = calendar.dateComponents([.day], from: date, to: Date()).day ?? 100 < 6
@@ -796,7 +801,9 @@ extension ViewerController {
         video = playback
         playback.task = Task { [weak self, library] in
             let item = await library.playerItem(at: index)
-            guard let self, let item, video === playback, state == .open, currentIndex == index, let page = pages[index] else { return }
+            // the photo may have moved in the library meanwhile: follow it by id
+            guard let self, let item, video === playback, state == .open, currentID == playback.id,
+                  let page = pages[currentIndex] else { return }
             let controller = playback.controller
             // no picture in picture: without background audio it does nothing, and with it a video would play on
             // where no clean-up reaches it (after sign-out, say)
@@ -826,11 +833,11 @@ extension ViewerController {
     private func settled() {
         dwell?.cancel()
         guard state == .open, library.count > 0, !library.item(at: currentIndex).isVideo else { return }
-        let index = currentIndex
+        let id = currentID
         dwell = Task { [weak self] in
             try? await Task.sleep(for: .seconds(1))
-            guard let self, !Task.isCancelled, state == .open, currentIndex == index else { return }
-            pages[index]?.loadOriginal()
+            guard let self, !Task.isCancelled, state == .open, currentID == id else { return }
+            pages[currentIndex]?.loadOriginal()
         }
     }
 

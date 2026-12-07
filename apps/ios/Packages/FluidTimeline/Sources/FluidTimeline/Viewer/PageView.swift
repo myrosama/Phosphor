@@ -83,7 +83,8 @@ final class PageView: UIView {
     func videoDetached() { playButton.isHidden = !isVideo }
 
     /// The same item at a new place in the library (items were inserted or removed before it).
-    func move(to index: Int) { self.index = index }
+    /// `id`: the item's id there (a phone photo whose upload landed is now its cloud copy).
+    func move(to index: Int, id: String) { self.index = index; itemID = id }
 
     func prepareForReuse() {
         request?.cancel()

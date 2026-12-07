@@ -1,3 +1,4 @@
+import Photos
 import SwiftUI
 
 /// Einstellungen und Fortschritt des iPhone-Backups (aus dem Konto-Menü in „Sammlungen“).
@@ -11,6 +12,7 @@ struct BackupView: View {
         @Bindable var engine = engine
         NavigationStack {
             List {
+                Section { BackupProgress(engine: engine) }
                 Section {
                     HStack(spacing: 14) {
                         Image(systemName: icon).font(.system(size: 28, weight: .semibold)).foregroundStyle(tint)
@@ -165,5 +167,74 @@ private struct OfflineSection: View {
             Text(String(localized: "\(n.formatted()) von \(sync.total.formatted()) · \(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file))"))
                 .monospacedDigit()
         }
+    }
+}
+
+
+/// D49: how much of this iPhone is backed up, and how the current run goes (speed and time left, measured here over
+/// the last few minutes). The operator during D42: the backup "gives 0 info about the status".
+private struct BackupProgress: View {
+    let engine: BackupEngine
+    @State private var onPhone: Int?
+    @State private var samples: [(at: Date, done: Int)] = []
+
+    var body: some View {
+        let done = engine.backedUpCount
+        let share = onPhone.map { $0 > 0 ? min(Double(done) / Double($0), 1) : 0 } ?? 0
+        HStack(spacing: 18) {
+            ZStack {
+                Circle().stroke(.quaternary, lineWidth: 9)
+                Circle().trim(from: 0, to: share).stroke(Color.accentColor.gradient, style: StrokeStyle(lineWidth: 9, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                Text(share.formatted(.percent.precision(.fractionLength(0)))).font(.headline.monospacedDigit())
+            }
+            .frame(width: 72, height: 72)
+            .animation(.snappy, value: share)
+            VStack(alignment: .leading, spacing: 4) {
+                if let onPhone {
+                    Text("\(done.formatted()) of \(onPhone.formatted()) backed up").font(.headline).contentTransition(.numericText())
+                }
+                if engine.running, engine.total > 0 {
+                    Text(runLine).font(.subheadline).foregroundStyle(.secondary).contentTransition(.numericText())
+                    // shortcut: foreground only until background sending (K8 Phase C, BGContinuedProcessingTask)
+                    Text("Keep the app open: the backup pauses when you leave it.").font(.footnote).foregroundStyle(.orange)
+                }
+            }
+        }
+        .padding(.vertical, 6)
+        .accessibilityElement(children: .combine)
+        .task {
+            // the phone's own count, read again now and then (photos come and go)
+            while !Task.isCancelled {
+                onPhone = await Task.detached(priority: .utility) { Self.photosOnPhone() }.value
+                try? await Task.sleep(for: .seconds(30))
+            }
+        }
+        .task {
+            while !Task.isCancelled {
+                let now = Date()
+                samples = (samples + [(now, engine.finished)]).filter { now.timeIntervalSince($0.at) < 300 }
+                try? await Task.sleep(for: .seconds(5))
+            }
+        }
+    }
+
+    /// "12 of 5,646 this run · 14 a minute · about 6 h left", from the last five minutes.
+    private var runLine: String {
+        var parts = [String(localized: "\(engine.finished.formatted()) of \(engine.total.formatted()) this run")]
+        if let first = samples.first, let last = samples.last, last.at.timeIntervalSince(first.at) >= 30, last.done > first.done {
+            let perMinute = Double(last.done - first.done) / (last.at.timeIntervalSince(first.at) / 60)
+            parts.append(String(localized: "\(Int(perMinute.rounded()).formatted()) a minute"))
+            let left = Double(engine.total - engine.finished) / perMinute * 60
+            let f = DateComponentsFormatter(); f.allowedUnits = left >= 3600 ? [.day, .hour] : [.minute]; f.unitsStyle = .abbreviated
+            if let text = f.string(from: left) { parts.append(String(localized: "about \(text) left")) }
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    nonisolated private static func photosOnPhone() -> Int {
+        let o = PHFetchOptions()
+        o.predicate = NSPredicate(format: "mediaType == %d OR mediaType == %d", PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
+        return PHAsset.fetchAssets(with: o).count
     }
 }

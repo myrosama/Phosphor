@@ -111,7 +111,7 @@ final class BackupEngine {
 
     /// `tagged`: Kategorie-Tags (Bildschirmfotos, Panoramen …) sind sicher auf dem Server; nil = noch nachholen.
     /// `editedAt`: Stand der Bearbeitung (Änderungsdatum in Fotos), die als `edited` auf dem Server liegt.
-    struct Entry: Codable { var remote: String; var edited: String?; var tagged: Bool?; var editedAt: Date? }
+    struct Entry: Codable, Sendable { var remote: String; var edited: String?; var tagged: Bool?; var editedAt: Date? }
 
     private func save() {
         let d = UserDefaults.standard
@@ -655,8 +655,9 @@ final class BackupEngine {
     /// Für die Mediathek: Sicherungsstand dieses Kontos kennen, ohne einen Lauf zu starten
     func useAccount(_ user: String) { if !user.isEmpty { loadState(user: user) } }
     func remoteID(forLocal lid: String) -> String? { state[lid]?.remote }
-    /// Every phone photo already backed up, for the library's merge (D48): read once per refresh, off the main thread.
-    var backedUp: [String: (remote: String, edited: String?)] { state.mapValues { ($0.remote, $0.edited) } }
+    /// Every phone photo already backed up, for the library's merge (D48): the map as it is (copy on write, no work on
+    /// the main thread); the merge reads it off the main thread.
+    var backedUp: [String: Entry] { state }
     /// Server-ID der zuletzt gesicherten bearbeiteten Fassung (liegt oben auf dem Stapel, das Original darunter).
     func editedID(forLocal lid: String) -> String? { state[lid]?.edited }
 

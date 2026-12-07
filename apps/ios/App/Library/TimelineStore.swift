@@ -148,6 +148,7 @@ final class TimelineStore {
         guard id != user else { return false }
         let first = user.isEmpty
         user = id; UserDefaults.standard.set(id, forKey: "timeline.user")
+        hiddenNow = Set(UserDefaults.standard.stringArray(forKey: "hiddenNow.\(id)") ?? [])
         // Erster Start: angezeigt wird schon dieses Konto → nur speichern, nicht neu aufbauen.
         if first { await reload(); return true }
         generation += 1
@@ -459,7 +460,11 @@ final class TimelineStore {
 
     /// Every hidden cloud photo the store knows of, and the ones just hidden here (before their month is read again).
     var hiddenIDs: Set<String> { data.values.reduce(into: hiddenNow) { $0.formUnion($1.hidden) } }
-    @ObservationIgnored private var hiddenNow: Set<String> = []
+    /// Hidden here: kept on the phone (per account) until the months say so themselves, because Hide takes the photo
+    /// out of the core's index at once and a relaunch before the next sync would otherwise forget it.
+    @ObservationIgnored private var hiddenNow: Set<String> = [] {
+        didSet { if !user.isEmpty { UserDefaults.standard.set(Array(hiddenNow.prefix(5_000)), forKey: "hiddenNow.\(user)") } }
+    }
     func markHidden(_ ids: [String], _ hidden: Bool) {
         if hidden { hiddenNow.formUnion(ids) } else {
             hiddenNow.subtract(ids)
@@ -467,7 +472,11 @@ final class TimelineStore {
         }
     }
 
+    /// Deleted here this session: out of every list at once, Hidden's included.
+    @ObservationIgnored private(set) var removedIDs: Set<String> = []
+
     func remove(_ id: String) {
+        removedIDs.insert(id)
         CoreBridge.assetRemoved(id)
         for (k, d) in data where d.assets?.contains(where: { $0.id == id }) == true {
             d.set(d.assets!.filter { $0.id != id }); forget(k)
@@ -481,7 +490,8 @@ final class TimelineStore {
         user = ""; UserDefaults.standard.removeObject(forKey: "timeline.user")
         generation += 1
         loadAllTask?.cancel(); loadAllTask = nil
-        buckets = []; data = [:]; restored = false; hiddenNow = []; localAssets = []
+        UserDefaults.standard.removeObject(forKey: "hiddenNow.\(user)")
+        buckets = []; data = [:]; restored = false; hiddenNow = []; localAssets = []; removedIDs = []
         allLoaded = []; gridCells = []; gridIndex = [:]; version += 1
     }
 }

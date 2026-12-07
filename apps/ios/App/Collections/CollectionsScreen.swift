@@ -50,7 +50,8 @@ struct CollectionsScreen: View {
         }
         .task {
             if !model.loaded { await model.load() }
-            phoneAlbums = await PhoneAlbum.all()
+            await timeline.loadAll()   // every month's hidden photos known before the phone's albums are read
+            phoneAlbums = await PhoneAlbum.all(without: PhoneAlbum.hiddenInCloud(timeline))
         }
         .task(id: timeline.version) {
             let all = timeline.allLoaded
@@ -103,6 +104,7 @@ struct CollectionsScreen: View {
                                 AlbumCard(cover: a.albumThumbnailAssetId, title: a.albumName, count: a.assetCount)
                             }
                             .buttonStyle(.plain)
+                            .albumContextMenu(a)   // share, add photos, rename, folders, delete (asked), pin
                         }
                     }
                     .scrollTargetLayout()
@@ -301,6 +303,7 @@ struct CollectionGridScreen: View {
     let place: CollectionPlace
     @Environment(TimelineStore.self) private var timeline
     @State private var library: CoreMediaLibrary?
+    @State private var loaded: [Asset] = []
     @State private var empty = false
 
     var body: some View {
@@ -309,6 +312,16 @@ struct CollectionGridScreen: View {
         }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
+        // hidden or deleted meanwhile (here, in the viewer, a long press or the selection bar): out of this grid too
+        .task(id: timeline.version) { library?.show(visible(loaded)) }
+    }
+
+    /// What may still show: the Hidden grid keeps what is still hidden; elsewhere a cloud photo must still be in the
+    /// library (every month is loaded before a collection is read) and not hidden. Phone photos stay (their own rule).
+    private func visible(_ assets: [Asset]) -> [Asset] {
+        let hidden = timeline.hiddenIDs, removed = timeline.removedIDs
+        if case .category(.hidden) = place { return assets.filter { hidden.contains($0.id) && !removed.contains($0.id) } }
+        return assets.filter { $0.id.hasPrefix(LocalPending.prefix) || (timeline.gridIndex[$0.id] != nil && !hidden.contains($0.id)) }
     }
 
     @ViewBuilder private var grid: some View {
@@ -316,12 +329,16 @@ struct CollectionGridScreen: View {
             ContentUnavailableView(title, systemImage: "photo.on.rectangle", description: Text("Dieses Album ist leer."))
         } else if let library {
             // full screen like the library, told where the navigation bar and the tab bar are
-            GeometryReader { g in FluidGrid(library: { library }, insets: g.safeAreaInsets).ignoresSafeArea() }
+            GeometryReader { g in
+                FluidGrid(albumID: albumID, library: { library }, insets: g.safeAreaInsets).ignoresSafeArea()
+            }
         } else {
             ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
                 .task { await load() }
         }
     }
+
+    private var albumID: String? { if case .album(let a) = place { a.id } else { nil } }
 
     private var title: String {
         switch place {
@@ -333,16 +350,18 @@ struct CollectionGridScreen: View {
     }
 
     private func load() async {
+        await timeline.loadAll()   // `visible` reads the whole library
         let assets: [Asset] = switch place {
         case .category(let c): await CategoryLoader.load(c, timeline: timeline)
         case .album(let a): (try? await ImmichClient.shared.albumAssets(a.id)) ?? []
-        case .phoneAlbum(let id, _): await PhoneAlbum.assets(id)
+        case .phoneAlbum(let id, _): await PhoneAlbum.assets(id, without: PhoneAlbum.hiddenInCloud(timeline))
         case .allAlbums: []
         }
         // oldest first, the newest at the bottom, as the library
-        let sorted = assets.sorted { $0.date < $1.date }
-        empty = sorted.isEmpty
-        library = CoreMediaLibrary(timeline: timeline, assets: sorted)
+        loaded = assets.sorted { $0.date < $1.date }
+        let shown = place == .category(.hidden) ? loaded : visible(loaded)
+        empty = shown.isEmpty
+        library = CoreMediaLibrary(timeline: timeline, assets: shown)
     }
 }
 
@@ -354,7 +373,13 @@ struct PhoneAlbum: Identifiable, Sendable {
     /// The newest photo's PhotoKit id.
     let cover: String?
 
-    static func all() async -> [PhoneAlbum] {
+    /// Phone photos whose cloud copy is hidden: never shown outside Hidden's lock, not even as a cover (D48 fails closed).
+    @MainActor static func hiddenInCloud(_ timeline: TimelineStore) -> Set<String> {
+        let hidden = timeline.hiddenIDs
+        return Set(BackupEngine.shared.backedUp.compactMap { hidden.contains($0.value.remote) ? $0.key : nil })
+    }
+
+    static func all(without hidden: Set<String>) async -> [PhoneAlbum] {
         let s = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard s == .authorized || s == .limited else { return [] }
         return await Task.detached(priority: .utility) {
@@ -362,20 +387,27 @@ struct PhoneAlbum: Identifiable, Sendable {
             let albums = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .any, options: nil)
             albums.enumerateObjects { c, _, _ in
                 let assets = PHAsset.fetchAssets(in: c, options: media(ascending: true))
-                guard assets.count > 0 else { return }
-                out.append(PhoneAlbum(id: c.localIdentifier, title: c.localizedTitle ?? "", count: assets.count,
-                                      cover: assets.lastObject?.localIdentifier))
+                var count = assets.count, cover: String?
+                if hidden.isEmpty { cover = assets.lastObject?.localIdentifier } else {
+                    assets.enumerateObjects(options: .reverse) { a, _, _ in
+                        if hidden.contains(a.localIdentifier) { count -= 1 } else if cover == nil { cover = a.localIdentifier }
+                    }
+                }
+                guard count > 0 else { return }
+                out.append(PhoneAlbum(id: c.localIdentifier, title: c.localizedTitle ?? "", count: count, cover: cover))
             }
             return out
         }.value
     }
 
     /// The album's photos as phone photos (`local:` ids), oldest first; their marks say what is backed up.
-    static func assets(_ id: String) async -> [Asset] {
+    static func assets(_ id: String, without hidden: Set<String>) async -> [Asset] {
         await Task.detached(priority: .userInitiated) {
             guard let c = PHAssetCollection.fetchAssetCollections(withLocalIdentifiers: [id], options: nil).firstObject else { return [] }
             var out: [Asset] = []
-            PHAsset.fetchAssets(in: c, options: media(ascending: true)).enumerateObjects { a, _, _ in out.append(LocalPending.asset(a)) }
+            PHAsset.fetchAssets(in: c, options: media(ascending: true)).enumerateObjects { a, _, _ in
+                if !hidden.contains(a.localIdentifier) { out.append(LocalPending.asset(a)) }
+            }
             return out
         }.value
     }

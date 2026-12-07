@@ -37,7 +37,8 @@ struct SettingsScreen: View {
                     .foregroundStyle(.primary)
                     Toggle(isOn: $engine.enabled) { Label("Fotos sichern", systemImage: "icloud.and.arrow.up") }
                     Toggle(isOn: $engine.wifiOnly) { Label("Nur im WLAN", systemImage: "wifi") }
-                    DailyLimit()
+                    // the core applies the limit to v2 backups only (D46); v1 sends as before
+                    if engine.v2Enabled { DailyLimit() }
                 } header: { Text("Backup") }
 
                 Section {

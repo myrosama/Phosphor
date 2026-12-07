@@ -82,6 +82,7 @@ final class AppModel {
         CoreBridge.signOut(); ImmichClient.shared.logout(); timeline.clearCache(); LocalCopy.reset()
         // nothing of this account's screens carries into the next sign-in (a search for a place, a selection)
         searchText = ""; tab = .library; lastTab = .library; endSelection(); LocalPending.shared.clear()
+        privateUnlocked = false; OriginalImages.shared.clear(); ShareService.clear()   // originals in memory, share copies
         // alles vom Konto vom Gerät löschen: Offline-Vorschauen, Bild-Speicher (GitHub-Issue #8)
         OfflineSync.shared.stop(); OfflineStore.shared.clear(); ImageCache.shared.purge()
         // Liste heikler Fotos (IDs) des Kontos

@@ -40,6 +40,9 @@ final class ImmichClient: NSObject, URLSessionDelegate, @unchecked Sendable {
         return URLSession(configuration: c)
     }()
     private var session: URLSession!
+    /// Originals from the worker (when the core's media server is not up): never into the 1 GB disk cache (D44,
+    /// K8 Gate 3 round 2). Same delegate, so the same certificate checks.
+    private var noStore: URLSession!
     private let anchor: SecCertificate? = {
         guard let url = Bundle.main.url(forResource: "HeimnetzCA", withExtension: "der"),
               let data = try? Data(contentsOf: url) else { return nil }
@@ -58,6 +61,11 @@ final class ImmichClient: NSObject, URLSessionDelegate, @unchecked Sendable {
         cfg.httpMaximumConnectionsPerHost = 8
         cfg.timeoutIntervalForRequest = 30
         session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+        let bare = URLSessionConfiguration.default
+        bare.urlCache = nil
+        bare.requestCachePolicy = .reloadIgnoringLocalCacheData
+        bare.timeoutIntervalForRequest = 60
+        noStore = URLSession(configuration: bare, delegate: self, delegateQueue: nil)
         // The session now lives in the core and its Keychain item (CoreBridge, I4); a token an earlier build kept goes.
         Keychain.set(nil, for: "accessToken")
         #if DEBUG
@@ -417,7 +425,8 @@ final class ImmichClient: NSObject, URLSessionDelegate, @unchecked Sendable {
     func data(_ url: URL) async throws -> Data {
         if let b = mediaBase(of: url) { return try await mediaData(url, base: b.base, grid: b.grid) }
         let (d, resp): (Data, URLResponse)
-        do { (d, resp) = try await session.data(for: try authorized(url)); Connectivity.report(nil) }
+        let s: URLSession = url.path.hasSuffix("/original") ? noStore : session
+        do { (d, resp) = try await s.data(for: try authorized(url)); Connectivity.report(nil) }
         catch { Connectivity.report(error); throw error }
         guard let h = resp as? HTTPURLResponse, (200..<300).contains(h.statusCode) else {
             throw APIError.http((resp as? HTTPURLResponse)?.statusCode ?? 0, "Medien")
