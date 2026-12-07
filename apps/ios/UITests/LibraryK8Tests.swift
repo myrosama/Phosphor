@@ -1,0 +1,49 @@
+import XCTest
+
+/// K8 Gate 2 on the Simulator: the FluidTimeline library opens a photo out of its tile, pages, closes it by dragging
+/// down and by the back button, and zooms the grid. Screenshots are attached at every step (`xcresulttool export
+/// attachments`). Needs a signed-in app and TEST_RUNNER_DC_TEST_K8=1; it never signs in or out.
+final class LibraryK8Tests: XCTestCase {
+    func testOpenPageCloseZoom() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(en)"]
+        app.launch()
+        // FluidTimeline's tiles are accessibility elements labelled "Photo, <date>" / "Video, <date>"
+        let tiles = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'Photo,' OR label BEGINSWITH 'Video,'"))
+        XCTAssert(tiles.firstMatch.waitForExistence(timeout: 30), app.debugDescription)
+        if app.buttons["Not Now"].waitForExistence(timeout: 3) { app.buttons["Not Now"].tap() }
+        sleep(2)
+        shot("1-grid")
+
+        let visible = tiles.allElementsBoundByIndex.filter(\.isHittable)
+        try XCTUnwrap(visible.first { $0.label.hasPrefix("Photo,") } ?? visible.first).tap()
+        usleep(120_000); shot("2-opening")
+        sleep(1); shot("3-open")
+
+        app.swipeLeft(); sleep(1); shot("4-paged")
+
+        let mid = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45))
+        // a short drag springs back; a long one closes into the tile
+        mid.press(forDuration: 0.05, thenDragTo: mid.withOffset(CGVector(dx: 0, dy: 90)), withVelocity: .slow, thenHoldForDuration: 0.3)
+        shot("5-half-drag")
+        sleep(1)
+        mid.press(forDuration: 0.05, thenDragTo: mid.withOffset(CGVector(dx: 30, dy: 320)), withVelocity: 1400, thenHoldForDuration: 0)
+        usleep(150_000); shot("6-closing")
+        sleep(2); shot("7-closed")
+        XCTAssert(app.staticTexts["Library"].exists, app.debugDescription)
+
+        try XCTUnwrap(tiles.allElementsBoundByIndex.last { $0.isHittable }).tap(); sleep(1)
+        app.buttons["Back"].tap(); sleep(2); shot("8-back")
+
+        app.windows.firstMatch.pinch(withScale: 2.2, velocity: 1.5); sleep(2); shot("9-zoomed-in")
+        app.windows.firstMatch.pinch(withScale: 0.3, velocity: -2); sleep(2); shot("10-zoomed-out")
+    }
+
+    private func shot(_ name: String) {
+        let a = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        a.name = name
+        a.lifetime = .keepAlways
+        add(a)
+    }
+}

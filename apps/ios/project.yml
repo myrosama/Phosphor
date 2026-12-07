@@ -17,6 +17,10 @@ settings:
     CODE_SIGN_STYLE: Automatic
     SWIFT_EMIT_LOC_STRINGS: YES
     LOCALIZATION_PREFERS_STRING_CATALOGS: YES
+packages:
+  # FluidMechanics, vendored (K8, D47): the timeline's zoom and the viewer
+  FluidTimeline:
+    path: Packages/FluidTimeline
 targets:
   DCPhotos:
     type: application
@@ -30,6 +34,7 @@ targets:
     dependencies:
       - framework: ../../core/dc-ffi/build/DCCore.xcframework
         embed: false
+      - package: FluidTimeline
     info:
       path: App/Info.plist
       properties:
@@ -39,6 +44,8 @@ targets:
         CFBundleDevelopmentRegion: en
         CFBundleLocalizations: [en, ru]
         UILaunchScreen: {}
+        # 120 Hz on ProMotion iPhones for the grid's and the viewer's display links
+        CADisableMinimumFrameDurationOnPhone: true
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         # iPad: all four orientations (Split View / Stage Manager need it)
         UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]

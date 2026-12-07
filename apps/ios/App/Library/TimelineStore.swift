@@ -398,6 +398,22 @@ final class TimelineStore {
         await t.value
     }
 
+    /// Both lists oldest first; on equal dates the cloud's photo comes first.
+    nonisolated static func merge(_ cells: [GridItemRef], _ local: [Asset]) -> [GridItemRef] {
+        var out: [GridItemRef] = []; out.reserveCapacity(cells.count + local.count)
+        var l = 0
+        for c in cells {
+            let date = switch c {
+            case .asset(let a, _): a.date
+            case .placeholder(let b, _): TimeBucket(timeBucket: b, count: 0).monthDate
+            }
+            while l < local.count, local[l].date < date { out.append(.asset(local[l], bucket: "local")); l += 1 }
+            out.append(c)
+        }
+        out += local[l...].map { .asset($0, bucket: "local") }
+        return out
+    }
+
     private nonisolated static func build(_ bs: [TimeBucket], _ lists: [[Asset]?], _ local: [Asset] = []) -> ([Asset], [GridItemRef], [String: Int]) {
         let total = bs.reduce(0) { $0 + $1.count }
         var all: [Asset] = []; all.reserveCapacity(total)
@@ -410,8 +426,8 @@ final class TimelineStore {
                 cells += (0..<b.count).map { .placeholder(bucket: b.timeBucket, index: $0) }
             }
         }
-        // iPhone-Fotos ohne Server-Gegenstück: die neuesten Aufnahmen → ganz unten wie in Fotos
-        cells += local.sorted { $0.date < $1.date }.map { .asset($0, bucket: "local") }
+        // D48: phone photos without a cloud copy go in by date (a month not loaded yet counts as its first day)
+        if !local.isEmpty { cells = merge(cells, local.sorted { $0.date < $1.date }) }
         var idx: [String: Int] = [:]; idx.reserveCapacity(cells.count)
         for (i, c) in cells.enumerated() { idx[c.id] = i }
         return (all, cells, idx)

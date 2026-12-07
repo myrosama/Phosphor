@@ -36,53 +36,60 @@ final class LibraryWatcher: NSObject, PHPhotoLibraryChangeObserver, @unchecked S
     }
 }
 
-/// Fotos der letzten Wochen, die noch nicht auf dem Server sind – erscheinen wie in der Immich-App sofort in der
-/// Mediathek (Bild direkt vom iPhone) mit durchgestrichener Wolke bzw. Fortschrittsring beim Hochladen.
+/// Every photo on this iPhone that the library does not show from the cloud yet (D48: all of them, backed up or not),
+/// drawn from the phone with its mark: not backed up, uploading, or backed up and on its way into the timeline.
 @MainActor @Observable
 final class LocalPending {
     static let shared = LocalPending()
     nonisolated static let prefix = "local:"
-    enum Badge: Equatable { case waiting, uploading(Double), processing }
+    enum Badge: Equatable, Sendable { case waiting, uploading(Double), processing }
 
     @ObservationIgnored weak var timeline: TimelineStore?
     /// Zustand je Kachel-Kennung
     private(set) var badges: [String: Badge] = [:]
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var reloadTask: Task<Void, Never>?
-    /// Nur neuere Fotos zeigen: ältere liegen nach einem eigenen Import oft schon auf dem Server, ohne dass dieses
-    /// iPhone sie kennt (keine Prüfsumme ohne Hochladen) – sonst stünden Tausende doppelt in der Mediathek.
-    private let window: TimeInterval = 30 * 86400
 
     func refresh() {
         task?.cancel()
         task = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled, let input = snapshot() else { return apply([]) }
+            // PhotoKit is read off the main thread: a whole library (85,000 photos) takes a few hundred ms
+            let items = await Task.detached(priority: .userInitiated) { Self.collect(input) }.value
             guard !Task.isCancelled else { return }
-            apply(collect())
+            apply(items)
         }
     }
 
-    private func collect() -> [(Asset, Badge)] {
-        let engine = BackupEngine.shared
+    /// What `collect` needs from the main actor, copied once.
+    private struct Input: Sendable {
+        let backedUp: [String: (remote: String, edited: String?)]
+        let uploading: [String: Double]
+        let inTimeline: [String: Int]
+    }
+
+    private func snapshot() -> Input? {
         let s = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-        guard engine.enabled, !engine.needsConsent, s == .authorized || s == .limited, let timeline,
-              !timeline.account.isEmpty else { return [] }
+        guard s == .authorized || s == .limited, let timeline, !timeline.account.isEmpty else { return nil }
+        let engine = BackupEngine.shared
         engine.useAccount(timeline.account)
-        var since = Date().addingTimeInterval(-window)
-        if !engine.fullLibrary, let c = engine.importCutoff, c > since { since = c }
+        return Input(backedUp: engine.backedUp, uploading: engine.uploading, inTimeline: timeline.gridIndex)
+    }
+
+    private nonisolated static func collect(_ input: Input) -> [(Asset, Badge)] {
         let o = PHFetchOptions()
-        o.predicate = NSPredicate(format: "creationDate >= %@ AND (mediaType == %d OR mediaType == %d)", since as NSDate,
-                                  PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
+        o.predicate = NSPredicate(format: "mediaType == %d OR mediaType == %d", PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
         o.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
         var out: [(Asset, Badge)] = []
         PHAsset.fetchAssets(with: o).enumerateObjects { a, _, _ in
             let lid = a.localIdentifier
-            let remote = engine.remoteID(forLocal: lid)
+            let done = input.backedUp[lid]
             // schon gesichert und in der Zeitleiste → das Server-Objekt zeigt es. Bei Bearbeiteten zeigt die Zeitleiste
             // nur die Fassung oben auf dem Stapel, das Original selbst nie → auch nach der bearbeiteten Fassung schauen.
-            if let remote, timeline.asset(remote) != nil { return }
-            if let edited = engine.editedID(forLocal: lid), timeline.asset(edited) != nil { return }
-            let badge: Badge = engine.uploading[lid].map { .uploading($0) } ?? (remote != nil ? .processing : .waiting)
+            if let r = done?.remote, input.inTimeline[r] != nil { return }
+            if let e = done?.edited, input.inTimeline[e] != nil { return }
+            let badge: Badge = input.uploading[lid].map { .uploading($0) } ?? (done != nil ? .processing : .waiting)
             let created = a.creationDate ?? Date()
             let wall = created.addingTimeInterval(TimeInterval(TimeZone.current.secondsFromGMT(for: created)))
             let ratio = a.pixelHeight > 0 ? Double(a.pixelWidth) / Double(a.pixelHeight) : 1

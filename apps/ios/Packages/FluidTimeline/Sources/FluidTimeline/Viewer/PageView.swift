@@ -1,0 +1,177 @@
+#if canImport(UIKit)
+import UIKit
+
+/// One photo in the viewer, with pinch and double-tap zoom.
+@MainActor
+final class PageView: UIView {
+    let scrollView = UIScrollView()
+    let playButton = Glass.button(symbol: "play.fill", label: localized("Play"))
+    private(set) var index = -1
+    private(set) var aspect: CGFloat = 1
+    var onZoom: (() -> Void)?
+
+    private let imageView = UIImageView()
+    private var request: (any MediaRequest)?
+    private var detailRequest: (any MediaRequest)?
+    private var imagePixels = 0
+    private weak var library: (any MediaLibrary)?
+
+    /// 0 shows the photo full screen; 1 moves it to the top half, above the info panel.
+    var infoProgress: CGFloat = 0 {
+        didSet { if infoProgress != oldValue { applyInfoTransform() } }
+    }
+    /// Height of the area the photo occupies while info is showing.
+    var infoTop: CGFloat = 0
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        clipsToBounds = true
+        scrollView.delegate = self
+        scrollView.showsVerticalScrollIndicator = false
+        scrollView.showsHorizontalScrollIndicator = false
+        scrollView.contentInsetAdjustmentBehavior = .never
+        scrollView.decelerationRate = .fast
+        scrollView.clipsToBounds = false
+        addSubview(scrollView)
+        imageView.contentMode = .scaleToFill
+        imageView.isAccessibilityElement = true
+        imageView.accessibilityTraits = .image
+        scrollView.addSubview(imageView)
+        addSubview(playButton)
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+    func configure(index: Int, item: MediaItem, placeholder: CGImage?, library: any MediaLibrary, maxPixels: Int) {
+        self.index = index
+        self.library = library
+        aspect = item.aspectRatio
+        imagePixels = 0
+        imageView.image = nil
+        imageView.accessibilityLabel = item.isVideo ? localized("Video") : localized("Photo")
+        playButton.isHidden = !item.isVideo
+        scrollView.zoomScale = 1
+        if let placeholder { show(placeholder) }
+        request?.cancel()
+        detailRequest?.cancel()
+        detailRequest = nil
+        request = library.requestImage(at: index, kind: .full(maxPixels: maxPixels)) { [weak self] image, _ in
+            guard let self, self.index == index else { return }
+            show(image)
+        }
+        setNeedsLayout()
+        layoutIfNeeded()
+    }
+
+    func prepareForReuse() {
+        request?.cancel()
+        detailRequest?.cancel()
+        request = nil
+        detailRequest = nil
+        index = -1
+        imageView.image = nil
+    }
+
+    private func show(_ image: CGImage) {
+        guard image.width * image.height >= imagePixels else { return }
+        imagePixels = image.width * image.height
+        imageView.image = UIImage(cgImage: image)
+    }
+
+    var image: UIImage? { imageView.image }
+
+    // MARK: Geometry
+
+    var fitRect: CGRect { MotionMath.aspectFit(aspect, in: bounds) }
+    var isZoomed: Bool { scrollView.zoomScale > scrollView.minimumZoomScale + 0.01 }
+
+    /// Where the photo is right now, in this view's coordinates.
+    var imageRect: CGRect { imageView.convert(imageView.bounds, to: self) }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        // Frames are undefined under a transform, so set bounds and centre instead.
+        let sizeChanged = scrollView.bounds.size != bounds.size
+        scrollView.bounds.size = bounds.size
+        scrollView.center = CGPoint(x: bounds.midX, y: bounds.midY)
+        let fit = fitRect.size
+        if sizeChanged || imageView.bounds.size != fit {
+            scrollView.minimumZoomScale = 1
+            scrollView.maximumZoomScale = 1
+            scrollView.zoomScale = 1
+            imageView.frame = CGRect(origin: .zero, size: fit)
+            scrollView.contentSize = fit
+            scrollView.maximumZoomScale = max(4, fillScale * 1.6)
+        }
+        centerContent()
+        playButton.bounds.size = CGSize(width: 64, height: 64)
+        playButton.center = CGPoint(x: bounds.midX, y: bounds.midY)
+        applyInfoTransform()
+    }
+
+    private var fillScale: CGFloat {
+        let fit = fitRect
+        guard fit.width > 0, fit.height > 0 else { return 1 }
+        return max(bounds.width / fit.width, bounds.height / fit.height)
+    }
+
+    private func centerContent() {
+        let x = max(0, (scrollView.bounds.width - scrollView.contentSize.width) / 2)
+        let y = max(0, (scrollView.bounds.height - scrollView.contentSize.height) / 2)
+        let insets = UIEdgeInsets(top: y, left: x, bottom: y, right: x)
+        if scrollView.contentInset != insets { scrollView.contentInset = insets }
+        if scrollView.zoomScale <= 1.001, !scrollView.isZooming { scrollView.contentOffset = CGPoint(x: -x, y: -y) }
+    }
+
+    /// Where the photo sits while info is fully open.
+    var infoRect: CGRect {
+        let fit = fitRect
+        guard fit.height > 0, infoTop > 0 else { return fit }
+        let scale = max(1, infoTop / fit.height)
+        let size = CGSize(width: fit.width * scale, height: fit.height * scale)
+        return CGRect(x: bounds.midX - size.width / 2, y: infoTop - size.height, width: size.width, height: size.height)
+    }
+
+    private func applyInfoTransform() {
+        let fit = fitRect, target = MotionMath.lerp(fit, infoRect, infoProgress)
+        guard fit.width > 0 else { return }
+        let scale = target.width / fit.width
+        scrollView.transform = infoProgress == 0 ? .identity
+            : CGAffineTransform(translationX: target.midX - fit.midX, y: target.midY - fit.midY).scaledBy(x: scale, y: scale)
+        playButton.alpha = 1 - infoProgress
+    }
+
+    // MARK: Zoom
+
+    func toggleZoom(at point: CGPoint) {
+        if isZoomed {
+            scrollView.setZoomScale(1, animated: true)
+            return
+        }
+        let scale = min(max(fillScale, 2.2), scrollView.maximumZoomScale)
+        let center = convert(point, to: imageView)
+        let size = CGSize(width: bounds.width / scale, height: bounds.height / scale)
+        scrollView.zoom(to: CGRect(x: center.x - size.width / 2, y: center.y - size.height / 2, width: size.width, height: size.height), animated: true)
+    }
+
+    private func loadDetailIfNeeded() {
+        guard detailRequest == nil, scrollView.zoomScale > 1.3, let library, index >= 0 else { return }
+        let index = index
+        detailRequest = library.requestImage(at: index, kind: .full(maxPixels: 4800)) { [weak self] image, _ in
+            guard let self, self.index == index else { return }
+            show(image)
+        }
+    }
+}
+
+extension PageView: UIScrollViewDelegate {
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? { imageView }
+
+    func scrollViewDidZoom(_ scrollView: UIScrollView) {
+        centerContent()
+        playButton.alpha = isZoomed ? 0 : 1 - infoProgress
+        loadDetailIfNeeded()
+        onZoom?()
+    }
+}
+#endif

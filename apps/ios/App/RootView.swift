@@ -8,22 +8,13 @@ struct RootView: View {
 
     var body: some View {
         @Bindable var app = app
-        ZStack(alignment: .bottom) {
-            Color.appBackground.ignoresSafeArea()
-            Group {
-                switch app.tab {
-                case .library: LibraryView()
-                case .collections: CollectionsView()
-                }
-            }
-            if app.tab == .library { BottomBlur() }
-            Group {
-                if app.selecting { SelectionBar() } else { BottomBar() }
-            }
-            // iPad: Leiste nicht über die ganze Breite ziehen (GitHub #47)
-            .frame(maxWidth: 600)
-            .padding(.horizontal, 22)
-            .padding(.bottom, 4)
+        // K8: the system's tab bar (Liquid Glass on iOS 26); the library is FluidTimeline's grid
+        TabView(selection: $app.tab) {
+            SwiftUI.Tab("Mediathek", systemImage: "photo.on.rectangle.angled", value: Tab.library) { LibraryScreen() }
+            SwiftUI.Tab("Sammlungen", systemImage: "rectangle.stack.fill", value: Tab.collections) { CollectionsView() }
+        }
+        .overlay(alignment: .bottom) {
+            if app.selecting { SelectionBar().frame(maxWidth: 600).padding(.horizontal, 22).padding(.bottom, 4) }
         }
         .overlay(alignment: .top) { VStack { BusyBadge(); ToastBadge() } }
         .actionSheets($app.sheet)

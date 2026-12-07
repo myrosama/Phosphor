@@ -1,0 +1,588 @@
+#if canImport(UIKit)
+import UIKit
+
+@MainActor
+public protocol TimelineViewDelegate: AnyObject {
+    /// A photo was tapped (taps on the overview zoom in instead).
+    func timelineView(_ view: TimelineView, didSelectItemAt index: Int)
+    /// The visible items or the zoom changed. Called up to once per frame.
+    func timelineViewDidUpdate(_ view: TimelineView)
+    /// The library's contents changed.
+    func timelineViewDidReload(_ view: TimelineView)
+}
+
+public extension TimelineViewDelegate {
+    func timelineViewDidUpdate(_ view: TimelineView) {}
+    func timelineViewDidReload(_ view: TimelineView) {}
+}
+
+/// A photo grid that zooms continuously between column counts.
+///
+/// A transparent scroll view on top supplies touch handling and scroll physics. The pictures
+/// live in a stage behind it, positioned by ``ZoomEngine`` in viewport coordinates.
+@MainActor
+public final class TimelineView: UIView {
+    public weak var delegate: TimelineViewDelegate?
+
+    public var library: (any MediaLibrary)? {
+        didSet { libraryChanged(from: oldValue) }
+    }
+
+    /// Space reserved for bars, like a scroll view's content inset.
+    public var contentInsets: UIEdgeInsets = .zero {
+        didSet { if contentInsets != oldValue { insetsChanged(from: oldValue) } }
+    }
+
+    /// Zoom stops for a given width, dense to sparse.
+    public var levelsProvider: (CGFloat) -> [GridLevel] = GridLevel.standard(forWidth:) {
+        didSet { needsConfiguration = true; setNeedsLayout() }
+    }
+
+    /// The level shown first.
+    public var initialLevel = 2
+
+    public private(set) var engine = ZoomEngine()
+
+    private let stage = UIView()
+    private let monthLabels = MonthLabelsView()
+    private let scrollView = UIScrollView()
+    private let pinch = UIPinchGestureRecognizer()
+    private let tap = UITapGestureRecognizer()
+    private lazy var driver = DisplayLinkDriver { [weak self] in self?.tick($0) }
+
+    private let store = ThumbnailStore()
+    private var renderers: [GridRenderer] = []
+    private var retiring: [Retiring] = []
+    private var hiddenIndex: Int?
+    private var needsConfiguration = true
+    private var hasPositioned = false
+    private var isSyncing = false
+    private var pinchUsesTouches = true
+    private var touchStoppedScroll = false
+    private var lastFocus = CGPoint.zero
+    private var focusVelocityY: CGFloat = 0
+    private var lastFocusTime: CFTimeInterval = 0
+    private var preparedCenter: Int?
+    /// The photo at the centre of the screen, by id: a reload finds it again even when items were
+    /// inserted before it (months arriving oldest last).
+    private var anchorID: String?
+    private var anchorIndex: Int?
+    private var monthTask: Task<Void, Never>?
+
+    /// A grid on its way out: no longer part of the zoom, but still fading.
+    private struct Retiring {
+        let renderer: GridRenderer
+        var placement: ZoomEngine.Placement
+        let offset: CGFloat
+    }
+
+    // MARK: - Setup
+
+    public override init(frame: CGRect) {
+        super.init(frame: frame)
+        clipsToBounds = true
+        backgroundColor = .systemBackground
+        stage.isUserInteractionEnabled = false
+        addSubview(stage)
+        addSubview(monthLabels)
+
+        scrollView.backgroundColor = .clear
+        scrollView.contentInsetAdjustmentBehavior = .never
+        scrollView.alwaysBounceVertical = true
+        scrollView.delegate = self
+        scrollView.scrollsToTop = true
+        addSubview(scrollView)
+
+        pinch.addTarget(self, action: #selector(handlePinch))
+        pinch.delegate = self
+        scrollView.addGestureRecognizer(pinch)
+        tap.addTarget(self, action: #selector(handleTap))
+        tap.delegate = self
+        scrollView.addGestureRecognizer(tap)
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    private var displayScale: CGFloat { traitCollection.displayScale > 0 ? traitCollection.displayScale : 2 }
+
+    private func libraryChanged(from old: (any MediaLibrary)?) {
+        old?.onChange = nil
+        library?.onChange = { [weak self] in
+            guard let self else { return }
+            reloadData()
+            layoutIfNeeded()
+            delegate?.timelineViewDidReload(self)
+            // the tiles VoiceOver (and UI tests) know about are rebuilt only when told
+            UIAccessibility.post(notification: .layoutChanged, argument: nil)
+        }
+        store.removeAll()
+        hasPositioned = false
+        preparedCenter = nil
+        reloadData()
+    }
+
+    /// Reads the library again, staying where we are if possible.
+    public func reloadData() {
+        needsConfiguration = true
+        anchorIndex = nil
+        removeAllRenderers()
+        setNeedsLayout()
+        monthTask?.cancel()
+        monthLabels.sections = []
+        guard let library else { return }
+        monthTask = Task { [weak self] in
+            let sections = await library.monthSections()
+            guard !Task.isCancelled, let self else { return }
+            monthLabels.sections = sections
+            refresh()
+        }
+    }
+
+    private func removeAllRenderers() {
+        for renderer in renderers { renderer.tearDown() }
+        for item in retiring { item.renderer.tearDown() }
+        renderers.removeAll()
+        retiring.removeAll()
+    }
+
+    public override func layoutSubviews() {
+        super.layoutSubviews()
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let reconfigure = needsConfiguration || engine.viewport != bounds.size
+        // Resizing a scroll view can move its offset, so note where we are first.
+        let wasAtEnd = reconfigure && hasPositioned && isAtEnd
+        let anchor = reconfigure && hasPositioned
+            ? engine.nearestItem(to: CGPoint(x: engine.viewport.width / 2, y: engine.viewport.height / 2)) : nil
+        isSyncing = true
+        stage.frame = bounds
+        monthLabels.frame = bounds
+        scrollView.frame = bounds
+        isSyncing = false
+        if reconfigure { configure(keeping: anchorID.flatMap { library?.index(of: $0) } ?? anchor, atEnd: wasAtEnd) }
+    }
+
+    private func configure(keeping anchor: Int?, atEnd wasAtEnd: Bool) {
+        needsConfiguration = false
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        let oldColumns = engine.levels.isEmpty ? nil : engine.levels[engine.level].columns
+
+        let levels = levelsProvider(bounds.width)
+        var level = min(initialLevel, levels.count - 1)
+        if hasPositioned, let oldColumns {
+            level = levels.indices.min { abs(levels[$0].columns - oldColumns) < abs(levels[$1].columns - oldColumns) } ?? level
+        }
+        driver.stop()
+        removeAllRenderers()
+        engine.configure(levels: levels, viewport: bounds.size, itemCount: library?.count ?? 0, level: level)
+        engine.topInset = contentInsets.top
+        engine.bottomInset = contentInsets.bottom
+
+        if !hasPositioned || wasAtEnd {
+            engine.contentOffsetY = engine.maximumOffsetY
+            hasPositioned = (library?.count ?? 0) > 0
+        } else if let anchor {
+            let index = min(anchor, max(engine.itemCount - 1, 0))
+            let y = engine.restingRowY(of: index) + engine.restingPitch / 2 - center.y
+            engine.contentOffsetY = MotionMath.clamp(y, engine.minimumOffsetY...engine.maximumOffsetY)
+        }
+        syncScrollView()
+        refresh()
+    }
+
+    private func insetsChanged(from old: UIEdgeInsets) {
+        guard !engine.levels.isEmpty else { return }
+        let wasAtEnd = engine.phase == .resting && scrollView.contentOffset.y >= engine.maximumOffsetY - 1
+        engine.topInset = contentInsets.top
+        engine.bottomInset = contentInsets.bottom
+        if wasAtEnd { engine.contentOffsetY = engine.maximumOffsetY }
+        syncScrollView()
+        refresh()
+    }
+
+    /// Copies the engine's idea of the content into the scroll view.
+    private func syncScrollView() {
+        isSyncing = true
+        defer { isSyncing = false }
+        var insets = contentInsets
+        insets.bottom = engine.restingBottomInset
+        scrollView.contentInset = insets
+        scrollView.verticalScrollIndicatorInsets = contentInsets
+        scrollView.contentSize = CGSize(width: bounds.width, height: engine.contentHeight)
+        scrollView.contentOffset = CGPoint(x: 0, y: engine.contentOffsetY)
+    }
+
+    // MARK: - Drawing
+
+    private func refresh() {
+        guard !engine.levels.isEmpty else { return }
+        engine.contentOffsetY = scrollView.contentOffset.y
+        let placements = engine.placements()
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        var kept: [GridRenderer] = []
+        for placement in placements {
+            let renderer = renderers.first { $0.matches(placement) } ?? makeRenderer(for: placement)
+            renderer.apply(placement, viewport: bounds)
+            kept.append(renderer)
+        }
+        for renderer in renderers where !kept.contains(where: { $0 === renderer }) { renderer.tearDown() }
+        renderers = kept
+        for (z, renderer) in kept.enumerated() { renderer.layer.zPosition = CGFloat(z) }
+
+        for item in retiring {
+            var placement = item.placement
+            placement.origin.y -= engine.contentOffsetY - item.offset
+            item.renderer.apply(placement, viewport: bounds)
+        }
+
+        if !needsConfiguration, engine.phase == .resting, let library,
+           let index = engine.nearestItem(to: CGPoint(x: bounds.midX, y: bounds.midY)), index != anchorIndex, index < library.count {
+            anchorIndex = index
+            anchorID = library.item(at: index).id
+        }
+
+        let overview = placements.first.flatMap { $0.level == 0 && engine.levels[0].isOverview ? $0 : nil }
+        monthLabels.update(placement: overview, opacity: 1 - MotionMath.smoothstep(engine.zoomScale, from: 1.35, to: 1.95),
+                           top: contentInsets.top + 6)
+        CATransaction.commit()
+        delegate?.timelineViewDidUpdate(self)
+    }
+
+    private func makeRenderer(for placement: ZoomEngine.Placement) -> GridRenderer {
+        let renderer = GridRenderer(levelIndex: placement.level, level: engine.levels[placement.level], layout: placement.layout,
+                                    pitch: engine.pitches[placement.level], displayScale: displayScale, delegate: self)
+        renderer.hiddenIndex = hiddenIndex
+        stage.layer.addSublayer(renderer.layer)
+        return renderer
+    }
+
+    /// Fades a grid out instead of removing it abruptly.
+    private func retire(_ renderer: GridRenderer, above: Bool, duration: TimeInterval) {
+        renderers.removeAll { $0 === renderer }
+        guard var placement = currentPlacement(of: renderer) else { return renderer.tearDown() }
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = placement.opacity
+        fade.toValue = 0
+        fade.duration = duration
+        placement.opacity = 0
+        renderer.layer.add(fade, forKey: "retire")
+        renderer.layer.zPosition = above ? 10 : -1
+        retiring.append(Retiring(renderer: renderer, placement: placement, offset: engine.contentOffsetY))
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self] in
+            self?.retiring.removeAll { $0.renderer === renderer }
+            renderer.tearDown()
+        }
+    }
+
+    private func currentPlacement(of renderer: GridRenderer) -> ZoomEngine.Placement? {
+        engine.placements().first { renderer.matches($0) }
+    }
+
+    // MARK: - Zooming
+
+    @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {
+        let focus = gesture.location(in: self)
+        switch gesture.state {
+        case .began:
+            // Trackpad pinches report no touches.
+            pinchUsesTouches = gesture.numberOfTouches >= 2
+            gesture.scale = 1
+            beginZoom(at: focus)
+        case .changed:
+            if pinchUsesTouches, gesture.numberOfTouches < 2 {
+                // One finger left: the centre is about to jump to the other one. Let go.
+                gesture.isEnabled = false
+                gesture.isEnabled = true
+                return
+            }
+            updateZoom(scale: gesture.scale, at: focus)
+        case .ended, .cancelled, .failed:
+            endZoom(velocity: gesture.scale > 0 ? gesture.velocity / gesture.scale : 0)
+        default: break
+        }
+    }
+
+    /// Starts an interactive zoom. Public so other input (a game controller, a test) can drive it.
+    public func beginZoom(at focus: CGPoint) {
+        guard engine.itemCount > 0 else { return }
+        // The pinch owns vertical movement from here; cancel scrolling and momentum.
+        scrollView.panGestureRecognizer.isEnabled = false
+        scrollView.setContentOffset(scrollView.contentOffset, animated: false)
+        driver.stop()
+        engine.contentOffsetY = scrollView.contentOffset.y
+        engine.begin(at: focus)
+        lastFocus = focus
+        lastFocusTime = CACurrentMediaTime()
+        focusVelocityY = 0
+        refresh()
+    }
+
+    public func updateZoom(scale: CGFloat, at focus: CGPoint) {
+        let now = CACurrentMediaTime()
+        let elapsed = max(now - lastFocusTime, 1 / 240)
+        focusVelocityY = MotionMath.lerp(focusVelocityY, (focus.y - lastFocus.y) / elapsed, 0.35)
+        lastFocus = focus
+        lastFocusTime = now
+        engine.update(scale: scale, focus: focus)
+        refresh()
+    }
+
+    /// - Parameter velocity: Rate of change of `log(scale)` per second.
+    public func endZoom(velocity: CGFloat) {
+        scrollView.panGestureRecognizer.isEnabled = true
+        guard engine.phase == .tracking else { return }
+        let isStale = CACurrentMediaTime() - lastFocusTime > 0.1
+        engine.release(velocity: isStale ? 0 : velocity, panVelocity: isStale ? 0 : focusVelocityY)
+        syncScrollView()
+        refresh()
+        driver.start()
+    }
+
+    /// Zooms to a level, keeping the photo at `point` (the centre by default) in place.
+    public func setLevel(_ level: Int, at point: CGPoint? = nil) {
+        guard engine.levels.indices.contains(level), level != engine.level, engine.phase != .tracking else { return }
+        let focus = point ?? CGPoint(x: bounds.midX, y: (contentInsets.top + bounds.height - contentInsets.bottom) / 2)
+        scrollView.setContentOffset(scrollView.contentOffset, animated: false)
+        engine.contentOffsetY = scrollView.contentOffset.y
+        if UIAccessibility.isReduceMotionEnabled {
+            for renderer in renderers { retire(renderer, above: true, duration: 0.25) }
+            engine.zoom(to: level, at: focus)
+            engine.finishSettling()
+            syncScrollView()
+            refresh()
+            return
+        }
+        engine.zoom(to: level, at: focus)
+        syncScrollView()
+        refresh()
+        driver.start()
+    }
+
+    public var canZoomIn: Bool { engine.level + 1 < engine.levels.count }
+    public var canZoomOut: Bool { engine.level > 0 }
+    public func zoomIn() { setLevel(engine.level + 1) }
+    public func zoomOut() { setLevel(engine.level - 1) }
+
+    private func tick(_ elapsed: TimeInterval) {
+        engine.contentOffsetY = scrollView.contentOffset.y
+        if engine.phase == .settling, !engine.advance(by: elapsed) {
+            driver.stop()
+            // The denser grid underneath can show through empty cells at the very start or
+            // end of the library. Let it fade rather than vanish.
+            let resting = engine.placements().first
+            for renderer in renderers where resting.map({ !renderer.matches($0) }) ?? true {
+                fadeOutBackdrop(renderer)
+            }
+            UIAccessibility.post(notification: .layoutChanged, argument: nil)
+        }
+        refresh()
+        if engine.phase == .resting { driver.stop() }
+    }
+
+    private func fadeOutBackdrop(_ renderer: GridRenderer) {
+        renderers.removeAll { $0 === renderer }
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = renderer.layer.opacity
+        fade.toValue = 0
+        fade.duration = 0.2
+        renderer.layer.opacity = 0
+        renderer.layer.zPosition = -1
+        renderer.layer.add(fade, forKey: "retire")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { renderer.tearDown() }
+    }
+
+    // MARK: - Taps
+
+    @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
+        guard !touchStoppedScroll, engine.phase != .tracking else { return }
+        let point = gesture.location(in: self)
+        guard let index = engine.item(at: point), let placement = engine.dominantPlacement else { return }
+        if engine.levels[placement.level].isOverview {
+            // one level in, keeping the tapped photo under the finger (not straight to the start level)
+            setLevel(min(placement.level + 1, engine.levels.count - 1), at: point)
+        } else {
+            delegate?.timelineView(self, didSelectItemAt: index)
+        }
+    }
+
+    // MARK: - Items on screen
+
+    /// Where an item is drawn, in this view's coordinates. Nil if its row is hidden.
+    public func frameForItem(at index: Int) -> CGRect? { engine.frame(ofItemAt: index) }
+
+    /// The picture on hand for an item, whatever its resolution.
+    public func thumbnail(forItemAt index: Int) -> CGImage? {
+        guard let library, (0..<library.count).contains(index) else { return nil }
+        let tier = ThumbnailStore.tiers[ThumbnailStore.tiers.count - 1]
+        return store.bestImage(for: library.item(at: index).id, tier: tier)?.image
+            ?? renderers.last?.image(forItemAt: index)
+    }
+
+    /// Reads these items' badges again (`MediaItem.badgeSymbol`) without reloading anything else.
+    public func reloadItems(_ indices: some Sequence<Int>) {
+        let set = Set(indices)
+        guard !set.isEmpty else { return }
+        for renderer in renderers { renderer.refreshBadges(set) }
+    }
+
+    /// Leaves a hole where an item is, while something else is drawing it.
+    public func setHiddenItem(_ index: Int?) {
+        hiddenIndex = index
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for renderer in renderers { renderer.hiddenIndex = index }
+        CATransaction.commit()
+    }
+
+    /// Indices inside the area not covered by bars.
+    public var visibleItems: ClosedRange<Int>? {
+        let safe = bounds.inset(by: contentInsets)
+        guard safe.height > 0,
+              let first = engine.nearestItem(to: CGPoint(x: 1, y: safe.minY + 1)),
+              let last = engine.nearestItem(to: CGPoint(x: safe.maxX - 1, y: safe.maxY - 1)), first <= last else { return nil }
+        return first...last
+    }
+
+    public var isAtEnd: Bool { scrollView.contentOffset.y >= engine.maximumOffsetY - 1 }
+
+    /// Scrolls an item into the clear, without animation, if any of it is covered.
+    public func revealItem(at index: Int) {
+        guard engine.phase == .resting, (0..<engine.itemCount).contains(index) else { return }
+        let safe = bounds.inset(by: contentInsets)
+        if let frame = frameForItem(at: index), frame.minY >= safe.minY - 1, frame.maxY <= safe.maxY + 1 { return }
+        let y = engine.restingRowY(of: index) + engine.restingPitch / 2 - safe.midY
+        engine.contentOffsetY = MotionMath.clamp(y, engine.minimumOffsetY...engine.maximumOffsetY)
+        syncScrollView()
+        refresh()
+    }
+
+    public func scrollToEnd() {
+        scrollView.setContentOffset(CGPoint(x: 0, y: engine.maximumOffsetY), animated: true)
+    }
+
+    private func prepareNeighbours() {
+        guard let library, engine.phase == .resting, let visible = visibleItems else { return }
+        let center = (visible.lowerBound + visible.upperBound) / 2
+        let span = visible.count
+        if let preparedCenter, abs(preparedCenter - center) < max(span / 3, 1) { return }
+        preparedCenter = center
+        let tier = ThumbnailStore.tier(forPixels: engine.restingPitch * displayScale)
+        library.prepareThumbnails(for: max(0, visible.lowerBound - span)..<min(library.count, visible.upperBound + span + 1), pixels: tier)
+    }
+
+    /// Near the start of the library the first row may begin with empty cells, left over from
+    /// anchoring a zoom further down. Dissolve into the gap-free arrangement before it shows.
+    private func closeLeadingGapIfNeeded() {
+        guard engine.phase == .resting, engine.levelPhase != 0,
+              engine.contentOffsetY < engine.minimumOffsetY + bounds.height * 0.75 else { return }
+        for renderer in renderers { retire(renderer, above: true, duration: 0.25) }
+        engine.resetPhase()
+        isSyncing = true
+        scrollView.contentSize.height = engine.contentHeight
+        isSyncing = false
+    }
+}
+
+// MARK: - Scrolling
+
+extension TimelineView: UIScrollViewDelegate {
+    public func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard !isSyncing, engine.phase != .tracking else { return }
+        engine.contentOffsetY = scrollView.contentOffset.y
+        closeLeadingGapIfNeeded()
+        prepareNeighbours()
+        // While settling, the display link is about to draw this offset anyway.
+        if !driver.isRunning { refresh() }
+    }
+}
+
+extension TimelineView: UIGestureRecognizerDelegate {
+    public func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        gesture === pinch && other === scrollView.panGestureRecognizer
+    }
+
+    public func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        // A touch that stops a moving list should not also open a photo.
+        if gesture === tap { touchStoppedScroll = scrollView.isDecelerating }
+        return true
+    }
+}
+
+// MARK: - Tiles
+
+extension TimelineView: GridRendererDelegate {
+    func rendererItem(at index: Int) -> MediaItem {
+        library?.item(at: index) ?? MediaItem(id: "", creationDate: nil, pixelSize: .zero)
+    }
+
+    func rendererImage(for id: String, tier: Int) -> (image: CGImage, isExact: Bool)? {
+        store.bestImage(for: id, tier: tier)
+    }
+
+    func rendererLoad(at index: Int, id: String, tier: Int, handler: @escaping @MainActor (CGImage) -> Void) -> any MediaRequest {
+        guard let library else { return NoRequest() }
+        return library.requestImage(at: index, kind: .thumbnail(pixels: tier)) { [store] image, isFinal in
+            store.store(image, isFinal: isFinal, for: id, tier: tier)
+            handler(image)
+        }
+    }
+
+    private struct NoRequest: MediaRequest { func cancel() {} }
+}
+
+// MARK: - Accessibility and keyboard
+
+extension TimelineView {
+    public override var accessibilityElements: [Any]? {
+        get {
+            guard let placement = engine.dominantPlacement, let visible = visibleItems else { return [] }
+            return visible.compactMap { index -> UIAccessibilityElement? in
+                guard let frame = engine.frame(ofItemAt: index) else { return nil }
+                let item = rendererItem(at: index)
+                let element = TileAccessibilityElement(accessibilityContainer: self)
+                element.accessibilityFrameInContainerSpace = frame.intersection(bounds)
+                element.accessibilityTraits = [.image, .button]
+                let kind = item.isVideo ? localized("Video") : localized("Photo")
+                element.accessibilityLabel = item.creationDate.map { "\(kind), \($0.formatted(date: .long, time: .shortened))" } ?? kind
+                element.onActivate = { [weak self] in
+                    guard let self else { return false }
+                    if engine.levels[placement.level].isOverview {
+                        setLevel(min(placement.level + 1, engine.levels.count - 1), at: CGPoint(x: frame.midX, y: frame.midY))
+                    } else {
+                        delegate?.timelineView(self, didSelectItemAt: index)
+                    }
+                    return true
+                }
+                element.accessibilityCustomActions = [
+                    UIAccessibilityCustomAction(name: localized("Zoom In")) { [weak self] _ in self?.zoomIn(); return true },
+                    UIAccessibilityCustomAction(name: localized("Zoom Out")) { [weak self] _ in self?.zoomOut(); return true },
+                ]
+                return element
+            }
+        }
+        set {}
+    }
+
+    public override func accessibilityScroll(_ direction: UIAccessibilityScrollDirection) -> Bool {
+        let page = bounds.inset(by: contentInsets).height
+        let delta: CGFloat
+        switch direction {
+        case .up, .previous: delta = -page
+        case .down, .next: delta = page
+        default: return false
+        }
+        let y = MotionMath.clamp(scrollView.contentOffset.y + delta, engine.minimumOffsetY...engine.maximumOffsetY)
+        guard y != scrollView.contentOffset.y else { return false }
+        scrollView.setContentOffset(CGPoint(x: 0, y: y), animated: false)
+        UIAccessibility.post(notification: .layoutChanged, argument: nil)
+        return true
+    }
+
+    private final class TileAccessibilityElement: UIAccessibilityElement {
+        var onActivate: (() -> Bool)?
+        override func accessibilityActivate() -> Bool { onActivate?() ?? false }
+    }
+}
+#endif

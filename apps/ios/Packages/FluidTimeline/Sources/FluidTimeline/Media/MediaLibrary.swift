@@ -1,0 +1,108 @@
+#if canImport(UIKit)
+import UIKit
+
+/// A photo or video as the timeline sees it.
+public struct MediaItem: Identifiable, Hashable, Sendable {
+    public var id: String
+    public var creationDate: Date?
+    public var pixelSize: CGSize
+    /// Nil for photos.
+    public var duration: TimeInterval?
+    public var isFavorite: Bool
+    public var filename: String?
+    /// An SF Symbol shown in the tile's top corner (outside the overview), e.g. a backup state.
+    public var badgeSymbol: String?
+
+    public init(id: String, creationDate: Date?, pixelSize: CGSize, duration: TimeInterval? = nil,
+                isFavorite: Bool = false, filename: String? = nil, badgeSymbol: String? = nil) {
+        self.id = id
+        self.creationDate = creationDate
+        self.pixelSize = pixelSize
+        self.duration = duration
+        self.isFavorite = isFavorite
+        self.filename = filename
+        self.badgeSymbol = badgeSymbol
+    }
+
+    public var aspectRatio: CGFloat {
+        pixelSize.width > 0 && pixelSize.height > 0 ? pixelSize.width / pixelSize.height : 1
+    }
+
+    public var isVideo: Bool { duration != nil }
+}
+
+/// The first item of a calendar month.
+public struct MonthSection: Hashable, Sendable {
+    public var date: Date
+    public var firstIndex: Int
+
+    public init(date: Date, firstIndex: Int) {
+        self.date = date
+        self.firstIndex = firstIndex
+    }
+}
+
+/// Work that can be abandoned when a tile scrolls away.
+public protocol MediaRequest: Sendable {
+    func cancel()
+}
+
+public enum MediaImageKind: Hashable, Sendable {
+    /// A picture covering a square with sides of this many pixels.
+    case thumbnail(pixels: Int)
+    /// The whole picture, no larger than this many pixels on its long edge.
+    case full(maxPixels: Int)
+}
+
+/// Where the timeline gets its photos. Items are ordered oldest to newest.
+@MainActor
+public protocol MediaLibrary: AnyObject {
+    var count: Int { get }
+    /// Called after the contents change.
+    var onChange: (() -> Void)? { get set }
+
+    func item(at index: Int) -> MediaItem
+
+    /// Where an item is now, so a reload keeps the photo being looked at in place even when items
+    /// were inserted before it. Nil when it is gone (or the library cannot tell).
+    func index(of id: String) -> Int?
+
+    /// Loads an image. The handler may run several times as better versions arrive, always on
+    /// the main actor and never before this method returns.
+    func requestImage(at index: Int, kind: MediaImageKind,
+                      handler: @escaping @MainActor (_ image: CGImage, _ isFinal: Bool) -> Void) -> any MediaRequest
+
+    /// The first item of every month, in order.
+    func monthSections() async -> [MonthSection]
+
+    func setFavorite(_ favorite: Bool, at index: Int) async throws
+
+    /// Hints at what is about to be shown.
+    func prepareThumbnails(for indices: Range<Int>, pixels: Int)
+
+    /// Presents playback for a video. Ignored by libraries without video.
+    func play(at index: Int, from presenter: UIViewController)
+}
+
+public extension MediaLibrary {
+    func index(of id: String) -> Int? { nil }
+    func prepareThumbnails(for indices: Range<Int>, pixels: Int) {}
+    func play(at index: Int, from presenter: UIViewController) {}
+}
+
+/// Groups dates into months. Expects dates in ascending order.
+public func monthSections(of dates: some Sequence<Date?>, calendar: Calendar = .current) -> [MonthSection] {
+    var sections: [MonthSection] = []
+    // Walking month intervals is far cheaper than computing components for every photo.
+    var current: DateInterval?
+    for (index, date) in dates.enumerated() {
+        guard let date else { continue }
+        if let current, date >= current.start, date < current.end { continue }
+        guard let month = calendar.dateInterval(of: .month, for: date) else { continue }
+        if let current, month.start <= current.start { continue }
+        current = month
+        sections.append(MonthSection(date: month.start, firstIndex: index))
+    }
+    return sections
+}
+#endif

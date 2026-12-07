@@ -1,0 +1,221 @@
+import FluidTimeline
+import SwiftUI
+
+/// The library tab (K8): FluidTimeline's grid and viewer over the core's library, a glass header on top.
+struct LibraryScreen: View {
+    @Environment(TimelineStore.self) private var timeline
+    @Environment(AppModel.self) private var app
+    @State private var header = LibraryTopBar.Model()
+
+    var body: some View {
+        // the grid runs under the bars; it is told where they are (a hosted view under `ignoresSafeArea` is not)
+        GeometryReader { g in
+            LibraryGrid(timeline: timeline, header: header, insets: g.safeAreaInsets).ignoresSafeArea()
+        }
+            .overlay(alignment: .top) { LibraryTopBar(model: header) }
+            .sheet(isPresented: Binding(get: { app.showBackup }, set: { app.showBackup = $0 })) { BackupView() }
+    }
+}
+
+/// Title, the visible dates, the backup line (D49) and the grid's menu, in Liquid Glass.
+struct LibraryTopBar: View {
+    @Observable @MainActor final class Model {
+        var subtitle = ""
+        var canZoomIn = false
+        var canZoomOut = false
+        @ObservationIgnored var zoom: ((Bool) -> Void)?
+    }
+
+    let model: Model
+    @Environment(AppModel.self) private var app
+
+    var body: some View {
+        HStack(alignment: .top) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Library").font(.largeTitle.bold())
+                Text(model.subtitle).font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+                    .contentTransition(.numericText())
+                BackupLine().padding(.top, 6)
+            }
+            Spacer()
+            GlassEffectContainer {
+                HStack(spacing: 10) {
+                    Menu {
+                        Button("Zoom In", systemImage: "plus.magnifyingglass") { model.zoom?(true) }.disabled(!model.canZoomIn)
+                        Button("Zoom Out", systemImage: "minus.magnifyingglass") { model.zoom?(false) }.disabled(!model.canZoomOut)
+                    } label: {
+                        Image(systemName: "ellipsis").font(.system(size: 17, weight: .semibold)).frame(width: 44, height: 44)
+                    }
+                    .glassEffect(.regular.interactive(), in: .circle)
+                    .accessibilityLabel(Text("View Options"))
+                }
+            }
+            .padding(.top, 4)
+        }
+        .padding(.horizontal, 20)
+        .foregroundStyle(.primary)
+    }
+}
+
+/// D49: the backup, always in sight while it runs or when something went wrong; a tap opens the backup screen.
+private struct BackupLine: View {
+    @Environment(AppModel.self) private var app
+    private var engine: BackupEngine { .shared }
+
+    var body: some View {
+        if let text {
+            Button { app.showBackup = true } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: icon).symbolEffect(.pulse, isActive: engine.phase == .uploading)
+                    Text(text).lineLimit(1).contentTransition(.numericText())
+                    if engine.phase == .uploading, engine.total > 0 {
+                        ProgressView(value: Double(engine.finished), total: Double(engine.total))
+                            .frame(width: 44).tint(.accentColor)
+                    }
+                }
+                .font(.footnote.weight(.semibold))
+                .padding(.horizontal, 12).padding(.vertical, 7)
+            }
+            .buttonStyle(.plain)
+            .glassEffect(.regular.interactive(), in: .capsule)
+            .transition(.blurReplace)
+        }
+    }
+
+    private var icon: String {
+        switch engine.phase {
+        case .failed: "exclamationmark.icloud"
+        case .uploading, .scanning: "arrow.up.circle"
+        default: "checkmark.icloud"
+        }
+    }
+
+    private var text: String? {
+        switch engine.phase {
+        case .scanning: String(localized: "Looking for new photos…")
+        case .uploading: String(localized: "Backing up \(engine.finished.formatted()) of \(engine.total.formatted())")
+        case .failed(let m): m
+        case .idle, .done: nil
+        }
+    }
+}
+
+/// The UIKit side, hosted in SwiftUI.
+private struct LibraryGrid: UIViewControllerRepresentable {
+    let timeline: TimelineStore
+    let header: LibraryTopBar.Model
+    let insets: EdgeInsets
+
+    func makeUIViewController(context: Context) -> LibraryController { LibraryController(timeline: timeline, header: header) }
+    func updateUIViewController(_ controller: LibraryController, context: Context) {
+        controller.bars = UIEdgeInsets(top: insets.top, left: insets.leading, bottom: insets.bottom, right: insets.trailing)
+    }
+}
+
+/// The grid and the viewer it opens. The viewer is presented over everything (the tab bar too) without UIKit's own
+/// animation: it flies out of its tile and back into it by itself.
+final class LibraryController: UIViewController {
+    private let timelineView = FluidTimeline.TimelineView()
+    private let edge = EdgeBlurView()
+    private let library: CoreMediaLibrary
+    private let header: LibraryTopBar.Model
+    private weak var viewer: ViewerController?
+    private var subtitleKey = ""
+    /// The status bar above, the tab bar below (from SwiftUI).
+    var bars = UIEdgeInsets.zero { didSet { if bars != oldValue { view.setNeedsLayout() } } }
+
+    init(timeline: TimelineStore, header: LibraryTopBar.Model) {
+        library = CoreMediaLibrary(timeline: timeline)
+        self.header = header
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+        timelineView.delegate = self
+        view.addSubview(timelineView)
+        view.addSubview(edge)
+        library.onMarksChanged = { [weak self] in self?.timelineView.reloadItems($0) }
+        timelineView.library = library
+        header.zoom = { [weak self] zoomIn in
+            guard let self else { return }
+            if zoomIn { timelineView.zoomIn() } else { timelineView.zoomOut() }
+        }
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        let top = max(bars.top, 20)
+        timelineView.frame = view.bounds
+        timelineView.contentInsets = UIEdgeInsets(top: top + 64, left: 0, bottom: bars.bottom + 4, right: 0)
+        edge.frame = CGRect(x: 0, y: 0, width: view.bounds.width, height: top + 96)
+    }
+
+    private func updateHeader() {
+        header.canZoomIn = timelineView.canZoomIn
+        header.canZoomOut = timelineView.canZoomOut
+        let visible = timelineView.visibleItems
+        let key = timelineView.isAtEnd ? "end-\(library.count)" : visible.map { "\($0)" } ?? ""
+        guard key != subtitleKey else { return }
+        subtitleKey = key
+        if timelineView.isAtEnd || visible == nil {
+            header.subtitle = String(localized: "\(library.count.formatted()) Items")
+        } else if let visible, let a = library.item(at: visible.lowerBound).creationDate,
+                  let b = library.item(at: visible.upperBound).creationDate {
+            header.subtitle = Self.range.string(from: a, to: max(a, b))
+        }
+    }
+
+    private static let range: DateIntervalFormatter = {
+        let f = DateIntervalFormatter()
+        f.dateTemplate = "MMM d y"
+        f.timeZone = TimeZone(identifier: "UTC")   // dates are wall-clock times (`Asset.date`)
+        return f
+    }()
+}
+
+extension LibraryController: TimelineViewDelegate {
+    func timelineViewDidUpdate(_ view: FluidTimeline.TimelineView) { updateHeader() }
+
+    func timelineViewDidReload(_ view: FluidTimeline.TimelineView) {
+        subtitleKey = ""
+        updateHeader()
+        viewer?.libraryDidChange()
+    }
+
+    func timelineView(_ view: FluidTimeline.TimelineView, didSelectItemAt index: Int) {
+        guard library.asset(at: index) != nil else { return }   // a month still loading
+        if let viewer { viewer.dismiss(animated: false) }
+        let viewer = ViewerController(library: library, index: index)
+        viewer.delegate = self
+        viewer.modalPresentationStyle = .overFullScreen
+        viewer.modalPresentationCapturesStatusBarAppearance = true
+        self.viewer = viewer
+        present(viewer, animated: false) { viewer.open() }
+    }
+}
+
+extension LibraryController: ViewerControllerDelegate {
+    func viewer(_ viewer: ViewerController, frameForItemAt index: Int) -> CGRect? {
+        guard let frame = timelineView.frameForItem(at: index) else { return nil }
+        let converted = timelineView.convert(frame, to: viewer.view)
+        return converted.intersects(viewer.view.bounds) ? converted : nil
+    }
+
+    func viewer(_ viewer: ViewerController, thumbnailForItemAt index: Int) -> CGImage? {
+        timelineView.thumbnail(forItemAt: index)
+    }
+
+    func viewer(_ viewer: ViewerController, didShowItemAt index: Int?) {
+        timelineView.setHiddenItem(index)
+        if let index { timelineView.revealItem(at: index) }
+    }
+
+    func viewerDidClose(_ viewer: ViewerController) {
+        timelineView.setHiddenItem(nil)
+        viewer.dismiss(animated: false)
+    }
+}

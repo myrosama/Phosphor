@@ -7,6 +7,8 @@
 		<string>uz.daemonclient.photos.backup</string>
 		<string>uz.daemonclient.photos.refresh</string>
 	</array>
+	<key>CADisableMinimumFrameDurationOnPhone</key>
+	<true/>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>

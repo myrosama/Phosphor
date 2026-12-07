@@ -1,0 +1,725 @@
+#if canImport(UIKit)
+import UIKit
+
+/// What the viewer needs from whatever it was opened from.
+@MainActor
+public protocol ViewerControllerDelegate: AnyObject {
+    /// Where the item's thumbnail is, in the viewer's coordinates. Nil if it is not on screen.
+    func viewer(_ viewer: ViewerController, frameForItemAt index: Int) -> CGRect?
+    func viewer(_ viewer: ViewerController, thumbnailForItemAt index: Int) -> CGImage?
+    /// The viewer is now showing this item: bring its thumbnail on screen and hide it, so the
+    /// photo has somewhere to land. Nil means nothing is being shown.
+    func viewer(_ viewer: ViewerController, didShowItemAt index: Int?)
+    /// The viewer is done and can be removed.
+    func viewerDidClose(_ viewer: ViewerController)
+}
+
+/// A full-screen photo browser that opens out of, and closes back into, a thumbnail.
+///
+/// The transition is not a timeline but a spring that always knows its current frame and
+/// velocity. The photo can be caught while it opens, thrown while it is dragged, and the list
+/// underneath can be scrolled while it lands.
+@MainActor
+public final class ViewerController: UIViewController {
+    public weak var delegate: ViewerControllerDelegate?
+    public private(set) var currentIndex: Int { didSet { currentID = library.item(at: currentIndex).id } }
+    private var currentID: String?
+
+    private enum State { case opening, open, dragging, returning, closing }
+
+    private let library: any MediaLibrary
+    private var state = State.opening
+    private let backdrop = UIView()
+    private let pager = UIScrollView()
+    private let hero = HeroView()
+    private let infoPanel = InfoPanelView()
+    private let topBar = UIView()
+    private let bottomBar = UIView()
+    private let titlePill = Glass.capsule()
+    private let titleLabel = UILabel()
+    private let subtitleLabel = UILabel()
+    private let backButton = Glass.button(symbol: "chevron.backward", label: localized("Back"))
+    private let shareButton = Glass.button(symbol: "square.and.arrow.up", label: localized("Share"))
+    private let actionPill = Glass.capsule()
+    private let favoriteButton = Glass.plainButton(symbol: "heart", label: localized("Favorite"))
+    private let infoButton = Glass.plainButton(symbol: "info.circle", label: localized("Info"))
+    private let filmstrip = FilmstripView()
+
+    private lazy var driver = DisplayLinkDriver { [weak self] in self?.tick($0) }
+    private var heroRect = SpringRect(.zero)
+    private var heroRequest: (any MediaRequest)?
+    /// The photo's frame when the current transition began, and the backdrop's opacity then.
+    private var transitionStart = CGRect.zero
+    private var transitionStartAlpha: CGFloat = 0
+    private var info = SpringValue(0)
+    private var infoAtDragStart: CGFloat = 0
+    private var isDraggingInfo = false
+    private var chromeVisible = true
+    /// Fades the bars while the photo is being dragged away.
+    private var chromePresence: CGFloat = 0
+    private var dragAnchor = CGPoint.zero
+
+    private var pages: [Int: PageView] = [:]
+    private var pagePool: [PageView] = []
+    private let store = ThumbnailStore()
+    private var isLayingOut = false
+
+    private let dismissPan = UIPanGestureRecognizer()
+    private let dismissPinch = UIPinchGestureRecognizer()
+    private let singleTap = UITapGestureRecognizer()
+    private let doubleTap = UITapGestureRecognizer()
+
+    private static let pageGap: CGFloat = 40
+
+    public init(library: any MediaLibrary, index: Int) {
+        self.library = library
+        currentIndex = index
+        currentID = library.item(at: index).id
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    public override var prefersStatusBarHidden: Bool { !chromeVisible || info.target > 0.5 }
+    public override var preferredStatusBarUpdateAnimation: UIStatusBarAnimation { .fade }
+    public override var prefersHomeIndicatorAutoHidden: Bool { !chromeVisible }
+
+    // MARK: - View
+
+    public override func loadView() { view = ViewerView() }
+
+    public override func viewDidLoad() {
+        super.viewDidLoad()
+        backdrop.backgroundColor = .systemBackground
+        backdrop.alpha = 0
+        view.addSubview(backdrop)
+
+        pager.isPagingEnabled = true
+        pager.showsHorizontalScrollIndicator = false
+        pager.contentInsetAdjustmentBehavior = .never
+        pager.delegate = self
+        pager.isHidden = true
+        view.addSubview(pager)
+        view.addSubview(hero)
+        infoPanel.alpha = 0
+        view.addSubview(infoPanel)
+        buildChrome()
+        buildGestures()
+    }
+
+    private func buildChrome() {
+        titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
+        subtitleLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        for label in [titleLabel, subtitleLabel] { label.textAlignment = .center }
+        titlePill.isUserInteractionEnabled = false
+        titlePill.contentView.addSubview(titleLabel)
+        titlePill.contentView.addSubview(subtitleLabel)
+        topBar.addSubview(titlePill)
+        topBar.addSubview(backButton)
+        backButton.addAction(UIAction { [weak self] _ in self?.close() }, for: .primaryActionTriggered)
+
+        actionPill.contentView.addSubview(favoriteButton)
+        actionPill.contentView.addSubview(infoButton)
+        bottomBar.addSubview(actionPill)
+        bottomBar.addSubview(shareButton)
+        favoriteButton.addAction(UIAction { [weak self] _ in self?.toggleFavorite() }, for: .primaryActionTriggered)
+        infoButton.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            setInfo(open: info.target < 0.5)
+        }, for: .primaryActionTriggered)
+        shareButton.addAction(UIAction { [weak self] _ in self?.share() }, for: .primaryActionTriggered)
+
+        filmstrip.count = library.count
+        filmstrip.aspectOfItem = { [library] in library.item(at: $0).aspectRatio }
+        filmstrip.cachedThumbnail = { [store, library] in store.bestImage(for: library.item(at: $0).id, tier: 96)?.image }
+        filmstrip.loadThumbnail = { [store, library] index, handler in
+            let id = library.item(at: index).id
+            return library.requestImage(at: index, kind: .thumbnail(pixels: 96)) { image, isFinal in
+                store.store(image, isFinal: isFinal, for: id, tier: 96)
+                handler(image)
+            }
+        }
+        filmstrip.onScrub = { [weak self] in self?.show(index: $0) }
+
+        for bar in [topBar, filmstrip, bottomBar] as [UIView] {
+            bar.alpha = 0
+            view.addSubview(bar)
+        }
+    }
+
+    private func buildGestures() {
+        dismissPan.addTarget(self, action: #selector(handlePan))
+        dismissPan.maximumNumberOfTouches = 1
+        dismissPan.delegate = self
+        view.addGestureRecognizer(dismissPan)
+        pager.panGestureRecognizer.require(toFail: dismissPan)
+
+        dismissPinch.addTarget(self, action: #selector(handlePinch))
+        dismissPinch.delegate = self
+        view.addGestureRecognizer(dismissPinch)
+
+        doubleTap.numberOfTapsRequired = 2
+        doubleTap.addTarget(self, action: #selector(handleDoubleTap))
+        doubleTap.delegate = self
+        view.addGestureRecognizer(doubleTap)
+        singleTap.addTarget(self, action: #selector(handleSingleTap))
+        singleTap.delegate = self
+        singleTap.require(toFail: doubleTap)
+        view.addGestureRecognizer(singleTap)
+    }
+
+    public override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        isLayingOut = true
+        defer { isLayingOut = false }
+        let bounds = view.bounds, safe = view.safeAreaInsets
+        backdrop.frame = bounds
+
+        let top = max(safe.top, 12), bottom = max(safe.bottom - 6, 16)
+        let wide = min(bounds.width, 700), x = (bounds.width - wide) / 2
+        topBar.frame = CGRect(x: x, y: top + 4, width: wide, height: 44)
+        backButton.frame = CGRect(x: 20, y: 0, width: 44, height: 44)
+        layoutTitle()
+        bottomBar.frame = CGRect(x: x, y: bounds.height - bottom - 48, width: wide, height: 48)
+        shareButton.frame = CGRect(x: 28, y: 0, width: 48, height: 48)
+        actionPill.frame = CGRect(x: wide / 2 - 58, y: 0, width: 116, height: 48)
+        favoriteButton.frame = CGRect(x: 4, y: 0, width: 54, height: 48)
+        infoButton.frame = CGRect(x: 58, y: 0, width: 54, height: 48)
+        filmstrip.frame = CGRect(x: 20, y: bottomBar.frame.minY - 8 - 44, width: bounds.width - 40, height: 44)
+
+        let stride = bounds.width + Self.pageGap
+        pager.frame = CGRect(x: 0, y: 0, width: stride, height: bounds.height)
+        pager.contentSize = CGSize(width: stride * CGFloat(library.count), height: bounds.height)
+        pager.contentOffset.x = stride * CGFloat(currentIndex)
+        for (index, page) in pages { layout(page, at: index) }
+        infoPanel.bounds.size = CGSize(width: bounds.width, height: bounds.height * 0.55)
+        if state == .open { updatePages() }
+        applyInfo()
+    }
+
+    /// Call after the library's contents change.
+    public func libraryDidChange() {
+        guard state != .closing else { return }
+        guard library.count > 0 else { return finishClosing() }
+        for (_, page) in pages {
+            page.prepareForReuse()
+            page.removeFromSuperview()
+            pagePool.append(page)
+        }
+        pages.removeAll()
+        // the same photo if it is still there (items may have been inserted before it), else the nearest place
+        currentIndex = currentID.flatMap { library.index(of: $0) } ?? min(currentIndex, library.count - 1)
+        filmstrip.count = library.count
+        filmstrip.reload()
+        updateItemDetails()
+        view.setNeedsLayout()
+        view.layoutIfNeeded()
+        delegate?.viewer(self, didShowItemAt: currentIndex)
+    }
+
+    private func layoutTitle() {
+        let width = max(titleLabel.intrinsicContentSize.width, subtitleLabel.intrinsicContentSize.width) + 44
+        let available = max(topBar.bounds.width - 2 * 76, 0)
+        titlePill.frame = CGRect(x: (topBar.bounds.width - min(width, available)) / 2, y: 0, width: min(width, available), height: 44)
+        titleLabel.frame = CGRect(x: 8, y: 6, width: titlePill.bounds.width - 16, height: 19)
+        subtitleLabel.frame = CGRect(x: 8, y: 25, width: titlePill.bounds.width - 16, height: 14)
+    }
+
+    // MARK: - Opening and closing
+
+    /// Grows out of the thumbnail. Call once the view is in the hierarchy and laid out.
+    public func open() {
+        view.layoutIfNeeded()
+        let item = library.item(at: currentIndex)
+        let target = MotionMath.aspectFit(item.aspectRatio, in: view.bounds)
+        let source = delegate?.viewer(self, frameForItemAt: currentIndex)
+        let start = source ?? target.insetBy(dx: target.width * 0.1, dy: target.height * 0.1)
+
+        loadHero()
+        delegate?.viewer(self, didShowItemAt: currentIndex)
+        updateItemDetails()
+        filmstrip.setPosition(CGFloat(currentIndex))
+
+        state = .opening
+        transitionStart = start
+        transitionStartAlpha = 0
+        heroRect = SpringRect(start)
+        heroRect.target = target
+        hero.frame = start
+        hero.layoutIfNeeded()
+        UIView.animate(withDuration: 0.2) {
+            self.chromePresence = 1
+            self.applyChrome()
+        }
+        if UIAccessibility.isReduceMotionEnabled {
+            hero.frame = target
+            hero.alpha = 0
+            UIView.animate(withDuration: 0.25) {
+                self.hero.alpha = 1
+                self.backdrop.alpha = 1
+            } completion: { _ in
+                if self.state == .opening { self.finishOpening() }
+            }
+        } else {
+            driver.start()
+        }
+    }
+
+    private func loadHero() {
+        let item = library.item(at: currentIndex), index = currentIndex
+        hero.reset()
+        hero.isHidden = false
+        hero.alpha = 1
+        hero.setImage(delegate?.viewer(self, thumbnailForItemAt: index), aspect: item.aspectRatio)
+        heroRequest?.cancel()
+        heroRequest = library.requestImage(at: index, kind: .full(maxPixels: fullPixels)) { [weak self] image, _ in
+            guard let self, currentIndex == index else { return }
+            hero.setImage(image, aspect: item.aspectRatio)
+        }
+    }
+
+    private func finishOpening() {
+        state = .open
+        driver.stop()
+        backdrop.alpha = 1
+        pager.isHidden = false
+        pager.isScrollEnabled = true
+        updatePages()
+        pages[currentIndex]?.layoutIfNeeded()
+        hero.isHidden = true
+        chromePresence = 1
+        applyChrome()
+    }
+
+    /// Shrinks back into the thumbnail.
+    public func close(velocity: CGPoint = .zero) {
+        guard state != .closing else { return }
+        if state == .open || state == .opening { beginTransitionFromPage() }
+        state = .closing
+        pager.isHidden = true
+        info = SpringValue(0)
+        infoPanel.alpha = 0
+        view.isUserInteractionEnabled = false
+        chromeVisible = true
+        setNeedsStatusBarAppearanceUpdate()
+        UIView.animate(withDuration: 0.15) {
+            self.chromePresence = 0
+            self.applyChrome()
+        }
+
+        transitionStart = heroRect.rect
+        transitionStartAlpha = backdrop.alpha
+        guard let target = delegate?.viewer(self, frameForItemAt: currentIndex), !UIAccessibility.isReduceMotionEnabled else {
+            driver.stop()
+            UIView.animate(withDuration: 0.25) {
+                self.hero.alpha = 0
+                self.backdrop.alpha = 0
+            } completion: { _ in self.finishClosing() }
+            return
+        }
+        heroRect.target = target
+        heroRect.setCenterVelocity(CGPoint(x: MotionMath.clamp(velocity.x, -2500...2500), y: MotionMath.clamp(velocity.y, -2500...2500)))
+        driver.start()
+    }
+
+    private func finishClosing() {
+        driver.stop()
+        heroRequest?.cancel()
+        delegate?.viewer(self, didShowItemAt: nil)
+        delegate?.viewerDidClose(self)
+    }
+
+    /// Swaps the page for the hero without anything appearing to happen.
+    private func beginTransitionFromPage() {
+        driver.stop()
+        if let page = pages[currentIndex], state == .open {
+            let rect = page.convert(page.imageRect, to: view)
+            heroRect = SpringRect(rect)
+            hero.reset()
+            hero.alpha = 1
+            hero.isHidden = false
+            hero.setImage(page.image?.cgImage ?? delegate?.viewer(self, thumbnailForItemAt: currentIndex), aspect: page.aspect)
+            hero.frame = rect
+            hero.layoutIfNeeded()
+        } else {
+            heroRect = SpringRect(hero.frame)
+        }
+        pager.isHidden = true
+        transitionStart = heroRect.rect
+        transitionStartAlpha = backdrop.alpha
+    }
+
+    private func tick(_ elapsed: TimeInterval) {
+        switch state {
+        case .opening, .returning:
+            heroRect.advance(by: elapsed, spring: state == .opening ? .viewerOpen : .viewerCancel)
+            hero.frame = heroRect.rect
+            let progress = sizeProgress(from: transitionStart, to: heroRect.target)
+            let eased = state == .opening ? MotionMath.smoothstep(progress, from: 0.15, to: 1) : progress
+            backdrop.alpha = MotionMath.lerp(transitionStartAlpha, 1, eased)
+            if heroRect.isSettled { finishOpening() }
+        case .closing:
+            // The list may be scrolling; keep aiming at wherever the thumbnail is now.
+            if let target = delegate?.viewer(self, frameForItemAt: currentIndex) { heroRect.target = target }
+            heroRect.advance(by: elapsed, spring: .viewerClose)
+            hero.frame = heroRect.rect
+            let progress = sizeProgress(from: transitionStart, to: heroRect.target)
+            backdrop.alpha = transitionStartAlpha * (1 - MotionMath.smoothstep(progress, from: 0, to: 0.8))
+            if heroRect.isSettled { finishClosing() }
+        case .open:
+            info.advance(by: elapsed, spring: .panel)
+            if info.isSettled(within: 0.0008) {
+                info = SpringValue(info.target)
+                driver.stop()
+            }
+            applyInfo()
+        case .dragging:
+            driver.stop()
+        }
+    }
+
+    /// How far the hero's size has got between two rects. Robust to either axis not changing.
+    private func sizeProgress(from a: CGRect, to b: CGRect) -> CGFloat {
+        let now = heroRect.rect
+        return MotionMath.progress(now.width + now.height, from: a.width + a.height, to: b.width + b.height)
+    }
+
+    // MARK: - Dragging
+
+    @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
+        let translation = gesture.translation(in: view), velocity = gesture.velocity(in: view)
+        switch gesture.state {
+        case .began:
+            if state == .open, velocity.y < 0 || info.target > 0.5 || info.value > 0.01 {
+                isDraggingInfo = true
+                infoAtDragStart = CGFloat(info.value)
+                driver.stop()
+                updateInfoChrome(open: true)
+            } else {
+                isDraggingInfo = false
+                beginDrag(at: gesture.location(in: view))
+            }
+        case .changed:
+            if isDraggingInfo {
+                let travel = max(infoTravel, 1)
+                let raw = infoAtDragStart - translation.y / travel
+                let resisted = raw > 1 ? 1 + MotionMath.rubberBand(raw - 1, limit: 0.12) : raw < 0 ? MotionMath.rubberBand(raw, limit: 0.06) : raw
+                info = SpringValue(Double(resisted))
+                applyInfo()
+            } else {
+                drag(translation: translation)
+            }
+        case .ended, .cancelled:
+            if isDraggingInfo {
+                isDraggingInfo = false
+                let travel = max(infoTravel, 1)
+                let projected = CGFloat(info.value) - MotionMath.projection(of: velocity.y, deceleration: 0.99) / travel
+                setInfo(open: gesture.state == .ended ? projected > 0.5 : infoAtDragStart > 0.5, velocity: -velocity.y / travel)
+            } else {
+                endDrag(velocity: velocity, dismiss: gesture.state == .ended && velocity.y > -100
+                    && translation.y + MotionMath.projection(of: velocity.y, deceleration: 0.99) > 110)
+            }
+        default: break
+        }
+    }
+
+    func beginDrag(at point: CGPoint) {
+        beginTransitionFromPage()
+        state = .dragging
+        dragAnchor = point
+        transitionStartAlpha = 1
+        if !chromeVisible { backdrop.backgroundColor = .black }
+    }
+
+    /// Curves fitted to a recording of Photos: the photo shrinks quickly, then resists.
+    func drag(translation: CGPoint) {
+        guard state == .dragging else { return }
+        let down = max(translation.y, 0)
+        let up = min(translation.y, 0)
+        let scale = 1 - 0.32 * (1 - exp(-down / 250))
+        let finger = CGPoint(x: dragAnchor.x + translation.x, y: dragAnchor.y + down + MotionMath.rubberBand(up, limit: 60))
+        moveHero(scale: scale, about: dragAnchor, to: finger)
+        backdrop.alpha = exp(-pow(down / 190, 1.5))
+        chromePresence = 1 - MotionMath.progress(down, from: 0, to: 60)
+        applyChrome()
+    }
+
+    private func moveHero(scale: CGFloat, about anchor: CGPoint, to point: CGPoint) {
+        let start = transitionStart
+        let size = CGSize(width: start.width * scale, height: start.height * scale)
+        let center = CGPoint(x: point.x + (start.midX - anchor.x) * scale, y: point.y + (start.midY - anchor.y) * scale)
+        let rect = CGRect(x: center.x - size.width / 2, y: center.y - size.height / 2, width: size.width, height: size.height)
+        heroRect = SpringRect(rect)
+        hero.frame = rect
+    }
+
+    func endDrag(velocity: CGPoint, dismiss: Bool) {
+        guard state == .dragging else { return }
+        if dismiss {
+            close(velocity: velocity)
+            return
+        }
+        state = .returning
+        transitionStart = heroRect.rect
+        transitionStartAlpha = backdrop.alpha
+        heroRect.target = MotionMath.aspectFit(library.item(at: currentIndex).aspectRatio, in: view.bounds)
+        heroRect.setCenterVelocity(velocity)
+        UIView.animate(withDuration: 0.25) {
+            self.chromePresence = 1
+            self.applyChrome()
+        }
+        driver.start()
+    }
+
+    @objc private func handlePinch(_ gesture: UIPinchGestureRecognizer) {
+        switch gesture.state {
+        case .began:
+            gesture.scale = 1
+            beginDrag(at: gesture.location(in: view))
+        case .changed:
+            guard state == .dragging else { return }
+            if gesture.numberOfTouches == 1 {
+                gesture.isEnabled = false
+                gesture.isEnabled = true
+                return
+            }
+            let scale = gesture.scale > 1 ? 1 + MotionMath.rubberBand(gesture.scale - 1, limit: 0.4) : gesture.scale
+            moveHero(scale: scale, about: dragAnchor, to: gesture.location(in: view))
+            let progress = MotionMath.progress(scale, from: 1, to: 0.45)
+            backdrop.alpha = 1 - progress
+            chromePresence = 1 - MotionMath.progress(scale, from: 1, to: 0.88)
+            applyChrome()
+        case .ended, .cancelled, .failed:
+            let width = heroRect.rect.width / max(transitionStart.width, 1)
+            endDrag(velocity: .zero, dismiss: width + gesture.velocity * 0.12 < 0.82)
+        default: break
+        }
+    }
+
+    // MARK: - Taps
+
+    @objc private func handleSingleTap() {
+        guard state == .open else { return }
+        if info.target > 0.5 { return setInfo(open: false) }
+        chromeVisible.toggle()
+        UIView.animate(withDuration: 0.22) {
+            self.backdrop.backgroundColor = self.chromeVisible ? .systemBackground : .black
+            self.applyChrome()
+            self.setNeedsStatusBarAppearanceUpdate()
+            self.setNeedsUpdateOfHomeIndicatorAutoHidden()
+        }
+    }
+
+    @objc private func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
+        guard state == .open, info.target < 0.5, let page = pages[currentIndex] else { return }
+        page.toggleZoom(at: gesture.location(in: page))
+    }
+
+    // MARK: - Info
+
+    private var infoTop: CGFloat { view.bounds.height * 0.47 }
+
+    /// How far the photo's bottom edge moves between the two states, so it tracks the finger.
+    private var infoTravel: CGFloat {
+        guard let page = pages[currentIndex] else { return view.bounds.height / 2 }
+        return max(abs(page.fitRect.maxY - infoTop), 180)
+    }
+
+    func setInfo(open: Bool, velocity: CGFloat = 0) {
+        guard state == .open else { return }
+        if open, pages[currentIndex]?.isZoomed == true { pages[currentIndex]?.scrollView.setZoomScale(1, animated: true) }
+        info.target = open ? 1 : 0
+        info.velocity = Double(MotionMath.clamp(velocity, -12...12))
+        updateInfoChrome(open: open)
+        driver.start()
+    }
+
+    private func updateInfoChrome(open: Bool) {
+        infoButton.configuration?.image = UIImage(systemName: open ? "info.circle.fill" : "info.circle")
+        if open { infoPanel.update(with: library.item(at: currentIndex)) }
+        UIView.animate(withDuration: 0.25) { self.setNeedsStatusBarAppearanceUpdate() }
+    }
+
+    private func applyInfo() {
+        let p = CGFloat(info.value), bounds = view.bounds
+        for page in pages.values {
+            page.infoTop = infoTop
+            page.infoProgress = p
+            page.scrollView.isScrollEnabled = p < 0.01
+        }
+        let y = MotionMath.lerp(bounds.height, infoTop, p)
+        infoPanel.center = CGPoint(x: bounds.midX, y: y + infoPanel.bounds.height / 2)
+        infoPanel.alpha = state == .open ? MotionMath.smoothstep(p, from: 0.25, to: 0.9) : 0
+        infoPanel.isHidden = infoPanel.alpha == 0
+        applyChrome()
+    }
+
+    private func applyChrome() {
+        let base = chromeVisible ? chromePresence : 0
+        let hiddenByInfo = 1 - MotionMath.progress(CGFloat(info.value), from: 0, to: 0.4)
+        topBar.alpha = base * hiddenByInfo
+        filmstrip.alpha = base * hiddenByInfo
+        bottomBar.alpha = base
+    }
+
+    // MARK: - Pages
+
+    private var fullPixels: Int {
+        Int(max(view.bounds.width, view.bounds.height) * max(traitCollection.displayScale, 1))
+    }
+
+    private func layout(_ page: PageView, at index: Int) {
+        page.frame = CGRect(x: CGFloat(index) * (view.bounds.width + Self.pageGap), y: 0,
+                            width: view.bounds.width, height: view.bounds.height)
+    }
+
+    private func updatePages() {
+        guard library.count > 0 else { return }
+        let wanted = max(0, currentIndex - 1)...min(library.count - 1, currentIndex + 1)
+        for (index, page) in pages where !wanted.contains(index) {
+            page.prepareForReuse()
+            page.removeFromSuperview()
+            pages[index] = nil
+            pagePool.append(page)
+        }
+        for index in wanted where pages[index] == nil {
+            let page = pagePool.popLast() ?? makePage()
+            layout(page, at: index)
+            page.infoTop = infoTop
+            page.configure(index: index, item: library.item(at: index),
+                           placeholder: index == currentIndex ? hero.image?.cgImage ?? placeholder(index) : placeholder(index),
+                           library: library, maxPixels: fullPixels)
+            page.infoProgress = CGFloat(info.value)
+            pager.addSubview(page)
+            pages[index] = page
+        }
+    }
+
+    private func placeholder(_ index: Int) -> CGImage? {
+        delegate?.viewer(self, thumbnailForItemAt: index) ?? store.bestImage(for: library.item(at: index).id, tier: 96)?.image
+    }
+
+    private func makePage() -> PageView {
+        let page = PageView()
+        page.playButton.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            library.play(at: currentIndex, from: self)
+        }, for: .primaryActionTriggered)
+        // A pinch that starts by closing the fingers belongs to dismissal, not to zoom.
+        page.scrollView.pinchGestureRecognizer?.require(toFail: dismissPinch)
+        page.scrollView.panGestureRecognizer.require(toFail: dismissPan)
+        return page
+    }
+
+    /// Jumps to a photo without animation, as the filmstrip does.
+    private func show(index: Int) {
+        guard state == .open, (0..<library.count).contains(index), index != currentIndex else { return }
+        isLayingOut = true
+        pager.contentOffset.x = CGFloat(index) * (view.bounds.width + Self.pageGap)
+        isLayingOut = false
+        setCurrent(index)
+        filmstrip.setPosition(CGFloat(index))
+    }
+
+    private func setCurrent(_ index: Int) {
+        guard index != currentIndex else { return }
+        pages[currentIndex]?.scrollView.setZoomScale(1, animated: false)
+        currentIndex = index
+        hero.reset()
+        updatePages()
+        updateItemDetails()
+        delegate?.viewer(self, didShowItemAt: index)
+    }
+
+    private func updateItemDetails() {
+        let item = library.item(at: currentIndex)
+        if let date = item.creationDate {
+            let calendar = Calendar.current
+            let isRecent = calendar.dateComponents([.day], from: date, to: Date()).day ?? 100 < 6
+            titleLabel.text = isRecent ? date.formatted(.dateTime.weekday(.wide)) : date.formatted(.dateTime.month(.wide).day().year())
+            subtitleLabel.text = date.formatted(date: .omitted, time: .shortened)
+        } else {
+            titleLabel.text = item.isVideo ? localized("Video") : localized("Photo")
+            subtitleLabel.text = nil
+        }
+        layoutTitle()
+        updateFavorite(item.isFavorite, animated: false)
+        if info.value > 0 { infoPanel.update(with: item) }
+    }
+
+    // MARK: - Actions
+
+    private func updateFavorite(_ favorite: Bool, animated: Bool) {
+        let image = UIImage(systemName: favorite ? "heart.fill" : "heart")
+        favoriteButton.configuration?.image = image
+        favoriteButton.accessibilityValue = favorite ? localized("On") : localized("Off")
+        guard animated, favorite, !UIAccessibility.isReduceMotionEnabled else { return }
+        favoriteButton.imageView?.addSymbolEffect(.bounce)
+    }
+
+    private func toggleFavorite() {
+        let index = currentIndex, favorite = !library.item(at: index).isFavorite
+        updateFavorite(favorite, animated: true)
+        Task { [weak self, library] in
+            do {
+                try await library.setFavorite(favorite, at: index)
+            } catch {
+                guard let self, currentIndex == index else { return }
+                updateFavorite(!favorite, animated: false)
+            }
+        }
+    }
+
+    private func share() {
+        guard let image = pages[currentIndex]?.image else { return }
+        let controller = UIActivityViewController(activityItems: [image], applicationActivities: nil)
+        controller.popoverPresentationController?.sourceView = shareButton
+        controller.popoverPresentationController?.sourceRect = shareButton.bounds
+        present(controller, animated: true)
+    }
+}
+
+// MARK: - Paging
+
+extension ViewerController: UIScrollViewDelegate {
+    public func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard !isLayingOut, state == .open, library.count > 0 else { return }
+        let stride = view.bounds.width + Self.pageGap
+        let position = scrollView.contentOffset.x / stride
+        filmstrip.setPosition(position)
+        setCurrent(MotionMath.clamp(Int(position.rounded()), 0...(library.count - 1)))
+    }
+}
+
+// MARK: - Gestures
+
+extension ViewerController: UIGestureRecognizerDelegate {
+    public func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
+        if gesture === dismissPan {
+            guard state == .open || state == .opening || state == .returning else { return false }
+            if pages[currentIndex]?.isZoomed == true { return false }
+            let velocity = dismissPan.velocity(in: view)
+            guard abs(velocity.y) > abs(velocity.x) else { return false }
+            return state == .open || velocity.y > 0
+        }
+        if gesture === dismissPinch {
+            guard state == .open, info.value < 0.01, pages[currentIndex]?.isZoomed == false else { return false }
+            return dismissPinch.scale < 1 || dismissPinch.velocity < 0
+        }
+        return true
+    }
+
+    public func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        guard let touched = touch.view else { return true }
+        if touched is UIControl { return false }
+        return ![topBar, bottomBar, filmstrip].contains { $0.alpha > 0.1 && touched.isDescendant(of: $0) }
+    }
+}
+
+/// Lets touches through to the list underneath while the photo flies home.
+private final class ViewerView: UIView {
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        isUserInteractionEnabled ? super.hitTest(point, with: event) : nil
+    }
+}
+#endif
