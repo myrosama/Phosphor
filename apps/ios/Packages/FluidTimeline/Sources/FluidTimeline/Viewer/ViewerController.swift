@@ -13,6 +13,18 @@ public protocol ViewerControllerDelegate: AnyObject {
     func viewer(_ viewer: ViewerController, didShowItemAt index: Int?)
     /// The viewer is done and can be removed.
     func viewerDidClose(_ viewer: ViewerController)
+    /// More actions for an item, behind the "…" button at the top. Nil: no button.
+    func viewer(_ viewer: ViewerController, menuForItemAt index: Int) -> UIMenu?
+    /// Shares the item (e.g. its original). False: the viewer shares the picture on screen.
+    func viewer(_ viewer: ViewerController, shareItemAt index: Int, from source: UIView) -> Bool
+    /// The trash button (`showsDeleteButton`) was tapped: confirm and delete.
+    func viewer(_ viewer: ViewerController, deleteItemAt index: Int, from source: UIView)
+}
+
+public extension ViewerControllerDelegate {
+    func viewer(_ viewer: ViewerController, menuForItemAt index: Int) -> UIMenu? { nil }
+    func viewer(_ viewer: ViewerController, shareItemAt index: Int, from source: UIView) -> Bool { false }
+    func viewer(_ viewer: ViewerController, deleteItemAt index: Int, from source: UIView) {}
 }
 
 /// A full-screen photo browser that opens out of, and closes back into, a thumbnail.
@@ -45,6 +57,11 @@ public final class ViewerController: UIViewController {
     private let favoriteButton = Glass.plainButton(symbol: "heart", label: localized("Favorite"))
     private let infoButton = Glass.plainButton(symbol: "info.circle", label: localized("Info"))
     private let filmstrip = FilmstripView()
+    private let moreButton = Glass.button(symbol: "ellipsis", label: localized("More"))
+    private let deleteButton = Glass.button(symbol: "trash", label: localized("Delete"))
+
+    /// A trash button at the bottom right; the delegate confirms and deletes.
+    public var showsDeleteButton = false
 
     private lazy var driver = DisplayLinkDriver { [weak self] in self?.tick($0) }
     private var heroRect = SpringRect(.zero)
@@ -127,6 +144,17 @@ public final class ViewerController: UIViewController {
         titlePill.contentView.addSubview(subtitleLabel)
         topBar.addSubview(titlePill)
         topBar.addSubview(backButton)
+        topBar.addSubview(moreButton)
+        moreButton.showsMenuAsPrimaryAction = true
+        moreButton.menu = UIMenu(children: [UIDeferredMenuElement.uncached { [weak self] done in
+            guard let self else { return done([]) }
+            done(delegate?.viewer(self, menuForItemAt: currentIndex)?.children ?? [])
+        }])
+        bottomBar.addSubview(deleteButton)
+        deleteButton.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            delegate?.viewer(self, deleteItemAt: currentIndex, from: deleteButton)
+        }, for: .primaryActionTriggered)
         backButton.addAction(UIAction { [weak self] _ in self?.close() }, for: .primaryActionTriggered)
 
         actionPill.contentView.addSubview(favoriteButton)
@@ -190,9 +218,13 @@ public final class ViewerController: UIViewController {
         let wide = min(bounds.width, 700), x = (bounds.width - wide) / 2
         topBar.frame = CGRect(x: x, y: top + 4, width: wide, height: 44)
         backButton.frame = CGRect(x: 20, y: 0, width: 44, height: 44)
+        moreButton.frame = CGRect(x: wide - 20 - 44, y: 0, width: 44, height: 44)
+        moreButton.isHidden = delegate.map { $0.viewer(self, menuForItemAt: currentIndex) == nil } ?? true
         layoutTitle()
         bottomBar.frame = CGRect(x: x, y: bounds.height - bottom - 48, width: wide, height: 48)
         shareButton.frame = CGRect(x: 28, y: 0, width: 48, height: 48)
+        deleteButton.frame = CGRect(x: wide - 28 - 48, y: 0, width: 48, height: 48)
+        deleteButton.isHidden = !showsDeleteButton
         actionPill.frame = CGRect(x: wide / 2 - 58, y: 0, width: 116, height: 48)
         favoriteButton.frame = CGRect(x: 4, y: 0, width: 54, height: 48)
         infoButton.frame = CGRect(x: 58, y: 0, width: 54, height: 48)
@@ -700,6 +732,7 @@ public final class ViewerController: UIViewController {
     }
 
     private func share() {
+        if delegate?.viewer(self, shareItemAt: currentIndex, from: shareButton) == true { return }
         guard let image = pages[currentIndex]?.image else { return }
         let controller = UIActivityViewController(activityItems: [image], applicationActivities: nil)
         controller.popoverPresentationController?.sourceView = shareButton

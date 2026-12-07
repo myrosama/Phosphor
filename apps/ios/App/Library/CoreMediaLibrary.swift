@@ -11,7 +11,7 @@ final class CoreMediaLibrary: MediaLibrary {
     /// Tiles whose backup mark changed: the screen refreshes just those (`TimelineView.reloadItems`).
     var onMarksChanged: ((Set<Int>) -> Void)?
 
-    private let timeline: TimelineStore
+    let timeline: TimelineStore
     private(set) var cells: [GridItemRef] = []
     private var index: [String: Int] = [:]
     private var builtVersion = -1
@@ -162,7 +162,8 @@ final class CoreMediaLibrary: MediaLibrary {
     }
 
     func setFavorite(_ favorite: Bool, at i: Int) async throws {
-        guard let a = asset(at: i), !a.id.hasPrefix(LocalPending.prefix) else { return }
+        // a phone-only photo is not in the cloud yet: the viewer puts its heart back
+        guard let a = asset(at: i), !a.id.hasPrefix(LocalPending.prefix) else { throw CoreFailure(message: "") }
         AssetActions.setFavorite([a], favorite, timeline: timeline)
     }
 

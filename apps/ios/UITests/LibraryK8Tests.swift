@@ -110,6 +110,28 @@ final class LibraryK8Tests: XCTestCase {
         app.swipeUp(); sleep(1); shot("st2-scrolled")
     }
 
+    /// The viewer's actions: the "…" menu and the delete question. Always cancelled: the test account holds the
+    /// operator's photos (D42), nothing is deleted or hidden here.
+    func testViewerActions() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(en)"]
+        app.launch()
+        XCTAssert(app.staticTexts["Library"].waitForExistence(timeout: 30))
+        sleep(3)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.17, dy: 0.25)).tap()   // a cloud photo, upper rows
+        sleep(2); shot("a1-viewer")
+        app.buttons["More"].tap(); sleep(1); shot("a2-menu")
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap(); sleep(1)   // dismiss the menu
+        app.buttons["Delete"].tap(); sleep(1); shot("a3-delete-question")
+        // iOS 26 shows the question as a popover on the trash button: tapping outside cancels it
+        XCTAssert(app.buttons["Delete Photo"].waitForExistence(timeout: 3) || app.buttons["Delete Video"].exists)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3)).tap(); sleep(1)
+        XCTAssertFalse(app.buttons["Delete Photo"].exists)
+        app.buttons["Back"].tap(); sleep(1)
+        XCTAssert(app.staticTexts["Library"].exists)
+    }
+
     private func shot(_ name: String) {
         let a = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         a.name = name

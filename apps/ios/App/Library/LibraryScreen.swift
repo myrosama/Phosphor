@@ -249,6 +249,7 @@ extension PhotoGridController: TimelineViewDelegate {
         if let viewer { viewer.dismiss(animated: false) }
         let viewer = ViewerController(library: library, index: index)
         viewer.delegate = self
+        viewer.showsDeleteButton = true
         viewer.modalPresentationStyle = .overFullScreen
         viewer.modalPresentationCapturesStatusBarAppearance = true
         self.viewer = viewer
@@ -270,6 +271,48 @@ extension PhotoGridController: ViewerControllerDelegate {
     func viewer(_ viewer: ViewerController, didShowItemAt index: Int?) {
         timelineView.setHiddenItem(index)
         if let index { timelineView.revealItem(at: index) }
+    }
+
+    // MARK: Actions (the original goes out, D44; confirmations in UIKit, over the viewer)
+
+    func viewer(_ viewer: ViewerController, menuForItemAt index: Int) -> UIMenu? {
+        guard let a = library.asset(at: index), !a.id.hasPrefix(LocalPending.prefix) else { return nil }
+        func img(_ n: String) -> UIImage? { UIImage(systemName: n) }
+        return UIMenu(children: [
+            UIAction(title: String(localized: "Kopieren"), image: img("doc.on.doc")) { [app] _ in Task { await AssetActions.copy([a], app: app) } },
+            UIAction(title: String(localized: "Zum Album hinzufügen"), image: img("rectangle.stack.badge.plus")) { [weak self, weak viewer] _ in
+                guard let self, let viewer else { return }
+                let sheet = UIHostingController(rootView: AddToAlbumSheet(ids: [a.id]).environment(app).environment(library.timeline))
+                viewer.present(sheet, animated: true)
+            },
+            UIAction(title: String(localized: "Ausblenden"), image: img("eye.slash")) { [weak self, weak viewer] _ in
+                guard let self, let viewer else { return }
+                confirm(on: viewer, title: AssetActions.hideQuestion([a]), action: String(localized: "\(AssetActions.noun([a])) ausblenden"),
+                        source: nil) { [app, library] in AssetActions.hide([a.id], app: app, timeline: library.timeline) }
+            },
+        ])
+    }
+
+    func viewer(_ viewer: ViewerController, shareItemAt index: Int, from source: UIView) -> Bool {
+        guard let a = library.asset(at: index), !a.id.hasPrefix(LocalPending.prefix) else { return false }
+        Task { [app] in await ShareService.share([a.id], app: app) }
+        return true
+    }
+
+    func viewer(_ viewer: ViewerController, deleteItemAt index: Int, from source: UIView) {
+        guard let a = library.asset(at: index), !a.id.hasPrefix(LocalPending.prefix) else { return }
+        confirm(on: viewer, title: nil, action: String(localized: "\(AssetActions.noun([a])) löschen"), source: source) { [app, library] in
+            AssetActions.deleteForever([a.id], app: app, timeline: library.timeline)
+        }
+    }
+
+    /// A destructive action, asked first (as Photos does, from the button that asked).
+    private func confirm(on presenter: UIViewController, title: String?, action: String, source: UIView?, _ run: @escaping () -> Void) {
+        let sheet = UIAlertController(title: nil, message: title, preferredStyle: .actionSheet)
+        sheet.addAction(UIAlertAction(title: action, style: .destructive) { _ in run() })
+        sheet.addAction(UIAlertAction(title: String(localized: "Abbrechen"), style: .cancel))
+        sheet.popoverPresentationController?.sourceView = source ?? presenter.view
+        presenter.present(sheet, animated: true)
     }
 
     func viewerDidClose(_ viewer: ViewerController) {
