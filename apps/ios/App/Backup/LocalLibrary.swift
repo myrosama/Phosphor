@@ -120,7 +120,9 @@ final class LocalPending {
         let wall = created.addingTimeInterval(TimeInterval(TimeZone.current.secondsFromGMT(for: created)))
         let ratio = a.pixelHeight > 0 ? Double(a.pixelWidth) / Double(a.pixelHeight) : 1
         return Asset(id: prefix + a.localIdentifier, isImage: a.mediaType == .image, isFavorite: a.isFavorite, date: wall, ratio: ratio,
-                     durationMs: a.mediaType == .video ? Int(a.duration * 1000) : nil, livePhotoVideoId: nil, city: nil, country: nil)
+                     durationMs: a.mediaType == .video ? Int(a.duration * 1000) : nil,
+                     // a phone Live Photo: its clip comes from PhotoKit (`CoreMediaLibrary.livePhotoMotion`)
+                     livePhotoVideoId: a.mediaSubtypes.contains(.photoLive) ? "phone" : nil, city: nil, country: nil)
     }
 
     private func apply(_ items: [(Asset, Badge)]) {

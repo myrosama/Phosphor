@@ -164,6 +164,24 @@ final class LibraryK8Tests: XCTestCase {
         XCTAssert(app.buttons["Collections"].isSelected, app.debugDescription)
     }
 
+    /// A Live Photo from the Live Photos collection: it moves on arriving, and plays in full while held.
+    func testLivePhoto() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(en)"]
+        app.launch()
+        XCTAssert(app.buttons["Collections"].waitForExistence(timeout: 30))
+        sleep(4)
+        app.buttons["Collections"].tap(); sleep(2)
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Live Photos'")).firstMatch.tap(); sleep(1)
+        shot("lp0-collection-1s"); sleep(7); shot("lp0-collection-8s")
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.17, dy: 0.2)).tap()
+        usleep(900_000); shot("lp1-hint")
+        sleep(3); shot("lp2-still")
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45)).press(forDuration: 2.5)
+        shot("lp3-after-hold")
+    }
+
     private func shot(_ name: String) {
         let a = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         a.name = name

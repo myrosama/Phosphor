@@ -105,6 +105,8 @@ final class PictureSizeTests: XCTestCase {
 
     func testRemovedPhotosLeaveAndUnchangedListsStay() {
         let lib = CoreMediaLibrary(timeline: TimelineStore(), assets: [a("1"), a("2"), a("3")])
+        // a new list shows its photos (b4ab27e's equality check left every collection grid empty)
+        XCTAssertEqual((0..<lib.count).map { lib.item(at: $0).id }, ["1", "2", "3"])
         var reloads = 0
         lib.onChange = { reloads += 1 }
         lib.remove(["2"])

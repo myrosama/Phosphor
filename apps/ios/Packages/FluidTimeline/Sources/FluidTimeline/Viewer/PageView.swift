@@ -45,6 +45,8 @@ final class PageView: UIView {
         imageView.isAccessibilityElement = true
         imageView.accessibilityTraits = .image
         scrollView.addSubview(imageView)
+        playerView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        imageView.addSubview(playerView)
         addSubview(playButton)
         loading.cornerConfiguration = .capsule()
         loading.contentView.addSubview(spinner)
@@ -82,15 +84,14 @@ final class PageView: UIView {
         layoutIfNeeded()
     }
 
-    /// The native player's view, over the photo (its first frame), under the play button.
-    func attachVideo(_ player: UIView) {
-        player.frame = bounds.insetBy(dx: 0, dy: videoInset)
-        player.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        insertSubview(player, aboveSubview: scrollView)
-        playButton.isHidden = true
-    }
+    /// The video, or a Live Photo's motion: inside the picture, so it fills the same frame and zooms with it.
+    let playerView = PlayerView()
 
-    func videoDetached() { playButton.isHidden = !isVideo }
+    /// Shows the player's first frame over the picture once it is ready (no flash of black).
+    func showPlayer(_ visible: Bool, duration: TimeInterval = 0.2) {
+        UIView.animate(withDuration: duration) { self.playerView.alpha = visible ? 1 : 0 }
+        playButton.isHidden = !isVideo || visible || playerView.player != nil
+    }
 
     /// The same item at a new place in the library (items were inserted or removed before it).
     /// `id`: the item's id there (a phone photo whose upload landed is now its cloud copy).
@@ -124,6 +125,8 @@ final class PageView: UIView {
         index = -1
         itemID = nil
         imageView.image = nil
+        playerView.player = nil
+        playerView.alpha = 0
     }
 
     private func show(_ image: CGImage) {
@@ -136,10 +139,7 @@ final class PageView: UIView {
 
     // MARK: Geometry
 
-    /// A video sits between the bars (inset this much at the top and the bottom), so the native player's controls
-    /// never cover the viewer's; a photo uses the whole page.
-    var videoInset: CGFloat = 0 { didSet { if videoInset != oldValue, isVideo { setNeedsLayout() } } }
-    var fitRect: CGRect { MotionMath.aspectFit(aspect, in: isVideo ? bounds.insetBy(dx: 0, dy: videoInset) : bounds) }
+    var fitRect: CGRect { MotionMath.aspectFit(aspect, in: bounds) }
     var isZoomed: Bool { scrollView.zoomScale > scrollView.minimumZoomScale + 0.01 }
 
     /// Where the photo is right now, in this view's coordinates.
@@ -157,6 +157,7 @@ final class PageView: UIView {
             scrollView.maximumZoomScale = 1
             scrollView.zoomScale = 1
             imageView.frame = CGRect(origin: .zero, size: fit)
+            playerView.frame = imageView.bounds
             scrollView.contentSize = fit
             scrollView.maximumZoomScale = max(4, fillScale * 1.6)
         }

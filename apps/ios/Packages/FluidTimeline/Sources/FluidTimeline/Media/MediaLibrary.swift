@@ -13,9 +13,11 @@ public struct MediaItem: Identifiable, Hashable, Sendable {
     public var filename: String?
     /// An SF Symbol shown in the tile's top corner (outside the overview), e.g. a backup state.
     public var badgeSymbol: String?
+    /// A Live Photo: it moves briefly on arriving in the viewer and plays fully while held (`livePhotoMotion`).
+    public var isLivePhoto: Bool
 
     public init(id: String, creationDate: Date?, pixelSize: CGSize, duration: TimeInterval? = nil,
-                isFavorite: Bool = false, filename: String? = nil, badgeSymbol: String? = nil) {
+                isFavorite: Bool = false, filename: String? = nil, badgeSymbol: String? = nil, isLivePhoto: Bool = false) {
         self.id = id
         self.creationDate = creationDate
         self.pixelSize = pixelSize
@@ -23,6 +25,7 @@ public struct MediaItem: Identifiable, Hashable, Sendable {
         self.isFavorite = isFavorite
         self.filename = filename
         self.badgeSymbol = badgeSymbol
+        self.isLivePhoto = isLivePhoto
     }
 
     public var aspectRatio: CGFloat {
@@ -98,6 +101,9 @@ public protocol MediaLibrary: AnyObject {
 
     /// The viewer started (true) or stopped (false) playing a video, e.g. to set the audio session.
     func videoPlaybackChanged(_ playing: Bool)
+
+    /// A Live Photo's motion clip. Nil: it stays a still.
+    func livePhotoMotion(at index: Int) async -> AVPlayerItem?
 }
 
 public extension MediaLibrary {
@@ -106,6 +112,7 @@ public extension MediaLibrary {
     func play(at index: Int, from presenter: UIViewController) {}
     func playerItem(at index: Int) async -> AVPlayerItem? { nil }
     func videoPlaybackChanged(_ playing: Bool) {}
+    func livePhotoMotion(at index: Int) async -> AVPlayerItem? { nil }
 }
 
 /// Groups dates into months. Expects dates in ascending order.

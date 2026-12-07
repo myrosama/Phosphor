@@ -28,7 +28,8 @@ final class CoreMediaLibrary: MediaLibrary {
 
     init(timeline: TimelineStore, assets: [Asset]? = nil) {
         self.timeline = timeline
-        fixed = assets
+        // a fixed list starts empty and takes its photos through `show` (which skips a list it already has)
+        fixed = assets.map { _ in [] }
         if let assets { show(assets) } else { rebuild(); observe() }
         NotificationCenter.default.addObserver(forName: .localBadgesChanged, object: nil, queue: .main) { [weak self] note in
             let id = note.userInfo?["id"] as? String
@@ -50,7 +51,8 @@ final class CoreMediaLibrary: MediaLibrary {
             // the ratio comes from the server: a hostile one must not reach UIKit's geometry
             let ratio = a.ratio.isFinite ? min(max(a.ratio, 0.05), 20) : 1
             return MediaItem(id: a.id, creationDate: a.date.wallClockHere, pixelSize: CGSize(width: 1000 * ratio, height: 1000),
-                      duration: a.durationMs.map { Double($0) / 1000 }, isFavorite: a.isFavorite, badgeSymbol: mark(a.id))
+                      duration: a.durationMs.map { Double($0) / 1000 }, isFavorite: a.isFavorite, badgeSymbol: mark(a.id),
+                      isLivePhoto: a.isImage && a.isLivePhoto)
         case .placeholder(let b, let n):
             return MediaItem(id: "\(b)#\(n)", creationDate: TimeBucket(timeBucket: b, count: 0).monthDate.wallClockHere,
                              pixelSize: CGSize(width: 1, height: 1))
@@ -251,6 +253,31 @@ final class CoreMediaLibrary: MediaLibrary {
         let av: AVAsset? = if LocalCopy.allowed, let local = await LocalCopy.video(a.id) { local }
             else { ImmichClient.shared.videoURL(a.id).map { ImmichClient.shared.avAsset($0) } }
         return av.map { AVPlayerItem(asset: $0) }
+    }
+
+    /// A Live Photo's motion: streamed from the cloud (the core or the worker, as for videos), or the phone's own clip.
+    func livePhotoMotion(at i: Int) async -> AVPlayerItem? {
+        guard let a = asset(at: i), a.isImage, let clip = a.livePhotoVideoId else { return nil }
+        if a.id.hasPrefix(LocalPending.prefix) { return await Self.phoneMotion(String(a.id.dropFirst(LocalPending.prefix.count))) }
+        return ImmichClient.shared.videoURL(clip).map { AVPlayerItem(asset: ImmichClient.shared.avAsset($0)) }
+    }
+
+    /// The paired clip of a phone Live Photo, written once to the caches (PhotoKit hands it over as a resource).
+    nonisolated private static func phoneMotion(_ lid: String) async -> AVPlayerItem? {
+        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [lid], options: nil).firstObject,
+              let clip = PHAssetResource.assetResources(for: asset).first(where: { $0.type == .pairedVideo }) else { return nil }
+        let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("live-phone", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent(String(lid.unicodeScalars.filter(CharacterSet.alphanumerics.contains)) + ".mov")
+        if !FileManager.default.fileExists(atPath: file.path) {
+            let o = PHAssetResourceRequestOptions()
+            o.isNetworkAccessAllowed = true
+            let ok: Bool = await withCheckedContinuation { c in
+                PHAssetResourceManager.default().writeData(for: clip, toFile: file, options: o) { c.resume(returning: $0 == nil) }
+            }
+            guard ok else { return nil }
+        }
+        return AVPlayerItem(url: file)
     }
 
     nonisolated private static func phoneVideo(_ lid: String) async -> AVPlayerItem? {
