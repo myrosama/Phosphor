@@ -164,17 +164,18 @@ final class CoreMediaLibrary: MediaLibrary {
         AssetActions.setFavorite([a], favorite, timeline: timeline)
     }
 
-    func play(at i: Int, from presenter: UIViewController) {
-        guard let a = asset(at: i), a.isVideo else { return }
-        Task { @MainActor in
-            // the phone's own copy first (instant, plays whatever the server can do), else the cloud (core or worker)
-            let av: AVAsset? = if LocalCopy.allowed, let local = await LocalCopy.video(a.id) { local }
-                else { ImmichClient.shared.videoURL(a.id).map { ImmichClient.shared.avAsset($0) } }
-            guard let av else { return }
-            let controller = AVPlayerViewController()
-            controller.player = AVPlayer(playerItem: AVPlayerItem(asset: av))
-            presenter.present(controller, animated: true) { controller.player?.play() }
-        }
+    /// The viewer's native player (K8): the phone's own copy first (instant, plays whatever the server can do), else
+    /// the cloud — a v2 video from the core, a v1 video from the worker (D38).
+    func playerItem(at i: Int) async -> AVPlayerItem? {
+        guard let a = asset(at: i), a.isVideo else { return nil }
+        let av: AVAsset? = if LocalCopy.allowed, let local = await LocalCopy.video(a.id) { local }
+            else { ImmichClient.shared.videoURL(a.id).map { ImmichClient.shared.avAsset($0) } }
+        return av.map { AVPlayerItem(asset: $0) }
+    }
+
+    /// Sound as in Photos: on with the silent switch on, other apps' audio back once it stops.
+    func videoPlaybackChanged(_ playing: Bool) {
+        if playing { PlaybackAudioSession.activate() } else { PlaybackAudioSession.release() }
     }
 
     private final class Request: MediaRequest, @unchecked Sendable {

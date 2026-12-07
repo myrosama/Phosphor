@@ -1,4 +1,5 @@
 #if canImport(UIKit)
+import AVKit
 import UIKit
 
 /// What the viewer needs from whatever it was opened from.
@@ -70,6 +71,16 @@ public final class ViewerController: UIViewController {
     private let doubleTap = UITapGestureRecognizer()
 
     private static let pageGap: CGFloat = 40
+
+    /// The native player in the current video's page.
+    private var video: VideoPlayback?
+    @MainActor private final class VideoPlayback {
+        let index: Int
+        let controller = AVPlayerViewController()
+        var task: Task<Void, Never>?
+        var ready: NSKeyValueObservation?
+        init(index: Int) { self.index = index }
+    }
 
     public init(library: any MediaLibrary, index: Int) {
         self.library = library
@@ -206,6 +217,7 @@ public final class ViewerController: UIViewController {
             page.removeFromSuperview()
             pagePool.append(page)
         }
+        detachVideo()
         pages.removeAll()
         // the same photo if it is still there (items may have been inserted before it), else the nearest place
         currentIndex = currentID.flatMap { library.index(of: $0) } ?? min(currentIndex, library.count - 1)
@@ -231,7 +243,7 @@ public final class ViewerController: UIViewController {
     public func open() {
         view.layoutIfNeeded()
         let item = library.item(at: currentIndex)
-        let target = MotionMath.aspectFit(item.aspectRatio, in: view.bounds)
+        let target = fit(item)
         let source = delegate?.viewer(self, frameForItemAt: currentIndex)
         let start = source ?? target.insetBy(dx: target.width * 0.1, dy: target.height * 0.1)
 
@@ -289,6 +301,7 @@ public final class ViewerController: UIViewController {
         hero.isHidden = true
         chromePresence = 1
         applyChrome()
+        attachVideo()
     }
 
     /// Shrinks back into the thumbnail.
@@ -323,6 +336,7 @@ public final class ViewerController: UIViewController {
     }
 
     private func finishClosing() {
+        detachVideo()
         driver.stop()
         heroRequest?.cancel()
         delegate?.viewer(self, didShowItemAt: nil)
@@ -332,6 +346,7 @@ public final class ViewerController: UIViewController {
     /// Swaps the page for the hero without anything appearing to happen.
     private func beginTransitionFromPage() {
         driver.stop()
+        video?.controller.player?.pause()   // the photo flies as the video's first frame; play resumes if it comes back
         if let page = pages[currentIndex], state == .open {
             let rect = page.convert(page.imageRect, to: view)
             heroRect = SpringRect(rect)
@@ -462,7 +477,7 @@ public final class ViewerController: UIViewController {
         state = .returning
         transitionStart = heroRect.rect
         transitionStartAlpha = backdrop.alpha
-        heroRect.target = MotionMath.aspectFit(library.item(at: currentIndex).aspectRatio, in: view.bounds)
+        heroRect.target = fit(library.item(at: currentIndex))
         heroRect.setCenterVelocity(velocity)
         UIView.animate(withDuration: 0.25) {
             self.chromePresence = 1
@@ -568,7 +583,19 @@ public final class ViewerController: UIViewController {
         Int(max(view.bounds.width, view.bounds.height) * max(traitCollection.displayScale, 1))
     }
 
+    /// How far a video stays from the top and bottom edges: clear of the top bar and the filmstrip, the same at both
+    /// ends so it is centred like a photo.
+    private var videoInset: CGFloat {
+        max(topBar.frame.maxY, view.bounds.height - filmstrip.frame.minY) + 6
+    }
+
+    /// Where an item rests on screen: a photo fills the screen, a video the band between the bars.
+    private func fit(_ item: MediaItem) -> CGRect {
+        MotionMath.aspectFit(item.aspectRatio, in: item.isVideo ? view.bounds.insetBy(dx: 0, dy: videoInset) : view.bounds)
+    }
+
     private func layout(_ page: PageView, at index: Int) {
+        page.videoInset = videoInset
         page.frame = CGRect(x: CGFloat(index) * (view.bounds.width + Self.pageGap), y: 0,
                             width: view.bounds.width, height: view.bounds.height)
     }
@@ -619,10 +646,12 @@ public final class ViewerController: UIViewController {
         isLayingOut = false
         setCurrent(index)
         filmstrip.setPosition(CGFloat(index))
+        attachVideo()
     }
 
     private func setCurrent(_ index: Int) {
         guard index != currentIndex else { return }
+        detachVideo()
         pages[currentIndex]?.scrollView.setZoomScale(1, animated: false)
         currentIndex = index
         hero.reset()
@@ -679,6 +708,63 @@ public final class ViewerController: UIViewController {
     }
 }
 
+// MARK: - Video
+
+extension ViewerController {
+    /// Plays the current page's video in Apple's native player, inside the page: it starts once the page has settled.
+    private func attachVideo() {
+        guard state == .open, library.count > 0, library.item(at: currentIndex).isVideo else { return }
+        if let video, video.index == currentIndex {
+            video.controller.player?.play()   // back from a drag that did not close
+            return
+        }
+        detachVideo()
+        let index = currentIndex, playback = VideoPlayback(index: index)
+        video = playback
+        playback.task = Task { [weak self, library] in
+            let item = await library.playerItem(at: index)
+            guard let self, let item, video === playback, state == .open, currentIndex == index, let page = pages[index] else { return }
+            let controller = playback.controller
+            controller.allowsPictureInPicturePlayback = true
+            controller.canStartPictureInPictureAutomaticallyFromInline = true
+            controller.entersFullScreenWhenPlaybackBegins = false
+            controller.view.backgroundColor = .clear
+            controller.view.alpha = 0
+            controller.player = AVPlayer(playerItem: item)
+            addChild(controller)
+            page.attachVideo(controller.view)
+            controller.didMove(toParent: self)
+            // the photo stays until the first frame is there, then the player fades in over it
+            playback.ready = controller.observe(\.isReadyForDisplay, options: [.initial, .new]) { observed, _ in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard observed.isReadyForDisplay else { return }
+                        UIView.animate(withDuration: 0.2) { observed.view.alpha = 1 }
+                    }
+                }
+            }
+            library.videoPlaybackChanged(true)
+            controller.player?.play()
+        }
+    }
+
+    private func detachVideo() {
+        guard let playback = video else { return }
+        video = nil
+        playback.task?.cancel()
+        playback.ready = nil
+        let controller = playback.controller
+        guard controller.parent != nil else { return }
+        controller.player?.pause()
+        controller.willMove(toParent: nil)
+        controller.view.removeFromSuperview()
+        controller.removeFromParent()
+        controller.player = nil
+        pages[playback.index]?.videoDetached()
+        library.videoPlaybackChanged(false)
+    }
+}
+
 // MARK: - Paging
 
 extension ViewerController: UIScrollViewDelegate {
@@ -688,6 +774,11 @@ extension ViewerController: UIScrollViewDelegate {
         let position = scrollView.contentOffset.x / stride
         filmstrip.setPosition(position)
         setCurrent(MotionMath.clamp(Int(position.rounded()), 0...(library.count - 1)))
+    }
+
+    public func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        guard state == .open else { return }
+        attachVideo()
     }
 }
 

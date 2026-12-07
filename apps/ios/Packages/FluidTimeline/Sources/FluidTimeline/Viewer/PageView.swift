@@ -8,6 +8,7 @@ final class PageView: UIView {
     let playButton = Glass.button(symbol: "play.fill", label: localized("Play"))
     private(set) var index = -1
     private(set) var aspect: CGFloat = 1
+    private var isVideo = false
     var onZoom: (() -> Void)?
 
     private let imageView = UIImageView()
@@ -49,6 +50,7 @@ final class PageView: UIView {
         imagePixels = 0
         imageView.image = nil
         imageView.accessibilityLabel = item.isVideo ? localized("Video") : localized("Photo")
+        isVideo = item.isVideo
         playButton.isHidden = !item.isVideo
         scrollView.zoomScale = 1
         if let placeholder { show(placeholder) }
@@ -62,6 +64,16 @@ final class PageView: UIView {
         setNeedsLayout()
         layoutIfNeeded()
     }
+
+    /// The native player's view, over the photo (its first frame), under the play button.
+    func attachVideo(_ player: UIView) {
+        player.frame = bounds.insetBy(dx: 0, dy: videoInset)
+        player.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        insertSubview(player, aboveSubview: scrollView)
+        playButton.isHidden = true
+    }
+
+    func videoDetached() { playButton.isHidden = !isVideo }
 
     func prepareForReuse() {
         request?.cancel()
@@ -82,7 +94,10 @@ final class PageView: UIView {
 
     // MARK: Geometry
 
-    var fitRect: CGRect { MotionMath.aspectFit(aspect, in: bounds) }
+    /// A video sits between the bars (inset this much at the top and the bottom), so the native player's controls
+    /// never cover the viewer's; a photo uses the whole page.
+    var videoInset: CGFloat = 0 { didSet { if videoInset != oldValue, isVideo { setNeedsLayout() } } }
+    var fitRect: CGRect { MotionMath.aspectFit(aspect, in: isVideo ? bounds.insetBy(dx: 0, dy: videoInset) : bounds) }
     var isZoomed: Bool { scrollView.zoomScale > scrollView.minimumZoomScale + 0.01 }
 
     /// Where the photo is right now, in this view's coordinates.

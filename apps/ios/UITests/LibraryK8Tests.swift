@@ -44,6 +44,26 @@ final class LibraryK8Tests: XCTestCase {
         app.buttons["Search"].tap(); sleep(1); shot("11-search")
     }
 
+    /// A video opens in the native player inside the viewer, plays, and closes by dragging down.
+    func testVideoPlaysInline() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(en)"]
+        app.launch()
+        XCTAssert(app.staticTexts["Library"].waitForExistence(timeout: 30))
+        sleep(3)
+        // the newest row (bottom left) holds a video on the test Simulator
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.17, dy: 0.81)).tap()
+        sleep(1); shot("v1-opened")
+        sleep(3); shot("v2-playing")
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        sleep(1); shot("v3-controls")
+        let mid = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4))
+        mid.press(forDuration: 0.05, thenDragTo: mid.withOffset(CGVector(dx: 0, dy: 320)), withVelocity: 1400, thenHoldForDuration: 0)
+        sleep(2); shot("v4-closed")
+        XCTAssert(app.staticTexts["Library"].exists)
+    }
+
     private func shot(_ name: String) {
         let a = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         a.name = name

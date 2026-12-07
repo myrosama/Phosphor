@@ -1,4 +1,5 @@
 #if canImport(UIKit)
+import AVFoundation
 import UIKit
 
 /// A photo or video as the timeline sees it.
@@ -82,12 +83,20 @@ public protocol MediaLibrary: AnyObject {
 
     /// Presents playback for a video. Ignored by libraries without video.
     func play(at index: Int, from presenter: UIViewController)
+
+    /// A video for the viewer's own native player, inside its page. Nil: the page's play button calls `play(at:from:)`.
+    func playerItem(at index: Int) async -> AVPlayerItem?
+
+    /// The viewer started (true) or stopped (false) playing a video, e.g. to set the audio session.
+    func videoPlaybackChanged(_ playing: Bool)
 }
 
 public extension MediaLibrary {
     func index(of id: String) -> Int? { nil }
     func prepareThumbnails(for indices: Range<Int>, pixels: Int) {}
     func play(at index: Int, from presenter: UIViewController) {}
+    func playerItem(at index: Int) async -> AVPlayerItem? { nil }
+    func videoPlaybackChanged(_ playing: Bool) {}
 }
 
 /// Groups dates into months. Expects dates in ascending order.
