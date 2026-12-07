@@ -346,6 +346,17 @@ the package's catalogue had no English entries.
   - every month read one after another in `restoreFromIndex`;
   - all three tabs starting their tasks at once.
 
+**After round 2 (`10d847c`):**
+- **An automated security review of `b4ab27e` found two MEDIUMs, both fixed:**
+  - Sign-out deleted the wrong key, so the account's list of photos hidden here stayed.
+  - A phone photo whose *edited* cloud copy is hidden still showed in phone albums.
+- **D49's progress card counted the engine's record:** "6 of 12" on the Simulator, all six deleted by the wipe.
+  It now counts photos whose cloud copy is in the library ("0 of 12").
+- **A slip of mine, fixed the same sitting:**
+  - The new sign-out test removed the hosted app's real `timeline.user` (app unit tests run inside the
+    Simulator's signed-in app).
+  - It was put back by hand (the value read earlier from the app's preferences), and the test now restores it.
+
 ## Parity: what the old library did that the new one does not (yet)
 
 From the spec review. Each item has a phase, or a question for the operator.
