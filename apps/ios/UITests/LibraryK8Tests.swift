@@ -132,6 +132,21 @@ final class LibraryK8Tests: XCTestCase {
         XCTAssert(app.staticTexts["Library"].exists)
     }
 
+    /// A long press lifts the tile into a preview with the action menu; it is dismissed, nothing is done.
+    func testLongPressMenu() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(en)"]
+        app.launch()
+        XCTAssert(app.staticTexts["Library"].waitForExistence(timeout: 30))
+        sleep(3)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25)).press(forDuration: 1.2)
+        sleep(1); shot("l1-menu")
+        XCTAssert(app.buttons["Share"].exists || app.buttons["Favorite"].exists, app.debugDescription)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.06)).tap(); sleep(1)
+        app.buttons["Library"].tap(); sleep(1); shot("l2-newest")
+    }
+
     private func shot(_ name: String) {
         let a = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         a.name = name

@@ -13,6 +13,8 @@ public protocol TimelineViewDelegate: AnyObject {
     func timelineView(_ view: TimelineView, isItemSelectedAt index: Int) -> Bool
     /// A sideways drag across tiles while selecting: from the item it began on to the one under the finger now.
     func timelineView(_ view: TimelineView, didDragSelectFrom start: Int, to end: Int, ended: Bool)
+    /// The long-press menu for a photo (its preview is the tile's picture). Nil: none.
+    func timelineView(_ view: TimelineView, menuForItemAt index: Int) -> UIMenu?
 }
 
 public extension TimelineViewDelegate {
@@ -20,6 +22,7 @@ public extension TimelineViewDelegate {
     func timelineViewDidReload(_ view: TimelineView) {}
     func timelineView(_ view: TimelineView, isItemSelectedAt index: Int) -> Bool { false }
     func timelineView(_ view: TimelineView, didDragSelectFrom start: Int, to end: Int, ended: Bool) {}
+    func timelineView(_ view: TimelineView, menuForItemAt index: Int) -> UIMenu? { nil }
 }
 
 /// A photo grid that zooms continuously between column counts.
@@ -123,6 +126,7 @@ public final class TimelineView: UIView {
         scrollView.addGestureRecognizer(selectPan)
         // scrolling waits for the select drag to decline (at once, unless selecting and moving sideways)
         scrollView.panGestureRecognizer.require(toFail: selectPan)
+        scrollView.addInteraction(UIContextMenuInteraction(delegate: self))
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
@@ -602,6 +606,60 @@ extension TimelineView: GridRendererDelegate {
     }
 
     private struct NoRequest: MediaRequest { func cancel() {} }
+}
+
+// MARK: - Long press
+
+extension TimelineView: UIContextMenuInteractionDelegate {
+    public func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
+                                       configurationForMenuAtLocation location: CGPoint) -> UIContextMenuConfiguration? {
+        let point = interaction.view.map { convert(location, from: $0) } ?? location
+        guard engine.phase == .resting, !isSelecting, let placement = engine.dominantPlacement,
+              !engine.levels[placement.level].isOverview, let index = engine.item(at: point),
+              let menu = delegate?.timelineView(self, menuForItemAt: index) else { return nil }
+        let item = library?.item(at: index)
+        let image = thumbnail(forItemAt: index)
+        let room = bounds.width
+        return UIContextMenuConfiguration(identifier: NSNumber(value: index), previewProvider: {
+            // the whole photo, at its own proportions (the tile shows a square crop)
+            guard let image, let item else { return nil }
+            let preview = UIViewController()
+            let view = UIImageView(image: UIImage(cgImage: image))
+            view.contentMode = .scaleAspectFill
+            view.clipsToBounds = true
+            preview.view = view
+            let width = min(room - 40, 360)
+            preview.preferredContentSize = CGSize(width: width, height: min(width / max(item.aspectRatio, 0.3), 520))
+            return preview
+        }, actionProvider: { _ in menu })
+    }
+
+    public func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
+                                       previewForHighlightingMenuWithConfiguration configuration: UIContextMenuConfiguration) -> UITargetedPreview? {
+        // lift the tile itself: a stand-in at its frame with its picture
+        guard let index = (configuration.identifier as? NSNumber)?.intValue, let frame = frameForItem(at: index) else { return nil }
+        let stand = UIImageView(frame: frame)
+        stand.image = thumbnail(forItemAt: index).map { UIImage(cgImage: $0) }
+        stand.contentMode = .scaleAspectFill
+        stand.clipsToBounds = true
+        addSubview(stand)
+        Task { @MainActor [weak stand] in try? await Task.sleep(for: .seconds(1)); stand?.removeFromSuperview() }
+        let parameters = UIPreviewParameters()
+        parameters.visiblePath = UIBezierPath(roundedRect: stand.bounds, cornerRadius: 6)
+        return UITargetedPreview(view: stand, parameters: parameters)
+    }
+
+    public func contextMenuInteraction(_ interaction: UIContextMenuInteraction,
+                                       willPerformPreviewActionForMenuWith configuration: UIContextMenuConfiguration,
+                                       animator: any UIContextMenuInteractionCommitAnimating) {
+        // tapping the preview opens the photo, as in Photos
+        guard let index = (configuration.identifier as? NSNumber)?.intValue else { return }
+        animator.preferredCommitStyle = .dismiss
+        animator.addCompletion { [weak self] in
+            guard let self else { return }
+            delegate?.timelineView(self, didSelectItemAt: index)
+        }
+    }
 }
 
 // MARK: - Accessibility and keyboard

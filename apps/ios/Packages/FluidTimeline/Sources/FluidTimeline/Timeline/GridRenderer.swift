@@ -144,6 +144,7 @@ final class GridRenderer {
         tile.setBadge(level.isOverview ? nil : item.duration, size: tile.layer.bounds.size, scale: displayScale)
         tile.setSymbol(level.isOverview ? nil : item.badgeSymbol, size: tile.layer.bounds.size, scale: displayScale)
         tile.setSelected(delegate.rendererIsSelected(at: index), size: tile.layer.bounds.size, scale: displayScale)
+        tile.setHeart(!level.isOverview && item.isFavorite, size: tile.layer.bounds.size, scale: displayScale)
         let existing = delegate.rendererImage(for: item.id, tier: tier)
         tile.setImage(existing?.image)
         if existing?.isExact != true {
@@ -172,8 +173,9 @@ final class GridRenderer {
     func refreshBadges(_ indices: Set<Int>) {
         guard !level.isOverview, let delegate else { return }
         for tile in tiles.values where indices.contains(tile.index) {
-            tile.setSymbol(delegate.rendererItem(at: tile.index).badgeSymbol, size: tile.layer.bounds.size,
-                           scale: displayScale, animated: true)
+            let item = delegate.rendererItem(at: tile.index)
+            tile.setSymbol(item.badgeSymbol, size: tile.layer.bounds.size, scale: displayScale, animated: true)
+            tile.setHeart(item.isFavorite, size: tile.layer.bounds.size, scale: displayScale)
         }
     }
 
@@ -210,6 +212,7 @@ private final class Tile {
     private var symbol: CALayer?
     private var symbolName: String?
     private var check: CALayer?
+    private var heart: CALayer?
 
     init() {
         layer.contentsGravity = .resize
@@ -313,6 +316,24 @@ private final class Tile {
         check = mark
     }
 
+    /// Photos' favourite mark: a small white heart in the bottom leading corner.
+    func setHeart(_ on: Bool, size: CGSize, scale: CGFloat) {
+        guard on != (heart != nil) else { return }
+        guard on else { heart?.removeFromSuperlayer(); heart = nil; return }
+        let side = min(max(size.width * 0.12, 10), 15)
+        let mark = CALayer()
+        mark.contents = Self.symbolImage("heart.fill", side: side, scale: scale)
+        mark.contentsScale = scale
+        mark.contentsGravity = .resizeAspect
+        mark.frame = CGRect(x: 5, y: size.height - side - 5, width: side, height: side)
+        mark.shadowColor = UIColor.black.cgColor
+        mark.shadowOpacity = 0.45
+        mark.shadowRadius = 2
+        mark.shadowOffset = .zero
+        layer.addSublayer(mark)
+        heart = mark
+    }
+
     private static var checkCache: [Int: CGImage] = [:]
 
     private static func checkImage(side: CGFloat, scale: CGFloat) -> CGImage? {
@@ -352,6 +373,7 @@ private final class Tile {
 
     func reset() {
         if check != nil { setSelected(false, size: .zero, scale: 1) }
+        heart?.removeFromSuperlayer(); heart = nil
         request?.cancel()
         request = nil
         index = -1

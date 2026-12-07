@@ -14,7 +14,29 @@ struct LibraryScreen: View {
                 .ignoresSafeArea()
         }
             .overlay(alignment: .top) { LibraryTopBar(model: header) }
+            .overlay { emptyState }
             .sheet(isPresented: Binding(get: { app.showBackup }, set: { app.showBackup = $0 })) { BackupView() }
+    }
+}
+
+extension LibraryScreen {
+    /// Nothing to show yet: why, and what to do about it.
+    @ViewBuilder var emptyState: some View {
+        if timeline.gridCells.isEmpty {
+            if let error = timeline.error {
+                ContentUnavailableView {
+                    Label("Can't Load Your Library", systemImage: "wifi.exclamationmark")
+                } description: { Text(error) } actions: {
+                    Button("Erneut versuchen") { Task { await timeline.reload() } }.buttonStyle(.glassProminent)
+                    Button("Abmelden / anderer Server", role: .destructive) { app.signOut(timeline) }
+                }
+            } else if timeline.loading || timeline.restoring {
+                ProgressView().controlSize(.large)
+            } else {
+                ContentUnavailableView("No Photos Yet", systemImage: "photo.on.rectangle.angled",
+                                       description: Text("Photos you back up from this iPhone appear here."))
+            }
+        }
     }
 }
 
@@ -172,6 +194,13 @@ final class PhotoGridController: UIViewController {
         library.onMarksChanged = { [weak self] in self?.timelineView.reloadItems($0) }
         timelineView.library = library
         followSelection()
+        if header != nil {
+            // the library itself: "Show in Library" from a collection, and the tab tapped again (the newest photos)
+            followReveal()
+            NotificationCenter.default.addObserver(forName: .scrollToNewest, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.timelineView.scrollToEnd() }
+            }
+        }
         header?.zoom = { [weak self] zoomIn in
             guard let self else { return }
             if zoomIn { timelineView.zoomIn() } else { timelineView.zoomOut() }
@@ -194,6 +223,16 @@ final class PhotoGridController: UIViewController {
             timelineView.reloadSelection()
         } onChange: { [weak self] in
             Task { @MainActor in self?.followSelection() }
+        }
+    }
+
+    private func followReveal() {
+        withObservationTracking {
+            guard let id = app.revealID, let i = library.index(of: id) else { return }
+            app.revealID = nil
+            timelineView.revealItem(at: i)
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.followReveal() }
         }
     }
 
@@ -228,6 +267,11 @@ extension PhotoGridController: TimelineViewDelegate {
         subtitleKey = ""
         updateHeader()
         viewer?.libraryDidChange()
+    }
+
+    func timelineView(_ view: FluidTimeline.TimelineView, menuForItemAt index: Int) -> UIMenu? {
+        guard let a = library.asset(at: index), !a.id.hasPrefix(LocalPending.prefix) else { return nil }
+        return AssetMenuUIKit.context(a, app: app, timeline: library.timeline)
     }
 
     func timelineView(_ view: FluidTimeline.TimelineView, isItemSelectedAt index: Int) -> Bool {

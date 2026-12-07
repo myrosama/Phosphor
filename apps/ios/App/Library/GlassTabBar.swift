@@ -63,7 +63,11 @@ struct GlassTabBar: View {
 
     private func item(_ t: Tab) -> some View {
         let on = app.tab == t
-        return Button { withAnimation(.snappy) { app.tab = t } } label: {
+        return Button {
+            // as in Photos: the library's tab tapped again goes to the newest photos
+            if on, t == .library { NotificationCenter.default.post(name: .scrollToNewest, object: nil) }
+            withAnimation(.snappy) { app.tab = t }
+        } label: {
             VStack(spacing: 2) {
                 Image(systemName: icon(t)).font(.system(size: 20, weight: .medium))
                 Text(title(t)).font(.system(size: 11, weight: .semibold))
