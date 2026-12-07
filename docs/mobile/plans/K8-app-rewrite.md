@@ -224,7 +224,9 @@ new ones have not replaced them yet.
   - after 1 s on a photo, on Wi-Fi or with "Download originals on mobile data" on (Settings, off by default);
   - zooming always fetches;
   - kept in memory (`OriginalImages`, the last three).
-  - Not yet verified on a network trace.
+  - **Measured on the Simulator** (debug log, `d96fc99`): a moment on a photo fetched its original (1080×2400)
+    in ~1.1 s with mobile data allowed, and declined it without. The Simulator reports no Wi-Fi, so the Wi-Fi
+    path itself is checked on the phone.
 
 ## Gate 3 for Phase A (2026-12-07): two reviews, every finding fixed (`f670f0e`)
 
@@ -250,7 +252,10 @@ new ones have not replaced them yet.
 **Spec review:** 3 HIGH, 8 MEDIUM.
 - **HIGH:**
   - **Doubles for imported libraries.** Phone photos before the import cutoff stay out unless "check whole
-    library" is on, as before.
+    library" is on, as before. **Partly fixed:** photos still show twice after a reinstall (the backup state
+    is lost until the engine re-checks them) and for photos uploaded from the website or another app, because
+    the backup map cannot pair them. **Operator:** accept this, or match by checksum (every phone photo
+    hashed once).
   - **Months ran newest first** (the core's order, since K5a). Every month is now sorted oldest first, with a
     test in the core's order.
   - The ~6 s loop, as above.
@@ -260,12 +265,22 @@ new ones have not replaced them yet.
   - A change mid-pinch reset the zoom: the reload now waits for rest.
   - A video loading during a drag never started.
   - A phone photo whose upload lands now stays open as its cloud copy.
-  - Main-thread costs: a shared day formatter, header writes only on change.
+  - Main-thread costs: a shared day formatter, header writes only on change. **Partly fixed, open:**
+    - `LocalPending.snapshot`/`apply` still build and compare library-sized maps on the main thread.
+    - `TimelineStore.rebuildNow` calls `LocalPending.refresh()` whenever phone photos are shown. Under D48 that
+      is almost always, so every rebuild (every 0.8 s while months load) means a full PhotoKit pass off the
+      main thread.
+    - The likeliest cost at 85,000 photos. **Direction:** refresh on PhotoKit changes and on finished batches,
+      not on every rebuild; diff off the main thread.
   - Picture in picture: off, as above.
   - The Gate 1 tests the plan promised: picture sizes, the month order, the id mapping, the marks.
 - **LOW:** scrolling no longer waits on the select drag.
 
-**Gate 1 after the fixes:** 32 app unit tests, 28 package tests.
+**Gate 1 after the fixes:** 32 app unit tests, 28 package tests. `check-identity.sh` passes again (`d96fc99`):
+the package's catalogue had no English entries.
+
+**Gate 3, second round:** the fixes and everything since `d5835c3` were not independently reviewed. Two new
+reviews are running on `d5835c3..d96fc99`.
 
 **Gate 2 after the fixes (Simulator):**
 - 52 items (40 cloud, 12 phone).
@@ -300,6 +315,8 @@ From the spec review. Each item has a phase, or a question for the operator.
 - **The feel on the device:** 120 Hz, the zoom's new speed, VoiceOver. All of it waits for D42 to finish on the
   operator's iPhone.
 - **For the operator:**
+  - Is "Optimize iPhone Storage" on (the slow preparing in D42)?
+  - Accept the doubles after a reinstall or a website upload, or match by checksum?
   - Drop the Years/Months/day views and the aspect-ratio grid?
   - Change the backup engine during D42 (newest first, a size cap per batch, prepare while sending, progress
     inside a batch)?
