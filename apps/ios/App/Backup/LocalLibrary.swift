@@ -90,14 +90,18 @@ final class LocalPending {
             if let r = done?.remote, input.inTimeline[r] != nil { return }
             if let e = done?.edited, input.inTimeline[e] != nil { return }
             let badge: Badge = input.uploading[lid].map { .uploading($0) } ?? (done != nil ? .processing : .waiting)
-            let created = a.creationDate ?? Date()
-            let wall = created.addingTimeInterval(TimeInterval(TimeZone.current.secondsFromGMT(for: created)))
-            let ratio = a.pixelHeight > 0 ? Double(a.pixelWidth) / Double(a.pixelHeight) : 1
-            out.append((Asset(id: Self.prefix + lid, isImage: a.mediaType == .image, isFavorite: a.isFavorite, date: wall, ratio: ratio,
-                              durationMs: a.mediaType == .video ? Int(a.duration * 1000) : nil, livePhotoVideoId: nil,
-                              city: nil, country: nil), badge))
+            out.append((asset(a), badge))
         }
         return out
+    }
+
+    /// A phone photo as the app's `Asset` (`local:` id, wall-clock date like the cloud's).
+    nonisolated static func asset(_ a: PHAsset) -> Asset {
+        let created = a.creationDate ?? Date()
+        let wall = created.addingTimeInterval(TimeInterval(TimeZone.current.secondsFromGMT(for: created)))
+        let ratio = a.pixelHeight > 0 ? Double(a.pixelWidth) / Double(a.pixelHeight) : 1
+        return Asset(id: prefix + a.localIdentifier, isImage: a.mediaType == .image, isFavorite: a.isFavorite, date: wall, ratio: ratio,
+                     durationMs: a.mediaType == .video ? Int(a.duration * 1000) : nil, livePhotoVideoId: nil, city: nil, country: nil)
     }
 
     private func apply(_ items: [(Asset, Badge)]) {

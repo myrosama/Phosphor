@@ -85,6 +85,19 @@ final class LibraryK8Tests: XCTestCase {
         XCTAssert(app.buttons["Select"].exists)
     }
 
+    /// Collections: the screen, a pinned card and an album open in the library's grid.
+    func testCollections() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(en)"]
+        app.launch()
+        XCTAssert(app.buttons["Collections"].waitForExistence(timeout: 30))
+        app.buttons["Collections"].tap(); sleep(3); shot("c1-collections")
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Videos'")).firstMatch.tap(); sleep(3); shot("c2-videos")
+        app.navigationBars.buttons.firstMatch.tap(); sleep(1)
+        app.swipeUp(); sleep(1); shot("c3-scrolled")
+    }
+
     private func shot(_ name: String) {
         let a = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         a.name = name

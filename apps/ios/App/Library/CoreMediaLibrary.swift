@@ -92,7 +92,9 @@ final class CoreMediaLibrary: MediaLibrary {
             switch LocalPending.shared.badges[id] {
             case .uploading: return "arrow.up.circle"
             case .processing: return "checkmark.icloud"
-            case .waiting, nil: return "icloud.slash"
+            case .waiting: return "icloud.slash"
+            // not in the library's list (a phone album shows every photo): backed up ones carry no mark
+            case nil: return BackupEngine.shared.remoteID(forLocal: String(id.dropFirst(LocalPending.prefix.count))) == nil ? "icloud.slash" : nil
             }
         }
         return justBackedUp[id] != nil ? "checkmark.icloud" : nil

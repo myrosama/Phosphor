@@ -11,7 +11,7 @@ struct RootView: View {
         // K8: the tabs keep their state in a TabView; its bar is hidden for ours (tabs left, search apart on the right)
         TabView(selection: $app.tab) {
             SwiftUI.Tab(value: Tab.library) { LibraryScreen().tabContent() }
-            SwiftUI.Tab(value: Tab.collections) { CollectionsView().tabContent() }
+            SwiftUI.Tab(value: Tab.collections) { CollectionsScreen().tabContent() }
             SwiftUI.Tab(value: Tab.search) { SearchScreen().tabContent() }
         }
         // in a safe-area inset the bar rides on the keyboard (the tabs don't inherit it: see `tabContent`)
