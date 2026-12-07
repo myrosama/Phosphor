@@ -206,6 +206,93 @@ new ones have not replaced them yet.
   - a size cap per batch;
   - preparing overlapped with sending.
 
+## Since (2026-12-07, later): Collections, Settings, viewer actions, D44 originals
+
+- **Selection** (`d5835c3`): Select/Cancel, taps, a sideways drag selects a run. The existing selection bar acts
+  on it.
+- **Collections** (`1d4d1e1`):
+  - pinned cards, cloud albums, the iPhone's own albums (D48) and media types;
+  - every collection opens in the FluidTimeline grid.
+- **Settings** (`ea5c827`): account, backup, D46's daily limit with the core's estimate bar, appearance, version,
+  the performance log, sign out.
+- **Viewer actions** (`d458653`):
+  - a "…" menu (Copy, Add to Album, Hide) and a trash button;
+  - share sends the original (D44);
+  - confirmations in UIKit over the viewer. On iOS 26 the delete question is a popover on the button, with
+    no Cancel.
+- **D44 originals:**
+  - after 1 s on a photo, on Wi-Fi or with "Download originals on mobile data" on (Settings, off by default);
+  - zooming always fetches;
+  - kept in memory (`OriginalImages`, the last three).
+  - Not yet verified on a network trace.
+
+## Gate 3 for Phase A (2026-12-07): two reviews, every finding fixed (`f670f0e`)
+
+**Security review:** 1 HIGH, 2 MEDIUM, 5 LOW.
+- **HIGH — D48 failed open.** It removed the old 30-day window and the "backup on" guard:
+  - Hiding or deleting a backed-up photo brought its phone copy back marked "backed up". It was searchable and
+    outside the Face ID lock.
+  - The stale marks kept `.processing` for ever, so `reloadSoon` re-synced every ~6 s while the app was open.
+  - **Gate 2 reach:** the Simulator was in that state during the UI test runs (about 10 minutes open). Estimated
+    at ~2 D1 rows per idle change-feed sync, that is a few hundred reads, far below the 5M daily limit, but it
+    is the 2026-12-02 pattern.
+- **Fixed:**
+  - **`MarkState`:** "backed up" only within 3 minutes of an upload here; otherwise "not backed up". The
+    repeated-refresh test fails on the first version of the fix, found on the Simulator.
+  - The store keeps each month's hidden ids, and Hide counts at once.
+- **MEDIUM:**
+  - Progress ticks diffed 85k marks; now they touch one tile.
+  - The UIKit viewer could outlive sign-out. It now closes with its grid and stops its player. Picture in
+    picture is off: there is no background audio, and a playing video would be out of reach.
+- **LOW, all fixed:** hostile ratios, bounds, iCloud-only phone videos going to the worker, sign-out leftovers
+  (search text, selection, marks), and photos without a date rebuilding the library every refresh.
+
+**Spec review:** 3 HIGH, 8 MEDIUM.
+- **HIGH:**
+  - **Doubles for imported libraries.** Phone photos before the import cutoff stay out unless "check whole
+    library" is on, as before.
+  - **Months ran newest first** (the core's order, since K5a). Every month is now sorted oldest first, with a
+    test in the core's order.
+  - The ~6 s loop, as above.
+- **MEDIUM:**
+  - Viewer dates shifted by the UTC offset: the package now gets real instants.
+  - A library change reset the viewer: pages now move by id and the video plays on.
+  - A change mid-pinch reset the zoom: the reload now waits for rest.
+  - A video loading during a drag never started.
+  - A phone photo whose upload lands now stays open as its cloud copy.
+  - Main-thread costs: a shared day formatter, header writes only on change.
+  - Picture in picture: off, as above.
+  - The Gate 1 tests the plan promised: picture sizes, the month order, the id mapping, the marks.
+- **LOW:** scrolling no longer waits on the select drag.
+
+**Gate 1 after the fixes:** 32 app unit tests, 28 package tests.
+
+**Gate 2 after the fixes (Simulator):**
+- 52 items (40 cloud, 12 phone).
+- The 6 phone photos whose cloud copies the wipe deleted now show "not backed up".
+
+## Parity: what the old library did that the new one does not (yet)
+
+From the spec review. Each item has a phase, or a question for the operator.
+
+| The old library | Now | Where |
+|---|---|---|
+| Years / Months / day cards | the overview level with month labels (as Photos since iOS 18) | **operator:** drop? |
+| Date scrubber | the system's draggable scroll indicator, no date label | Phase A follow-up |
+| Filters (favourites, media type), sort by date added | Collections has Favorites and the media types | Phase A follow-up (library menu) |
+| Aspect-ratio grid | square tiles only (FluidMechanics) | **operator:** needed? |
+| Footer counts, backup pause/resume | header count, the backup line | Phase C (backup screen) |
+| Favourite / shared marks on tiles | none | Phase A follow-up |
+| Long-press menu on a tile | none | Phase A follow-up |
+| Drag a photo onto an album | none | later (Phase D) |
+| Video autoplay in the grid | none | later, if wanted |
+| "Show in Library" from a collection | not wired (`revealID`) | Phase D follow-up |
+| Tap the tab again: jump to the newest | none | Phase A follow-up |
+| Empty and error states (Retry, sign out / other server) | none | Phase A follow-up |
+| Edge scrolling during a drag-select | none (select in steps) | Phase A follow-up |
+| Months loaded on scroll without a core session | months stay grey (the debug token path only) | dropped (developer path) |
+| Viewer: Live Photo, the info panel's EXIF, slow-mo | FluidTimeline's basic info | Phase B |
+
 ## Next in Phase A
 
 1. Selection (tap and drag) with the selection bar.
