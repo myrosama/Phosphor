@@ -357,6 +357,67 @@ the package's catalogue had no English entries.
     Simulator's signed-in app).
   - It was put back by hand (the value read earlier from the app's preferences), and the test now restores it.
 
+## Later on 2026-12-07: the operator's next round
+
+The operator gave answers and asks: change the engine now; "Optimize iPhone Storage" is on; match by checksum
+(the website will be rewritten for the new core); hide phone copies of hidden photos in phone albums; put the
+FluidMechanics fixes upstream; study Ente's ML and other apps' settings. During the round they added:
+- "a black tinted layer at the top thats wrong";
+- "liquid glass … on the library and collection switch is wrongly implemented";
+- "where did the loader go";
+- "the video player is weird research and fix";
+- Live Photos "should play on open and on swipe arrival like the official app and when on long press it should
+  play the full";
+- "load the new app to my phone" (installed twice; the third install waits: the phone shows as unavailable).
+
+**Built (each checked on the Simulator):**
+- **Header (`9d51a17`):** UIKit, registered with `UIScrollEdgeElementContainerInteraction`, so iOS 26's own soft
+  edge effect blurs the tiles behind it. No tint of ours, white or black; `EdgeBlurView` deleted.
+- **Tab switch:** a platter at rest; pressed, a clear glass lens follows the finger, stretches with speed, ticks
+  per tab and lands where it is let go (`testTabLens`).
+- **The original's loader:** a glass spinner above the toolbar after 0.35 s, never for a declined request
+  (`MediaRequest.isPending`). Seen with a debug-only slow-original switch.
+- **Video (`0ebf000`):**
+  - **Research (Photos on iOS 26):** no player chrome; the video fills the screen like a photo; a bar of its own
+    frames with a playhead above the toolbar; play/pause beside it; mute at the top.
+  - Built that way with an `AVPlayerLayer` inside the page; the AVKit controller and the band are gone.
+- **Live Photos (`0ebf000`):**
+  - a silent hint on arrival, the whole clip with sound while held, a LIVE badge;
+  - cloud clips stream, phone clips come from PhotoKit.
+- **Found and fixed:** `b4ab27e`'s "skip an unchanged list" left every collection grid empty. The fixed-list test
+  now checks the starting state.
+- **Backup engine, phase C (`2acd413`):**
+  - newest first;
+  - batches of 10 items or ~150 MB;
+  - the next batch prepared while one sends;
+  - live byte progress from the core (`backup_batch_with`, simulation test; 314 core tests and clippy pass);
+  - "interrupted" logged apart from "failed";
+  - iOS 26 `BGContinuedProcessingTask` so a backup goes on after the app leaves.
+
+  **Found on the Simulator:** registering the wildcard at launch made BackgroundTasks assert (a crash). Each
+  request now registers its own identifier just before submitting.
+- **Status:**
+  - the library's line says what it does and how fast;
+  - the backup screen shows the batch's byte bar, the speed, and whether it goes on in the background.
+- **Small live run on the TEST account (Simulator, 2-item batches by a debug switch):** 3 batches, 6 new, 0
+  failed, preparing overlapped with sending.
+- **Research:** `docs/research/2026-12-07-on-device-ml-and-settings.md` covers Ente's Rust ML crate, read in its
+  code, and the settings of Immich, Ente, Google Photos and Apple Photos, with proposals.
+- **FluidMechanics upstream:**
+  - branch `phosphor-improvements` (`938868f`), made from the vendored package and kept on iOS 17;
+  - its tests pass (28/28), and the package and demo build;
+  - **pushing it was refused by the session's safety check:** the operator pushes and opens the PR.
+
+**Slips, recorded:**
+- **The scratchpad vanished between sittings.** A command then ran `git clone` and `git sparse-checkout` in
+  `apps/ios`. Checked at once: the repository is not sparse and nothing changed; the stray clone was moved out.
+  Paths are now absolute and guarded.
+- **A unit test removed the Simulator app's real `timeline.user`.** It was put back by hand, and the test now
+  restores it.
+
+**Not yet:** the third phone install and the live D42 run on the new engine (the phone unavailable); checksum
+matching (decided: match; design next); the Settings proposals from the research.
+
 ## Parity: what the old library did that the new one does not (yet)
 
 From the spec review. Each item has a phase, or a question for the operator.
