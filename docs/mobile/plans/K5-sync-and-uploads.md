@@ -891,3 +891,16 @@ yet): "Fotos sichern" and "Back up in the new format (v2)" on, then
   "Optimize iPhone Storage"). Overlapping preparing with sending is proposed for K8 Phase C.
 - **The Simulator, signed in to the same account,** showed the cloud items growing (12 → 49 incl. 12 of its
   own phone photos, 08:00–08:17), with thumbnails read from the packs.
+
+**Read at 13:03 from the phone's log:**
+- **43 v2 batches, 409 items:** 366 new, 1 already there, 38 counted "failed"; 5.7 GB.
+- **Time:** preparing 19 min in total, sending 44 min (0.4–2.1 MB/s per batch).
+- **The 38 "failed" are interrupted runs, not failed uploads.**
+  - Six batch errors show "sending 0 s": the run was cancelled (the app left the screen), so the engine's
+    three tries never ran.
+  - Those items are not marked done, so the next run sends them again.
+  - The log line counts them as failed: misleading, to fix with the engine changes (K8 Phase C).
+- **Nothing since ~11:23.** This build backs up only while the app is on screen. It was reopened briefly at
+  12:17 and was not running at 13:03, with eight prepared photos waiting in its batch folder.
+- **For Phase C (operator's OK needed: a new build on the phone):** background sending. iOS 26's
+  `BGContinuedProcessingTask` lets a task the user started keep running with a system progress indicator.
