@@ -54,13 +54,14 @@ more).
 |---|---|---|---|
 | A1 | **Walk 2** (running now): viewer, video, Live Photos, landscape, collections, search, settings, and three minutes of scrolling during a backup with each slow step timed in the log. | R1, R3, R6, R8, W4–W6 | S |
 | A2 | **Photos' own zoom levels**, measured: a read-only test pinches through Apple's Photos on the phone and screenshots each level. | R14 | S |
-| A3 | **Time Profiler during a batch landing while scrolling**, with Auto-Lock off (the last recording slept and caught almost nothing). | R1 | S |
+| A3 | **Time Profiler while opening videos, and during a batch landing while scrolling**, with Auto-Lock off (the last recording slept and caught almost nothing). | W11, R1 | S |
 | A4 | **One v2 photo's metadata from the worker** (one request, no loop): is everything the backup sent there? | R10 | S |
 
 ### B. Speed and loading (the operator's biggest complaints)
 
 | # | Problem | Cause | Fix | Checked by | Size |
 |---|---|---|---|---|---|
+| B0 | **W11, R1** opening a video freezes the app for up to 6 s | Not yet known. The timed steps (grid reload, phone list, timeline) stayed under 30 ms, so it is in the video path. A3 profiles a video opening. | after the cause | log: no freeze on opening a video; walk screenshots at 0.5 s show the viewer | M |
 | B1 | **R1** freezes up to 5.7 s after a batch lands | Likely each library change reloads the whole grid on the main thread (`TimelineView.reloadData`), several times per batch: the phone list, the cloud months 6 s later, the phone list again. To confirm in A1 and A3. | Change the grid in place (only the items that changed); one library change per batch instead of three; whatever is left, off the main thread. | log: no "slow:" or hang lines after a batch; Time Profiler | L |
 | B2 | **R2, R12, W3** phone photos black or slow; a photo on the phone should come from the phone | Phone tiles waited for full-quality decodes (`LocalPending.image`); cloud photos with a phone copy came from the network. | PhotoKit's caching manager for every photo on the phone, cloud copies included: a quick image, then the sharp one, decoded off the main thread, the tiles around the screen kept ready. iCloud-only originals through PhotoKit with progress. A placeholder colour instead of black. | walk: no black tiles in a fast scroll; viewer opens a phone photo at once | M |
 | B3 | **W1** phone photos appear 4 s after launch | PhotoKit scanned at every launch | The last scan saved and shown at launch, refreshed quietly. | launch screenshots at 0.3 s: the full count | S |
@@ -168,6 +169,7 @@ parts ran through; the viewer and the video-and-Live-Photo parts stopped at a st
 | W8 | The backup stopped after 20 s on the home screen ("Backup is on · 10 uploaded · Back Up Now") and did not start again on return. | open |
 | W9 | **The backup screen:**<ul><li>It showed "Sending 40.9 MB of 40.9 MB" for 30 s: every byte sent, the batch waiting on Telegram or the worker, and nothing to say so.</li><li>A second card said "0 of 5,738 backed up · Last run 8 minutes ago" during the run.</li><li>The counts disagree between screens: 6,178 items (header), 432 of 6,157 (backup ring), 453 items on the server (Settings).</li></ul> | open (part of R5) |
 | W10 | The header showed "Backing up 0 of 5,738" for over 20 s, with no speed and no bytes. | open (R5) |
+| W11 | **Walk 2:** tapping a video tile left the grid on screen for more than 5 s (screenshots at 0.5, 2.5 and 5.5 s) before the viewer opened. The log has 6,156 ms, 5,870 ms, 4,571 ms and several 2.3–2.8 s freezes in that part, with no batch landing. **Opening a video blocks the main thread.** | open |
 
 **The test's own faults (fixed in the walk, not in the app):**
 - Taps landed on an empty spot past the last photo.
@@ -246,4 +248,16 @@ parts ran through; the viewer and the video-and-Live-Photo parts stopped at a st
   - **To settle it:**
     - Both pause lines are now copied into the app's log (they hold only the seconds).
     - The walk's scroll during a backup is read against them and against each batch's speed.
+- **Walk 2 (2026-12-07 21:57–22:10; the build with the drafts):**
+  - **Results:** five of seven parts passed. The viewer part's new tile finder found no tiles on the device; the
+    settings part did not find the menu's Settings button. Both are test faults, to fix before the next walk.
+    The Live Photo part was skipped again: the collection's button was not found.
+  - **W11:** opening a video took more than 5 s, with main-thread freezes of 2.3–6.2 s in that part (no batch
+    landing at the time). None of the timed steps logged as slow.
+  - **W5 reproduced:** after a swipe from a playing video, the pager was between two pages at 0.3 s and still at
+    2.3 s.
+  - **C3 draft works for video:** in landscape, a portrait video shows pillarboxed across the screen.
+  - **B4:** a zoomed original (1290 × 2796) arrived 16,042 ms after it was asked for, on LTE.
+  - **E2:** no backup batch landed between about 21:55 and 22:10, across five launches. The backup had stopped.
+  - **R13:** no Telegram rate-limit line could appear yet (the forwarding is not in this build).
 
