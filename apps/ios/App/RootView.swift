@@ -23,7 +23,7 @@ struct RootView: View {
         }
         .overlay(alignment: .top) { VStack { BusyBadge(); ToastBadge() } }
         .actionSheets($app.sheet)
-        .sheet(isPresented: $app.showSettings) { SettingsView() }
+        .sheet(isPresented: $app.showSettings) { SettingsScreen() }
         .sheet(isPresented: Binding(get: { backupConsent }, set: { if !$0 { backupConsent = false } })) { BackupConsentView() }
         .task {
             // pictures and video from the core (I5); until its addresses are in, the worker's routes serve

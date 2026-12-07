@@ -56,6 +56,8 @@ struct LibraryTopBar: View {
                     Menu {
                         Button("Zoom In", systemImage: "plus.magnifyingglass") { model.zoom?(true) }.disabled(!model.canZoomIn)
                         Button("Zoom Out", systemImage: "minus.magnifyingglass") { model.zoom?(false) }.disabled(!model.canZoomOut)
+                        Divider()
+                        Button(String(localized: "Einstellungen", table: "Theme"), systemImage: "gearshape") { app.showSettings = true }
                     } label: {
                         Image(systemName: "ellipsis").font(.system(size: 17, weight: .semibold)).frame(width: 44, height: 44)
                     }

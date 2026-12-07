@@ -98,6 +98,18 @@ final class LibraryK8Tests: XCTestCase {
         app.swipeUp(); sleep(1); shot("c3-scrolled")
     }
 
+    /// Settings from the library's menu: backup, the daily limit's bar (D46), appearance.
+    func testSettings() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(en)", "-backup.dailyCap", "10000"]
+        app.launch()
+        XCTAssert(app.buttons["View Options"].waitForExistence(timeout: 30))
+        app.buttons["View Options"].tap(); sleep(1)
+        app.buttons["Settings"].tap(); sleep(2); shot("st1-settings")
+        app.swipeUp(); sleep(1); shot("st2-scrolled")
+    }
+
     private func shot(_ name: String) {
         let a = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         a.name = name
