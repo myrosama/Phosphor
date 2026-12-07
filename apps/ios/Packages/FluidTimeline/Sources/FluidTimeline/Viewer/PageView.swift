@@ -18,7 +18,7 @@ final class PageView: UIView {
     private var detailRequest: (any MediaRequest)?
     private var dwellRequest: (any MediaRequest)?
     /// Shown while an original is on its way (after a short wait, so a fast one never flashes it), as in Photos.
-    private let loading = UIVisualEffectView(effect: UIGlassEffect())
+    private let loading = Glass.capsule()
     private let spinner = UIActivityIndicatorView(style: .medium)
     private var loadingDelay: Task<Void, Never>?
     private var imagePixels = 0
@@ -48,7 +48,6 @@ final class PageView: UIView {
         playerView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         imageView.addSubview(playerView)
         addSubview(playButton)
-        loading.cornerConfiguration = .capsule()
         loading.contentView.addSubview(spinner)
         loading.alpha = 0
         loading.isUserInteractionEnabled = false
