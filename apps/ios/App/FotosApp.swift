@@ -44,7 +44,7 @@ enum AppInfo {
     }
 }
 
-enum Tab: Hashable { case library, collections }
+enum Tab: Hashable { case library, collections, search }
 enum LibraryScale: String, CaseIterable, Identifiable {
     case years = "Jahre", months = "Monate", all = "Alle"
     var id: String { rawValue }
@@ -90,6 +90,10 @@ final class AppModel {
         loggedIn = false
     }
     var tab: Tab = .library
+    /// The search field's text: the field belongs to the tab bar (K8), the results to `SearchScreen`.
+    var searchText = ""
+    /// Where search was opened from: its back circle returns there.
+    var lastTab: Tab = .library
     /// Erscheinungsbild: Automatisch (wie das iPhone), Hell oder Dunkel – bleibt gespeichert (Einstellungen)
     var theme = AppTheme.saved { didSet {
         UserDefaults.standard.set(theme.rawValue, forKey: AppTheme.key)

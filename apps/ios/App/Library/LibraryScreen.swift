@@ -10,7 +10,8 @@ struct LibraryScreen: View {
     var body: some View {
         // the grid runs under the bars; it is told where they are (a hosted view under `ignoresSafeArea` is not)
         GeometryReader { g in
-            LibraryGrid(timeline: timeline, header: header, insets: g.safeAreaInsets).ignoresSafeArea()
+            FluidGrid(library: { CoreMediaLibrary(timeline: timeline) }, header: header, insets: g.safeAreaInsets)
+                .ignoresSafeArea()
         }
             .overlay(alignment: .top) { LibraryTopBar(model: header) }
             .sheet(isPresented: Binding(get: { app.showBackup }, set: { app.showBackup = $0 })) { BackupView() }
@@ -33,7 +34,7 @@ struct LibraryTopBar: View {
         HStack(alignment: .top) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Library").font(.largeTitle.bold())
-                Text(model.subtitle).font(.subheadline.weight(.semibold)).foregroundStyle(.secondary)
+                Text(model.subtitle).font(.subheadline.weight(.semibold)).opacity(0.85)
                     .contentTransition(.numericText())
                 BackupLine().padding(.top, 6)
             }
@@ -53,7 +54,10 @@ struct LibraryTopBar: View {
             .padding(.top, 4)
         }
         .padding(.horizontal, 20)
-        .foregroundStyle(.primary)
+        // over the dark fade at the top of the grid (EdgeBlurView), light mode too
+        .foregroundStyle(.white)
+        .shadow(color: .black.opacity(0.25), radius: 6, y: 1)
+        .environment(\.colorScheme, .dark)
     }
 }
 
@@ -100,32 +104,34 @@ private struct BackupLine: View {
     }
 }
 
-/// The UIKit side, hosted in SwiftUI.
-private struct LibraryGrid: UIViewControllerRepresentable {
-    let timeline: TimelineStore
-    let header: LibraryTopBar.Model
+/// The UIKit grid hosted in SwiftUI: the library, search results, an album.
+struct FluidGrid: UIViewControllerRepresentable {
+    /// Made once, with the controller.
+    let library: () -> CoreMediaLibrary
+    /// The library's big header (title, dates, menu), or nil for a plain grid under a navigation bar.
+    var header: LibraryTopBar.Model?
     let insets: EdgeInsets
 
-    func makeUIViewController(context: Context) -> LibraryController { LibraryController(timeline: timeline, header: header) }
-    func updateUIViewController(_ controller: LibraryController, context: Context) {
+    func makeUIViewController(context: Context) -> PhotoGridController { PhotoGridController(library: library(), header: header) }
+    func updateUIViewController(_ controller: PhotoGridController, context: Context) {
         controller.bars = UIEdgeInsets(top: insets.top, left: insets.leading, bottom: insets.bottom, right: insets.trailing)
     }
 }
 
 /// The grid and the viewer it opens. The viewer is presented over everything (the tab bar too) without UIKit's own
 /// animation: it flies out of its tile and back into it by itself.
-final class LibraryController: UIViewController {
+final class PhotoGridController: UIViewController {
     private let timelineView = FluidTimeline.TimelineView()
     private let edge = EdgeBlurView()
-    private let library: CoreMediaLibrary
-    private let header: LibraryTopBar.Model
+    let library: CoreMediaLibrary
+    private let header: LibraryTopBar.Model?
     private weak var viewer: ViewerController?
     private var subtitleKey = ""
     /// The status bar above, the tab bar below (from SwiftUI).
     var bars = UIEdgeInsets.zero { didSet { if bars != oldValue { view.setNeedsLayout() } } }
 
-    init(timeline: TimelineStore, header: LibraryTopBar.Model) {
-        library = CoreMediaLibrary(timeline: timeline)
+    init(library: CoreMediaLibrary, header: LibraryTopBar.Model?) {
+        self.library = library
         self.header = header
         super.init(nibName: nil, bundle: nil)
     }
@@ -137,10 +143,10 @@ final class LibraryController: UIViewController {
         view.backgroundColor = .systemBackground
         timelineView.delegate = self
         view.addSubview(timelineView)
-        view.addSubview(edge)
+        if header != nil { view.addSubview(edge) }
         library.onMarksChanged = { [weak self] in self?.timelineView.reloadItems($0) }
         timelineView.library = library
-        header.zoom = { [weak self] zoomIn in
+        header?.zoom = { [weak self] zoomIn in
             guard let self else { return }
             if zoomIn { timelineView.zoomIn() } else { timelineView.zoomOut() }
         }
@@ -150,11 +156,13 @@ final class LibraryController: UIViewController {
         super.viewDidLayoutSubviews()
         let top = max(bars.top, 20)
         timelineView.frame = view.bounds
-        timelineView.contentInsets = UIEdgeInsets(top: top + 64, left: 0, bottom: bars.bottom + 4, right: 0)
-        edge.frame = CGRect(x: 0, y: 0, width: view.bounds.width, height: top + 96)
+        timelineView.contentInsets = UIEdgeInsets(top: header != nil ? top + 64 : bars.top, left: 0, bottom: bars.bottom + 4, right: 0)
+        // solid under the title and the dates, fading out below them
+        edge.frame = CGRect(x: 0, y: 0, width: view.bounds.width, height: top + 120)
     }
 
     private func updateHeader() {
+        guard let header else { return }
         header.canZoomIn = timelineView.canZoomIn
         header.canZoomOut = timelineView.canZoomOut
         let visible = timelineView.visibleItems
@@ -177,7 +185,7 @@ final class LibraryController: UIViewController {
     }()
 }
 
-extension LibraryController: TimelineViewDelegate {
+extension PhotoGridController: TimelineViewDelegate {
     func timelineViewDidUpdate(_ view: FluidTimeline.TimelineView) { updateHeader() }
 
     func timelineViewDidReload(_ view: FluidTimeline.TimelineView) {
@@ -198,7 +206,7 @@ extension LibraryController: TimelineViewDelegate {
     }
 }
 
-extension LibraryController: ViewerControllerDelegate {
+extension PhotoGridController: ViewerControllerDelegate {
     func viewer(_ viewer: ViewerController, frameForItemAt index: Int) -> CGRect? {
         guard let frame = timelineView.frameForItem(at: index) else { return nil }
         let converted = timelineView.convert(frame, to: viewer.view)

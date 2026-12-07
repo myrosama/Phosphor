@@ -2,8 +2,9 @@ import AVKit
 import FluidTimeline
 import SwiftUI
 
-/// The library as FluidTimeline sees it (K8): the store's grid, oldest first, phone photos merged in by date (D48).
-/// Pictures come through `ImageCache` (the core's media server, PhotoKit for phone photos), so nothing here fetches.
+/// Photos as FluidTimeline sees them (K8): the whole library (the store's grid, oldest first, phone photos merged in
+/// by date, D48), or a fixed list (search results, an album). Pictures come through `ImageCache` (the core's media
+/// server, PhotoKit for phone photos), so nothing here fetches.
 @MainActor
 final class CoreMediaLibrary: MediaLibrary {
     var onChange: (() -> Void)?
@@ -21,10 +22,13 @@ final class CoreMediaLibrary: MediaLibrary {
     private var lastBadges: [String: LocalPending.Badge] = [:]
     private var prefetch: Task<Void, Never>?
 
-    init(timeline: TimelineStore) {
+    /// nil: the whole library, following the store.
+    private var fixed: [Asset]?
+
+    init(timeline: TimelineStore, assets: [Asset]? = nil) {
         self.timeline = timeline
-        rebuild()
-        observe()
+        fixed = assets
+        if let assets { show(assets) } else { rebuild(); observe() }
         NotificationCenter.default.addObserver(forName: .localBadgesChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.badgesChanged() }
         }
@@ -50,6 +54,15 @@ final class CoreMediaLibrary: MediaLibrary {
     func index(of id: String) -> Int? { index[id] }
 
     // MARK: Contents
+
+    /// A fixed list, oldest first (only for a library made with one).
+    func show(_ assets: [Asset]) {
+        guard fixed != nil else { return }
+        fixed = assets
+        cells = assets.map { .asset($0, bucket: "") }
+        index = Dictionary(assets.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { a, _ in a })
+        onChange?()
+    }
 
     private func observe() {
         withObservationTracking { _ = timeline.version } onChange: { [weak self] in

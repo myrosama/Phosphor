@@ -16,8 +16,10 @@ final class LibraryK8Tests: XCTestCase {
         sleep(2)
         shot("1-grid")
 
-        let visible = tiles.allElementsBoundByIndex.filter(\.isHittable)
-        try XCTUnwrap(visible.first { $0.label.hasPrefix("Photo,") } ?? visible.first).tap()
+        // tiles lie under the grid's transparent scroll view, so XCUITest never sees them as hittable: tap a place
+        // in the middle of the grid (scrolled to the newest, there is always a photo there)
+        let gridPoint = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        gridPoint.tap()
         usleep(120_000); shot("2-opening")
         sleep(1); shot("3-open")
 
@@ -33,11 +35,13 @@ final class LibraryK8Tests: XCTestCase {
         sleep(2); shot("7-closed")
         XCTAssert(app.staticTexts["Library"].exists, app.debugDescription)
 
-        try XCTUnwrap(tiles.allElementsBoundByIndex.last { $0.isHittable }).tap(); sleep(1)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.62)).tap(); sleep(1)
         app.buttons["Back"].tap(); sleep(2); shot("8-back")
 
         app.windows.firstMatch.pinch(withScale: 2.2, velocity: 1.5); sleep(2); shot("9-zoomed-in")
         app.windows.firstMatch.pinch(withScale: 0.3, velocity: -2); sleep(2); shot("10-zoomed-out")
+
+        app.buttons["Search"].tap(); sleep(1); shot("11-search")
     }
 
     private func shot(_ name: String) {

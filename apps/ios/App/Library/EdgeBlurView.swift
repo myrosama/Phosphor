@@ -1,19 +1,21 @@
 // From FluidMechanics' demo (MIT, see Packages/FluidTimeline/LICENSE).
 import UIKit
 
-/// Softens content as it passes under the header: a blur that fades out towards the bottom.
+/// Darkens and softens photos as they pass under the header, fading out towards the bottom, so white text reads on
+/// any photo (K8: the operator found the light version "foggy").
 final class EdgeBlurView: UIView {
-    private let blur = UIVisualEffectView(effect: UIBlurEffect(style: .regular))
+    private let blur = UIVisualEffectView(effect: UIBlurEffect(style: .systemUltraThinMaterialDark))
     private let blurMask = GradientView()
     private let tint = GradientView()
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         isUserInteractionEnabled = false
-        blurMask.colors = [.black, .black.withAlphaComponent(0.85), .clear]
-        blurMask.locations = [0, 0.5, 1]
+        blurMask.colors = [.black, .black.withAlphaComponent(0.6), .clear]
+        blurMask.locations = [0, 0.45, 1]
         blur.mask = blurMask
-        tint.colors = [.systemBackground.withAlphaComponent(0.6), .systemBackground.withAlphaComponent(0)]
+        tint.colors = [.black.withAlphaComponent(0.5), .black.withAlphaComponent(0.28), .clear]
+        tint.locations = [0, 0.55, 1]
         tint.locations = [0, 1]
         addSubview(blur)
         addSubview(tint)

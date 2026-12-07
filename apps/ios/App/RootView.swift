@@ -8,13 +8,18 @@ struct RootView: View {
 
     var body: some View {
         @Bindable var app = app
-        // K8: the system's tab bar (Liquid Glass on iOS 26); the library is FluidTimeline's grid
+        // K8: the tabs keep their state in a TabView; its bar is hidden for ours (tabs left, search apart on the right)
         TabView(selection: $app.tab) {
-            SwiftUI.Tab("Mediathek", systemImage: "photo.on.rectangle.angled", value: Tab.library) { LibraryScreen() }
-            SwiftUI.Tab("Sammlungen", systemImage: "rectangle.stack.fill", value: Tab.collections) { CollectionsView() }
+            SwiftUI.Tab(value: Tab.library) { LibraryScreen().tabContent() }
+            SwiftUI.Tab(value: Tab.collections) { CollectionsView().tabContent() }
+            SwiftUI.Tab(value: Tab.search) { SearchScreen().tabContent() }
         }
-        .overlay(alignment: .bottom) {
-            if app.selecting { SelectionBar().frame(maxWidth: 600).padding(.horizontal, 22).padding(.bottom, 4) }
+        // in a safe-area inset the bar rides on the keyboard (the tabs don't inherit it: see `tabContent`)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            Group {
+                if app.selecting { SelectionBar().frame(maxWidth: 600).padding(.horizontal, 22) } else { GlassTabBar() }
+            }
+            .padding(.bottom, 4)
         }
         .overlay(alignment: .top) { VStack { BusyBadge(); ToastBadge() } }
         .actionSheets($app.sheet)
@@ -94,6 +99,11 @@ extension RootView {
 }
 
 private extension View {
+    /// A tab's content: no system bar, and room for ours (a TabView does not pass an outer inset to its tabs).
+    func tabContent() -> some View {
+        toolbarVisibility(.hidden, for: .tabBar).safeAreaPadding(.bottom, GlassTabBar.height)
+    }
+
     /// Während ein Foto darüber gezogen wird, nach 0,6 s zum Tab `to` wechseln (Ablegen selbst passiert nicht hier).
     func springLoaded(to tab: Tab, hovering: Binding<Tab?>) -> some View {
         modifier(SpringLoad(tab: tab, hovering: hovering))
