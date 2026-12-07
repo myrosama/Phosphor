@@ -282,16 +282,29 @@ From the spec review. Each item has a phase, or a question for the operator.
 | Filters (favourites, media type), sort by date added | Collections has Favorites and the media types | Phase A follow-up (library menu) |
 | Aspect-ratio grid | square tiles only (FluidMechanics) | **operator:** needed? |
 | Footer counts, backup pause/resume | header count, the backup line | Phase C (backup screen) |
-| Favourite / shared marks on tiles | none | Phase A follow-up |
-| Long-press menu on a tile | none | Phase A follow-up |
+| Favourite / shared marks on tiles | favourite heart (done, `430ccad`); shared: none | shared later |
+| Long-press menu on a tile | done (`430ccad`): lifted preview + the action menu | — |
 | Drag a photo onto an album | none | later (Phase D) |
 | Video autoplay in the grid | none | later, if wanted |
-| "Show in Library" from a collection | not wired (`revealID`) | Phase D follow-up |
-| Tap the tab again: jump to the newest | none | Phase A follow-up |
-| Empty and error states (Retry, sign out / other server) | none | Phase A follow-up |
+| "Show in Library" from a collection | done (`430ccad`) | — |
+| Tap the tab again: jump to the newest | done (`430ccad`) | — |
+| Empty and error states (Retry, sign out / other server) | done (`430ccad`) | — |
 | Edge scrolling during a drag-select | none (select in steps) | Phase A follow-up |
 | Months loaded on scroll without a core session | months stay grey (the debug token path only) | dropped (developer path) |
 | Viewer: Live Photo, the info panel's EXIF, slow-mo | FluidTimeline's basic info | Phase B |
+
+## Open, after Phase A (2026-12-07)
+
+- **Russian:** most strings written in K8 are English keys with no Russian yet (Phase E: the catalogue,
+  `check-identity.sh`).
+- **The feel on the device:** 120 Hz, the zoom's new speed, VoiceOver. All of it waits for D42 to finish on the
+  operator's iPhone.
+- **For the operator:**
+  - Drop the Years/Months/day views and the aspect-ratio grid?
+  - Change the backup engine during D42 (newest first, a size cap per batch, prepare while sending, progress
+    inside a batch)?
+  - The Telegram post.
+  - Should the FluidMechanics fixes go upstream?
 
 ## Next in Phase A
 
