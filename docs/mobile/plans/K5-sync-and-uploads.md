@@ -861,3 +861,25 @@ library" on), on Wi-Fi and the charger, app open (no background sending
 yet): "Fotos sichern" and "Back up in the new format (v2)" on, then
 "Jetzt sichern". Progress is read from the phone's performance log.
 
+
+**Under way (2026-12-07 07:37, operator's iPhone):**
+- The phone holds ~6,000 items, not ~10,000.
+- At 07:43–07:44 the test chat received pairs of 19.0 MB documents, about ten
+  parts in one minute (~3 MB/s). This is by design:
+  - every file is cut into 19 MiB parts (`PART_SIZE`), since a bot cannot
+    download a file over 20 MB;
+  - an album is held under ~47 MB (52.4 MB was refused), so 19 MiB parts go
+    two to an album and small photos ten.
+- Read at ~07:50 from the phone (sizes only): the batch in flight held one
+  1.4 GB video and ten small items (112 KB – 17 MB). No batch line had been
+  logged since the launch at 07:37, because a batch logs only when it ends.
+- **Found:**
+  1. **Batches have no size limit.** Up to 10 items, oldest first. Ten long
+     videos would make one batch of many GB, all copied to the phone's
+     temporary folder before sending.
+  2. **There is no progress inside a batch.** The screen and the log stay
+     silent until the whole batch ends (the operator: *"gives 0 info about the
+     status of backup"*). This is now D49, and K8 Phase C builds it.
+
+  Neither is changed during D42 unless the operator asks, since the running
+  build stays as it is.
