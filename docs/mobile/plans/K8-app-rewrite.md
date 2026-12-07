@@ -149,3 +149,65 @@ new ones have not replaced them yet.
    the Telegram connector is down. Paste it or a screenshot.
 2. FluidMechanics fixes: vendored here by default. Should they also go back to
    the public FluidMechanics repo? A push there needs the operator's OK.
+
+## Phase A as built so far (2026-12-07, `db150c7`, `6acf270`, `32b5ab8`)
+
+**FluidTimeline, vendored** (`apps/ios/Packages/FluidTimeline`, its README lists the changes):
+- iOS 26 glass only; strings in a catalogue (en, ru).
+- A reload keeps the centre photo by id, and so does the viewer.
+- Per-tile badge symbols, refreshed per item.
+- VoiceOver is told when tiles change.
+- **The operator's two zoom complaints** ("too fast"; "on max zoom out it zooms in to the min level with 1 tap"):
+  - A release now settles on one of the two levels around the fingers. It used to project the speed up to
+    two levels on.
+  - The settle keeps less speed (±4, was ±9) and runs a little slower (response 0.58 s, was 0.5).
+  - An overview tap zooms in one level (it went to the start level, 3 columns).
+  - `aFastPinchMovesOneLevel` fails on the original engine (3 of 4 cases) and passes now.
+
+**The library:**
+- `CoreMediaLibrary` feeds the grid from `TimelineStore` and `ImageCache`. Grid tiles up to 480 px use
+  thumbnails (packs in v2); larger tiles and the viewer use previews.
+- **D48:**
+  - Every phone photo is merged by date (`TimelineStore.merge`), with a mark: not backed up (`icloud.slash`),
+    uploading, or backed up. A just-backed-up cloud photo shows the mark for ~4 s, then fades.
+  - The 30-day window is gone, and the PhotoKit read moved off the main thread.
+- The header has a dark fade with white text. The operator found the first, light blur "foggy".
+- **The tab bar is ours:** Library and Collections on the left, search on the right (operator). The system bar on
+  iOS 27 keeps a `role: .search` tab inside the capsule, even with `.searchable` on the `TabView`.
+- **Search (new):** places, months and years (en/ru month names) and kinds, from the index, shown in the same
+  grid.
+- **Videos play in Apple's `AVPlayerViewController`** inside the viewer (operator: "add native video player"):
+  - It starts when the page settles, PiP and AirPlay included.
+  - A video rests between the top bar and the filmstrip, so the player's controls never cover the viewer's.
+
+**Gate 1:**
+- 28 package tests.
+- 25 app unit tests, three new: `PhotoSearchTests` (search, places, and the phone/cloud date merge).
+
+**Gate 2 (Simulator, TEST account, while D42 fills it):**
+- `LibraryK8Tests` walks open, page, half-drag, drag-close, back, zoom in/out and search with screenshots.
+- `testVideoPlaysInline` covers the native player.
+- The grid filled from the index as D42's photos arrived: 12 → 49 items over 15 minutes. The thumbnails
+  come from packs.
+
+**Found, open:**
+- **VoiceOver exposed one tile** in a UI test snapshot. The test now taps by position; to check with
+  VoiceOver on the phone.
+- **The old engine's state outlives a cloud delete.** After the wipe, phone photos it once uploaded show
+  "backed up" with no cloud copy. Phase C.
+- **Thumbnails look soft at 3 columns.** v2 packs are 270×360 on ~390 px tiles. To decide with the
+  operator: a bigger pack thumbnail, or previews at ≤ 3 columns.
+
+**D42, seen meanwhile (K5 plan):**
+- Batch 1: 10 items, 2,494 MB, 1,270 s sending (2.0 MB/s), 10 new.
+- Preparing the next batch took ~20–30 s a photo (iCloud downloads, likely).
+- Proposed for Phase C, not changed during D42:
+  - newest first;
+  - a size cap per batch;
+  - preparing overlapped with sending.
+
+## Next in Phase A
+
+1. Selection (tap and drag) with the selection bar.
+2. Collections opens albums in the same grid.
+3. Gate 3 (two reviews) for Phase A.
