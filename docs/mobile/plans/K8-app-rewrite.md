@@ -279,12 +279,72 @@ new ones have not replaced them yet.
 **Gate 1 after the fixes:** 32 app unit tests, 28 package tests. `check-identity.sh` passes again (`d96fc99`):
 the package's catalogue had no English entries.
 
-**Gate 3, second round:** the fixes and everything since `d5835c3` were not independently reviewed. Two new
-reviews are running on `d5835c3..d96fc99`.
+**Gate 3, second round:** see the section below.
 
 **Gate 2 after the fixes (Simulator):**
 - 52 items (40 cloud, 12 phone).
 - The 6 phone photos whose cloud copies the wipe deleted now show "not backed up".
+
+## Gate 3, second round (2026-12-07, on `d5835c3..d96fc99`; fixes in `b4ab27e`)
+
+**Security review:** 1 HIGH, 4 MEDIUM, 6 LOW.
+- **HIGH:** the round-1 fix dismissed the viewer with `viewer.dismiss`, which closes only what the viewer shows
+  (share sheet, question, Add to Album). A hidden photo could stay over the lock or the sign-in.
+  **Fixed:** the viewer is dismissed from its presenter.
+- **MEDIUM, fixed:**
+  - Shares that finish after a relock or sign-out do not open.
+  - Worker originals bypass the 1 GB disk cache (a session without one).
+  - Collection grids follow hides and deletes.
+  - Phone albums leave out photos whose cloud copy is hidden, covers too. This fails closed; the operator
+    may want it otherwise (D48 says "whatever their backup state").
+- **LOW, fixed:**
+  - the delayed reload ran when cancelled;
+  - originals and share copies outlived sign-out;
+  - the long-press menu now goes with its grid;
+  - sign-out from the error state is asked first;
+  - phone-album marks check the library, not only the engine's record.
+
+**Spec review:** 2 HIGH, 8 MEDIUM.
+- **HIGH, fixed:**
+  - The viewer's delete question lost "permanent, cannot be undone" (the worker has no trash, D30).
+  - Nothing could be unhidden: both menus now show "Einblenden" in Hidden.
+- **MEDIUM, fixed:**
+  - Collection grids refresh.
+  - Album management is back on the album cards, plus Remove from Album and Set Key Photo in album grids.
+  - Pages and the video follow their photo across every change, not just the first.
+  - D46's limit shows only for v2, the path the core caps.
+  - The viewer's buttons follow each page.
+  - A hide survives a relaunch (kept per account until the months say so).
+  - Sideways originals are turned upright before they show.
+- **MEDIUM 9 (main-thread cost), partly:** the engine map is no longer copied on the main thread, and a stale
+  PhotoKit pass is cancelled. **Open:** an O(n) key set per library rebuild and a full badge comparison per
+  refresh, to measure on the phone.
+- **LOW, fixed:**
+  - the original's wait and autoplay follow ids;
+  - the lifted tile goes with its menu;
+  - pending reloads are never lost;
+  - edited photos map by their edited id;
+  - DST, with a Berlin test that fails on the old conversion at 01:30;
+  - phone originals are capped at 4,096 px;
+  - iCloud-only phone videos play;
+  - search does not reload unchanged results.
+- **LOW, accepted and tracked:**
+  - A phone-only photo shares the picture on screen, not its original (Phase B).
+  - The busy badge and toasts draw under the viewer (Phase B).
+  - Two shares at once clear each other's copies. This is older than K8 and needs a per-share folder; Phase B.
+- **Not automated:** the viewer's page move on a library change (UIKit, needs an upload landing while a photo is
+  open) and the upright originals (the Simulator's test photo is already upright). Both are for the phone.
+
+**After round 2:**
+- 34 app unit tests and 28 package tests pass.
+- The K8 UI tests pass one by one.
+- **The full UI run flakes on cold launches.** Every launch hangs the main thread for 0.3–2.0 s in its first
+  3 seconds (the performance log; the same in this morning's builds and in the old app), and the tests' fixed
+  sleeps are too short for it.
+- **To profile on the phone (Instruments) before Phase B ends:** the launch hang. Suspects:
+  - the synchronous core restore in `AppModel.init`;
+  - every month read one after another in `restoreFromIndex`;
+  - all three tabs starting their tasks at once.
 
 ## Parity: what the old library did that the new one does not (yet)
 
@@ -307,6 +367,11 @@ From the spec review. Each item has a phase, or a question for the operator.
 | Edge scrolling during a drag-select | none (select in steps) | Phase A follow-up |
 | Months loaded on scroll without a core session | months stay grey (the debug token path only) | dropped (developer path) |
 | Viewer: Live Photo, the info panel's EXIF, slow-mo | FluidTimeline's basic info | Phase B |
+| Collections: album rename, delete, folders, pin | back on the album cards (`b4ab27e`) | — |
+| Collections: Remove from Album, Set Key Photo | in album grids (`b4ab27e`) | — |
+| Collections: Recently Viewed, Recently Shared, Recent Days | not on the new screen | **operator:** keep? |
+| Collections: section reorder and collapse, card sizes | not on the new screen | **operator:** keep? |
+| Collections: the map card | not on the new screen | Phase D (later) |
 
 ## Open, after Phase A (2026-12-07)
 
