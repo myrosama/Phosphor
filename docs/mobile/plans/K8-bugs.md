@@ -1,0 +1,249 @@
+# K8 bug hunt on the operator's iPhone (Mac, from 2026-12-07)
+
+The operator, 2026-12-07: *"note the problems I have told you, do research on that problems, detect more problems by
+running bug tests by using the every feature of the app try acting like a normal person and detct other problemw too
+and do a big task plan and fix them one by one"*, then *"no just run on my phone"*.
+
+**How it is tested:**
+- Only on the operator's iPhone (iOS 27.2, 120 Hz, the operator's real library of about 6,000 phone photos).
+- An XCUITest walk (`UITests/PhoneWalkTests.swift`, `TEST_RUNNER_DC_TEST_WALK=1`) drives the app like a person and
+  keeps a screenshot per step in the test results. The screenshots show the operator's photos: they stay on this Mac
+  and are never committed or shared.
+- **Read-only:** the walk never deletes, hides, edits, adds to albums, shares out or signs out.
+- **Measured** with Time Profiler (`xctrace --all-processes`) and the app's own `leistung.log`.
+
+Each problem gets its evidence, its cause and its fix, in the order fixed. One commit per fix where possible.
+
+## Reported by the operator
+
+| # | Problem (operator's words) | Status |
+|---|---|---|
+| R1 | "its kind of lagging" / "lags at certain points" | open |
+| R2 | "not showing the photos on this device", "it shows black for moment": phone photos need fast thumbnails, "thumbnails for both" | open |
+| R3 | "Bug while swiping": the incoming page sits about 65 pt below centre (screenshot) | open |
+| R4 | "the original is not loading and there is no loading animation" (the old app showed it) | open |
+| R5 | "the backup status goes outdated too so not that being useful" | open |
+| R6 | "live photos are being treated as videos" | open |
+| R7 | "check whether the optimized new rust core is working and the thumbnail packing and etc all, showing the previews and then loading the original as time passes, and the mix with the local photos on the phone" | open |
+| R8 | "the lack of landscape view and for the videos": the app does not turn to landscape | open |
+| R9 | "the good stuff about the old homerool fork we were building is that it had the optimized pack loading and the uploads also the streaming was better with the slow load on originals and fast streaming on the previews": compare the new app's loading with the old app's, keep what was better | open |
+| R10 | "pay attention to the metadata too! the uplaoded photos should have all the metadata like map and lens ninfo and etc and improve the design for that part of the app": every upload keeps its full metadata (place for the map, camera, lens, exposure); the info panel redesigned | open |
+| R11 | "the app should be able to save and remember the state wherre the app is left at which position and which level like zoom level okay to feel like native photos app": relaunching opens at the same tab, grid level and scroll position | open |
+| R12 | "the photos that exsit on the phone's own library should be directly loaded from the storage, and even if its both on cloud and the phone, choose the phone, do like optimizations for the local photo viewers too with icloud download functuionality so they load lighting fast": a photo on the phone is always drawn from the phone (PhotoKit), its cloud copy only when the phone copy is gone; iCloud-only phone originals download through PhotoKit with progress | open |
+| R13 | "i think when using the app while its running an active dowlnoad wil stall the rate limit of telegram": browsing (thumbnails, previews, originals from Telegram) during a backup may hit the bot's rate limits and stall the upload | open (research) |
+| R14 | "zoom levels should be fixed too, here is a comparision with the real iphone photos app" (two screenshots): our densest level is 15 columns with month labels; Photos goes to about 33 columns with year labels. The levels and their labels should match Photos'. | open |
+
+## The plan (for the operator's approval before any more code)
+
+The operator, 2026-12-07: *"please plan first rather than going to implementing right away, we will note all and
+fix one by one at this rate its super super unefficient"*.
+
+**How each item is done, one at a time:**
+1. Confirm the cause on the phone where it is not yet known.
+2. Fix it.
+3. Check it on the phone: the walk, Time Profiler or the log, as the item says.
+4. One commit.
+5. Its line here marked done.
+
+Nothing starts before the operator approves this order. Sizes: S (under an hour), M (a few hours), L (a day or
+more).
+
+### A. Evidence first (no app changes; on the phone)
+
+| # | What | For | Size |
+|---|---|---|---|
+| A1 | **Walk 2** (running now): viewer, video, Live Photos, landscape, collections, search, settings, and three minutes of scrolling during a backup with each slow step timed in the log. | R1, R3, R6, R8, W4–W6 | S |
+| A2 | **Photos' own zoom levels**, measured: a read-only test pinches through Apple's Photos on the phone and screenshots each level. | R14 | S |
+| A3 | **Time Profiler during a batch landing while scrolling**, with Auto-Lock off (the last recording slept and caught almost nothing). | R1 | S |
+| A4 | **One v2 photo's metadata from the worker** (one request, no loop): is everything the backup sent there? | R10 | S |
+
+### B. Speed and loading (the operator's biggest complaints)
+
+| # | Problem | Cause | Fix | Checked by | Size |
+|---|---|---|---|---|---|
+| B1 | **R1** freezes up to 5.7 s after a batch lands | Likely each library change reloads the whole grid on the main thread (`TimelineView.reloadData`), several times per batch: the phone list, the cloud months 6 s later, the phone list again. To confirm in A1 and A3. | Change the grid in place (only the items that changed); one library change per batch instead of three; whatever is left, off the main thread. | log: no "slow:" or hang lines after a batch; Time Profiler | L |
+| B2 | **R2, R12, W3** phone photos black or slow; a photo on the phone should come from the phone | Phone tiles waited for full-quality decodes (`LocalPending.image`); cloud photos with a phone copy came from the network. | PhotoKit's caching manager for every photo on the phone, cloud copies included: a quick image, then the sharp one, decoded off the main thread, the tiles around the screen kept ready. iCloud-only originals through PhotoKit with progress. A placeholder colour instead of black. | walk: no black tiles in a fast scroll; viewer opens a phone photo at once | M |
+| B3 | **W1** phone photos appear 4 s after launch | PhotoKit scanned at every launch | The last scan saved and shown at launch, refreshed quietly. | launch screenshots at 0.3 s: the full count | S |
+| B4 | **R9, R13** previews slow while a backup runs | The current page and both neighbours load at the same priority; the original competes with them; downloads share the connection with the upload. | The photo on screen first; neighbours as `next`; the original only after the preview is shown. While a backup runs, the screen's reads come first. If A1 shows Telegram 429s, the core paces reads too. | log: each preview's time and any 429; walk paging screenshots | M |
+| B5 | **R4** originals do not load, no loader | On 5G, D44 fetches originals only on zoom unless "Download originals on mobile data" is on (it exists). On Wi-Fi, `Connectivity` was created too late. | `Connectivity` at launch. The setting stays (default off) and is checked. The loader stays for originals only (operator). | log: "D44 original arrived … ms" | S |
+| B6 | **R1 (part)** the backup's photo preparation on the main thread | `ImageEngine.pictures` ran on the main actor. | Off the main thread. | Time Profiler | S |
+
+### C. The viewer
+
+| # | Problem | Cause | Fix | Checked by | Size |
+|---|---|---|---|---|---|
+| C1 | **R3, W5** the incoming page sits lower, or the pager stops between two pages | not yet known (A1 screenshots, then a slow-swipe test) | after the cause | walk paging screenshots | M |
+| C2 | **R6** Live Photos treated as videos | Not yet known: the index and the viewer's Live Photo path look right; A1 reaches the Live Photos collection this time. | after the cause | walk Live Photo screenshots | S–M |
+| C3 | **R8** no landscape, for photos and videos | The new viewer never unlocked rotation (the old one did). | Unlock while the viewer is open; the grid stays upright. | walk landscape screenshots | S |
+| C4 | **W4** the first double-tap did not zoom | not known; by hand first | after the cause | by hand | S |
+| C5 | **R10** metadata and the info panel | The info panel shows only the date, name and size. Videos upload no camera information; v2 uploads get no place names. | An info panel like Photos': caption, date and zone, camera and lens, an exposure row, size, and a map. Data from the worker (cloud) and PhotoKit (phone). Videos send their camera information; place names filled in. | walk info screenshots; A4 | L |
+
+### D. The grid and the library
+
+| # | Problem | Cause | Fix | Checked by | Size |
+|---|---|---|---|---|---|
+| D1 | **R14** zoom levels unlike Photos' | ours: 15 (months), 5, 3, 1 columns | Photos' levels and labels, from A2 | screenshots side by side | M |
+| D2 | **R11** the app forgets where it was | nothing is saved | the tab, the level and the photo at the centre saved on leaving, restored on launch | relaunch screenshots | M |
+| D3 | **W2, W7** the backup pill and the Cancel button wrap | titles may wrap; the header is not laid out again when its texts change | one line, cut at the end; layout on every change | screenshots | S |
+| D4 | **W6** the Videos card and some video tiles are black | not yet known | after the cause | walk collections screenshots | S |
+
+### E. Backup
+
+| # | Problem | Cause | Fix | Checked by | Size |
+|---|---|---|---|---|---|
+| E1 | **R5, W9, W10** the status goes stale and says little | Bytes are reported only per album. Nothing shows the wait for Telegram or the worker. Two cards disagree, and three different counts appear. | The redesign in R5 below: never frozen, one clear line, a backup screen with the whole library, now, holds, runs and failures, one count everywhere. Byte progress from the core while each album uploads. | walk backup screenshots over a minute | L |
+| E2 | **W8** the backup stops on the home screen and does not resume | not yet known (the continued-processing task, or the run ending) | after the cause | walk: home and back | M |
+| E3 | **R13** Telegram limits during browsing | A1 answers it. | If 429s show: pacing in the core. If not: B4 covers it. | log | S–M |
+
+**R5 in detail** (the operator: *"make the backup status stuff more informative and useful"*):
+- **Never frozen:**
+  - bytes while each album uploads;
+  - the line redrawn every second ("no progress for 40 s" rather than an old speed);
+  - everything refreshed on return.
+- **One line in the header:**
+  - "Backing up 1,234 of 6,012 · 8.1 MB/s · about 25 min left";
+  - "Telegram is saving the batch…";
+  - "Getting 3 photos from iCloud";
+  - "Waiting for Wi-Fi";
+  - "Daily limit reached, goes on at 05:00";
+  - "Up to date · last backup 2 min ago".
+- **The backup screen:**
+  - **the whole library:** backed up and left, photos and videos apart, size left;
+  - **now:** the photos being sent as tiles, with bytes, speed and time left;
+  - **what holds it back,** and the switch for it;
+  - **recent runs;**
+  - **failures,** each with "Try again".
+- **One count everywhere:** the header, the ring and Settings agree.
+
+### F. Proving it
+
+| # | What | Size |
+|---|---|---|
+| F1 | **R7:** tiles from the packs, previews then originals, phone and cloud mixed without gaps or doubles. Checked from the log and the walk. | S |
+| F2 | Time Profiler again after B; the main thread's top costs listed here. | S |
+| F3 | The whole walk again; every row here done, or left open with its reason. | S |
+| F4 | Gate 3 (two separate reviews, security and spec) after B, after C–E. | M |
+
+### Drafted before the operator's "plan first" (uncommitted, not verified)
+
+This code was written on 2026-12-07 before the instruction above. It is **not** counted as done: each piece goes
+through its item's steps (cause confirmed, checked on the phone, its own commit) or is dropped.
+
+| Draft | Files | Item |
+|---|---|---|
+| `Connectivity` created at launch | `FotosApp.swift` | B5 |
+| Viewer unlocks rotation | `LibraryScreen.swift` | C3 |
+| `PhotoKitImages` (FluidTimeline's PhotoKit code shared); phone tiles and prefetch through it | `PhotoKitLibrary.swift`, `CoreMediaLibrary.swift` | B2 |
+| Phone first for cloud photos with a phone copy (`LocalPending.phoneCopies`) | `LocalLibrary.swift`, `CoreMediaLibrary.swift` | B2 |
+| The phone list saved and shown at launch, with a round-trip test (`Asset` made `Codable`) | `LocalLibrary.swift`, `Models.swift`, `LocalMarksTests.swift` | B3 |
+| The backup's photo preparation off the main thread | `BackupEngine.swift` | B6 |
+| The header pill and Cancel on one line | `LibraryHeaderView.swift` | D3 |
+| D44 lines in release builds; slow steps timed (`PerfLog.slow`); the core's rate-limit lines in the log | `CoreMediaLibrary.swift`, `PerfLog.swift`, `LocalLibrary.swift`, `TimelineStore.swift`, `CoreBridge.swift` | A1, A3, E3 |
+| Checksum pairing of photos already in the cloud (from earlier, the operator's answer 4) | `BackupEngine.swift` | E (doubles) |
+| The phone walk and the half-swipe test | `UITests/PhoneWalkTests.swift`, `UITests/LibraryK8Tests.swift` | A1, A2 |
+
+### Questions for the operator
+
+1. Is this order right: A (evidence) → B (speed) → C (viewer) → D (grid) → E (backup) → F (proof)? Or should
+   backup (E) come before the viewer (C)?
+2. **R14:** match Photos' levels exactly once A2 has measured them?
+3. **Originals on mobile data:** keep the setting off by default, as now?
+4. **Still open from earlier:** should the old Years/Months views, uncropped tiles, and Recently Viewed, Shared and
+   Recent Days come back? This overlaps with R14.
+
+## Found by the walk
+
+**Walk 1, 2026-12-07 21:43–21:49.** The wave 1 build was on the phone. Screenshots stay on the Mac. Four of the six
+parts ran through; the viewer and the video-and-Live-Photo parts stopped at a step.
+
+| # | What the walk showed | Status |
+|---|---|---|
+| W1 | At launch the library shows only the cloud's 443 items. The 5,738 phone photos arrive about 4 s later (6,178), so the grid jumps. Photos shows everything at once. The operator, 2026-12-07: *"what happened to storing the mini lthumnails on the phone so it will open instantly"*. The cloud's small previews are stored (Backup & Offline: 439 of 453, 11.3 MB) and the grid reads them first. What is slow is the phone's list: the app scans PhotoKit at every launch. **Fix:** keep the last scan on disk, show it at launch and refresh it quietly. | open |
+| W2 | The backup pill's text wraps onto two lines ("… · getting photos ready"), is clipped, and covers the subtitle under the title (the item count, "2 Selected"). | open |
+| W3 | In a fast scroll, phone tiles are still solid black 250 ms later; cloud tiles show their ThumbHash. | open (wave 1's PhotoKit change helps; a placeholder is still missing) |
+| W4 | The first double-tap on a photo did not zoom; the second did. | to check by hand |
+| W5 | After a swipe from a playing video to the next item, the pager was still between two pages 2 s later, half of each on screen. Likely the same family as R3. | open |
+| W6 | Collections: the pinned Videos card is black (its key photo never loads); one tile in the Videos grid is black too. | open |
+| W7 | Select mode: the glass Cancel button is too narrow; its text wraps ("Cance / l"). | open |
+| W8 | The backup stopped after 20 s on the home screen ("Backup is on · 10 uploaded · Back Up Now") and did not start again on return. | open |
+| W9 | **The backup screen:**<ul><li>It showed "Sending 40.9 MB of 40.9 MB" for 30 s: every byte sent, the batch waiting on Telegram or the worker, and nothing to say so.</li><li>A second card said "0 of 5,738 backed up · Last run 8 minutes ago" during the run.</li><li>The counts disagree between screens: 6,178 items (header), 432 of 6,157 (backup ring), 453 items on the server (Settings).</li></ul> | open (part of R5) |
+| W10 | The header showed "Backing up 0 of 5,738" for over 20 s, with no speed and no bytes. | open (R5) |
+
+**The test's own faults (fixed in the walk, not in the app):**
+- Taps landed on an empty spot past the last photo.
+- A tap meant for the Library tab hit the viewer's Share button.
+- XCUITest's pinch on the device scrolled the grid instead of changing the level. To be checked by hand before it
+  counts as an app bug.
+- The Live Photo part was never reached.
+
+## Evidence and causes so far
+
+- **R1, R2 (Time Profiler on the phone, earlier on 2026-12-07):**
+  - Phone thumbnails: `LocalPending.image` asks `PHImageManager.default()` for `.highQualityFormat`, so each tile
+    waits for a full decode (about 4,000 background samples). No caching manager, no fast first image, no
+    prefetch.
+  - Main thread: `BackupEngine.prepareV2` runs `ImageEngine.pictures(photoAt:)` (decode and scale of a full
+    photo) on the main actor, about 250 samples. The ThumbHash placeholder and image decoding in the
+    `requestImage` closure also run on the main thread.
+- **R4:** `Connectivity.shared` starts with `onWiFi = false` until its first `NWPathMonitor` update. It is created
+  lazily, by the first viewer dwell, so that first dwell is declined as "not on Wi-Fi": no original, no loader.
+- **R8:** the old viewer (`ViewerView`) unlocked rotation on appearing (`Orientation.set(.allButUpsideDown)`); the
+  new FluidTimeline viewer never did, so the app-wide lock (`AppDelegate`, portrait) stayed on. The viewer lays
+  itself out from its bounds, so it can turn.
+- **R6:** the phone's index is right: 41 Live Photos, each clip linked, and no clip shown on its own (index copy,
+  counts only). The fault is in how the app shows them; it is being traced.
+- **R5:** the header follows the engine (`followHeaderState`), but the core reports a batch's bytes only before
+  its first album and after each album is sent (`Batch::report`). An album holds up to 10 items, and a batch up to
+  150 MB. So the bytes and the speed sit unchanged for a minute or more while the radio is busy. To be confirmed
+  in the walk's screenshots.
+- **R7 (index copy, counts only):** 55 thumbnail packs, all live, about 232 KB each, one per backup batch. The v2
+  uploads write their packs. Whether the grid reads its tiles from them is checked in the phone's log after the
+  walk.
+- **R9 (code):** the old viewer (`ViewerView`)
+  - fetched the original only when zoomed in (or with "always original" on);
+  - queued the neighbours' previews as `next` (lower class in the core's media server) after the photo on
+    screen (`ThumbPrefetcher.focus`);
+  - showed a ring for any load past 2 s, the preview's too.
+
+  The new viewer asks for the current page's and both neighbours' previews at the same class, then the original
+  after a 1 s dwell on Wi-Fi (D44), which competes with the previews.
+- **R10 (code):**
+  - **What the backup sends** (`ImageEngine.capture`): make, model, lens, aperture, focal length, ISO, shutter
+    speed, orientation, GPS from PhotoKit, and the capture time with its zone. The worker stores all of them
+    (`v2-write.ts`, `photoRow`).
+  - **Gaps:**
+    - Videos send no camera information.
+    - Place names (city, country) stay empty for v2 uploads.
+    - The new viewer's info panel (`InfoPanelView`) shows only the date, file name, kind and pixel size. The old
+      app's info sheet (caption, camera, lens, exposure, map, place) was not carried over.
+- **The phone's log (`leistung.log`, release build, 21:33–21:49; sizes and times only):**
+  - **R1:** the main thread hangs right after each v2 batch lands. Examples:
+    - at 21:33 a batch at 44 s, then hangs of 1,114, 552, 516 … ms over the next 6 s;
+    - at 21:37 a batch at 122.5 s, then **a 5,747 ms hang at 128.4 s**, then 1,185 ms.
+
+    The refresh after an upload (index sync, the merge with 6,000 phone photos, the grid's rebuild) is the first
+    suspect. Time Profiler around a batch landing is next.
+  - **R4:** the phone was on 5G throughout (the screenshots' status bar). D44 fetches no original on mobile data
+    unless the photo is zoomed into or Settings → Viewing → "Download originals on mobile data" is on. That is
+    why no original and no indicator appeared. The D44 lines are debug-only, so they are now written in release
+    builds too (no names).
+  - **Upload speed on 5G:** 0.2–7 MB/s per batch, mostly 0.4–1.4 MB/s. Example: 145.5 MB took 91 s to prepare
+    (iCloud) and 150 s to send.
+- **R13 (research so far):**
+  - **Telegram's published bot limits:**
+    - about 1 message per second in one chat;
+    - 20 messages per minute in one group (a media group's items count one by one);
+    - about 30 messages per second for the bot overall.
+
+    Reads (`getFile` and file downloads) are not messages and do not use the send budget.
+  - **The core:**
+    - Sends go through a pacer, which pauses on a 429 for Telegram's `retry_after` and keeps the pause across a
+      restart (`telegram.rs`, `note`).
+    - Reads go through the scheduler, whose classes put the screen first; it pauses reads on a 429
+      (`sched/shell.rs`).
+  - **So the likelier stall is the shared connection,** not Telegram's send limit: previews and originals
+    downloading while a batch uploads, on 5G.
+  - **To settle it:**
+    - Both pause lines are now copied into the app's log (they hold only the seconds).
+    - The walk's scroll during a backup is read against them and against each batch's speed.
+
