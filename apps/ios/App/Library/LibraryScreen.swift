@@ -30,17 +30,29 @@ struct LibraryTopBar: View {
     let model: Model
     @Environment(AppModel.self) private var app
 
+    private var selectedText: String {
+        app.selected.isEmpty ? String(localized: "Select Items") : String(localized: "\(app.selected.count) Selected")
+    }
+
     var body: some View {
         HStack(alignment: .top) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Library").font(.largeTitle.bold())
-                Text(model.subtitle).font(.subheadline.weight(.semibold)).opacity(0.85)
+                Text(app.selecting ? selectedText : model.subtitle).font(.subheadline.weight(.semibold)).opacity(0.85)
                     .contentTransition(.numericText())
                 BackupLine().padding(.top, 6)
             }
             Spacer()
             GlassEffectContainer {
                 HStack(spacing: 10) {
+                    Button {
+                        withAnimation(.snappy) { if app.selecting { app.endSelection() } else { app.selecting = true } }
+                    } label: {
+                        Text(app.selecting ? "Cancel" : "Select").font(.system(size: 16, weight: .semibold))
+                            .padding(.horizontal, 16).frame(height: 44)
+                    }
+                    .buttonStyle(.plain)
+                    .glassEffect(.regular.interactive(), in: .capsule)
                     Menu {
                         Button("Zoom In", systemImage: "plus.magnifyingglass") { model.zoom?(true) }.disabled(!model.canZoomIn)
                         Button("Zoom Out", systemImage: "minus.magnifyingglass") { model.zoom?(false) }.disabled(!model.canZoomOut)
@@ -106,13 +118,14 @@ private struct BackupLine: View {
 
 /// The UIKit grid hosted in SwiftUI: the library, search results, an album.
 struct FluidGrid: UIViewControllerRepresentable {
+    @Environment(AppModel.self) private var app
     /// Made once, with the controller.
     let library: () -> CoreMediaLibrary
     /// The library's big header (title, dates, menu), or nil for a plain grid under a navigation bar.
     var header: LibraryTopBar.Model?
     let insets: EdgeInsets
 
-    func makeUIViewController(context: Context) -> PhotoGridController { PhotoGridController(library: library(), header: header) }
+    func makeUIViewController(context: Context) -> PhotoGridController { PhotoGridController(library: library(), header: header, app: app) }
     func updateUIViewController(_ controller: PhotoGridController, context: Context) {
         controller.bars = UIEdgeInsets(top: insets.top, left: insets.leading, bottom: insets.bottom, right: insets.trailing)
     }
@@ -125,14 +138,19 @@ final class PhotoGridController: UIViewController {
     private let edge = EdgeBlurView()
     let library: CoreMediaLibrary
     private let header: LibraryTopBar.Model?
+    private let app: AppModel
+    /// A drag-select's starting point: what was selected before it, and whether it adds or removes.
+    private var drag: (before: Set<String>, adds: Bool)?
+    private let tick = UISelectionFeedbackGenerator()
     private weak var viewer: ViewerController?
     private var subtitleKey = ""
     /// The status bar above, the tab bar below (from SwiftUI).
     var bars = UIEdgeInsets.zero { didSet { if bars != oldValue { view.setNeedsLayout() } } }
 
-    init(library: CoreMediaLibrary, header: LibraryTopBar.Model?) {
+    init(library: CoreMediaLibrary, header: LibraryTopBar.Model?, app: AppModel) {
         self.library = library
         self.header = header
+        self.app = app
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -146,6 +164,7 @@ final class PhotoGridController: UIViewController {
         if header != nil { view.addSubview(edge) }
         library.onMarksChanged = { [weak self] in self?.timelineView.reloadItems($0) }
         timelineView.library = library
+        followSelection()
         header?.zoom = { [weak self] zoomIn in
             guard let self else { return }
             if zoomIn { timelineView.zoomIn() } else { timelineView.zoomOut() }
@@ -159,6 +178,16 @@ final class PhotoGridController: UIViewController {
         timelineView.contentInsets = UIEdgeInsets(top: header != nil ? top + 64 : bars.top, left: 0, bottom: bars.bottom + 4, right: 0)
         // solid under the title and the dates, fading out below them
         edge.frame = CGRect(x: 0, y: 0, width: view.bounds.width, height: top + 120)
+    }
+
+    /// The app's selection (shared with the selection bar, which also ends it) drawn on the tiles.
+    private func followSelection() {
+        withObservationTracking {
+            timelineView.isSelecting = app.selecting
+            timelineView.reloadSelection()
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.followSelection() }
+        }
     }
 
     private func updateHeader() {
@@ -194,8 +223,27 @@ extension PhotoGridController: TimelineViewDelegate {
         viewer?.libraryDidChange()
     }
 
+    func timelineView(_ view: FluidTimeline.TimelineView, isItemSelectedAt index: Int) -> Bool {
+        library.asset(at: index).map { app.selected.contains($0.id) } ?? false
+    }
+
+    func timelineView(_ view: FluidTimeline.TimelineView, didDragSelectFrom start: Int, to end: Int, ended: Bool) {
+        guard app.selecting else { return }
+        if drag == nil, let first = library.asset(at: start) {
+            drag = (app.selected, !app.selected.contains(first.id))
+            tick.prepare()
+        }
+        guard let drag else { return }
+        // phone-only photos are not in the cloud yet: the selection's actions are cloud actions
+        let run = Set((min(start, end)...max(start, end)).compactMap { library.asset(at: $0)?.id }.filter { !$0.hasPrefix(LocalPending.prefix) })
+        let next = drag.adds ? drag.before.union(run) : drag.before.subtracting(run)
+        if next != app.selected { app.selected = next; tick.selectionChanged() }
+        if ended { self.drag = nil }
+    }
+
     func timelineView(_ view: FluidTimeline.TimelineView, didSelectItemAt index: Int) {
-        guard library.asset(at: index) != nil else { return }   // a month still loading
+        guard let a = library.asset(at: index) else { return }   // a month still loading
+        if app.selecting { app.toggle(a.id); tick.selectionChanged(); return }
         if let viewer { viewer.dismiss(animated: false) }
         let viewer = ViewerController(library: library, index: index)
         viewer.delegate = self

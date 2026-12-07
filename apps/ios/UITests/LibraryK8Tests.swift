@@ -64,6 +64,27 @@ final class LibraryK8Tests: XCTestCase {
         XCTAssert(app.staticTexts["Library"].exists)
     }
 
+    /// Select: taps toggle photos, a sideways drag selects a run, Cancel ends it.
+    func testSelect() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(en)"]
+        app.launch()
+        XCTAssert(app.buttons["Select"].waitForExistence(timeout: 30))
+        sleep(3)
+        app.buttons["Select"].tap(); sleep(1)
+        // cloud photos fill the upper rows (phone-only ones, lower down, are not selectable)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.17, dy: 0.25)).tap()
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.25)).tap()
+        sleep(1); shot("s1-two")
+        let row = app.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.4))
+        row.press(forDuration: 0.05, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.4)), withVelocity: 600, thenHoldForDuration: 0.2)
+        sleep(1); shot("s2-dragged")
+        XCTAssert(app.staticTexts.matching(NSPredicate(format: "label ENDSWITH 'Selected'")).firstMatch.exists, app.debugDescription)
+        app.buttons["Cancel"].tap(); sleep(1); shot("s3-cancelled")
+        XCTAssert(app.buttons["Select"].exists)
+    }
+
     private func shot(_ name: String) {
         let a = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         a.name = name

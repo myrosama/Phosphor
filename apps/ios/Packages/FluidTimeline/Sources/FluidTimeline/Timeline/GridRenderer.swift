@@ -7,6 +7,7 @@ protocol GridRendererDelegate: AnyObject {
     func rendererItem(at index: Int) -> MediaItem
     func rendererImage(for id: String, tier: Int) -> (image: CGImage, isExact: Bool)?
     func rendererLoad(at index: Int, id: String, tier: Int, handler: @escaping @MainActor (CGImage) -> Void) -> any MediaRequest
+    func rendererIsSelected(at index: Int) -> Bool
 }
 
 /// Draws one zoom level.
@@ -142,6 +143,7 @@ final class GridRenderer {
         let item = delegate.rendererItem(at: index)
         tile.setBadge(level.isOverview ? nil : item.duration, size: tile.layer.bounds.size, scale: displayScale)
         tile.setSymbol(level.isOverview ? nil : item.badgeSymbol, size: tile.layer.bounds.size, scale: displayScale)
+        tile.setSelected(delegate.rendererIsSelected(at: index), size: tile.layer.bounds.size, scale: displayScale)
         let existing = delegate.rendererImage(for: item.id, tier: tier)
         tile.setImage(existing?.image)
         if existing?.isExact != true {
@@ -175,6 +177,14 @@ final class GridRenderer {
         }
     }
 
+    /// Reads every visible tile's selection again.
+    func refreshSelection() {
+        guard let delegate else { return }
+        for tile in tiles.values where tile.index >= 0 {
+            tile.setSelected(delegate.rendererIsSelected(at: tile.index), size: tile.layer.bounds.size, scale: displayScale)
+        }
+    }
+
     /// The image currently shown for an item.
     func image(forItemAt index: Int) -> CGImage? {
         tiles.values.first { $0.index == index }?.image
@@ -199,6 +209,7 @@ private final class Tile {
     private var badge: CATextLayer?
     private var symbol: CALayer?
     private var symbolName: String?
+    private var check: CALayer?
 
     init() {
         layer.contentsGravity = .resize
@@ -274,6 +285,53 @@ private final class Tile {
         CATransaction.commit()
     }
 
+    /// Photos' selection: a blue check in the bottom corner over a light veil; a video's length makes room for it.
+    func setSelected(_ on: Bool, size: CGSize, scale: CGFloat) {
+        guard on != (check != nil) else { return }
+        badge?.isHidden = on
+        guard on else {
+            check?.removeFromSuperlayer()
+            check = nil
+            layer.sublayers?.first { $0.name == "veil" }?.removeFromSuperlayer()
+            return
+        }
+        let veil = CALayer()
+        veil.name = "veil"
+        veil.frame = CGRect(origin: .zero, size: size)
+        veil.backgroundColor = UIColor.white.withAlphaComponent(0.18).cgColor
+        layer.addSublayer(veil)
+        let side = min(max(size.width * 0.2, 18), 24)
+        let mark = CALayer()
+        mark.contents = Self.checkImage(side: side, scale: scale)
+        mark.contentsScale = scale
+        mark.frame = CGRect(x: size.width - side - 5, y: size.height - side - 5, width: side, height: side)
+        mark.shadowColor = UIColor.black.cgColor
+        mark.shadowOpacity = 0.3
+        mark.shadowRadius = 2
+        mark.shadowOffset = .zero
+        layer.addSublayer(mark)
+        check = mark
+    }
+
+    private static var checkCache: [Int: CGImage] = [:]
+
+    private static func checkImage(side: CGFloat, scale: CGFloat) -> CGImage? {
+        let key = Int(side * scale)
+        if let cached = checkCache[key] { return cached }
+        let configuration = UIImage.SymbolConfiguration(pointSize: side, weight: .semibold)
+            .applying(UIImage.SymbolConfiguration(paletteColors: [.white, .systemBlue]))
+        guard let image = UIImage(systemName: "checkmark.circle.fill", withConfiguration: configuration) else { return nil }
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = scale
+        let rendered = UIGraphicsImageRenderer(size: CGSize(width: side, height: side), format: format).image { _ in
+            UIColor.white.setFill()
+            UIBezierPath(ovalIn: CGRect(x: 0, y: 0, width: side, height: side)).fill()   // the white ring
+            image.draw(in: CGRect(x: 1.5, y: 1.5, width: side - 3, height: side - 3))
+        }.cgImage
+        checkCache[key] = rendered
+        return rendered
+    }
+
     private static var symbolCache: [String: CGImage] = [:]
 
     private static func symbolImage(_ name: String, side: CGFloat, scale: CGFloat) -> CGImage? {
@@ -293,6 +351,7 @@ private final class Tile {
     }
 
     func reset() {
+        if check != nil { setSelected(false, size: .zero, scale: 1) }
         request?.cancel()
         request = nil
         index = -1

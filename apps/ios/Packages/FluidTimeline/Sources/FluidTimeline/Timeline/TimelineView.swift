@@ -9,11 +9,17 @@ public protocol TimelineViewDelegate: AnyObject {
     func timelineViewDidUpdate(_ view: TimelineView)
     /// The library's contents changed.
     func timelineViewDidReload(_ view: TimelineView)
+    /// Whether a tile shows as selected (`isSelecting`).
+    func timelineView(_ view: TimelineView, isItemSelectedAt index: Int) -> Bool
+    /// A sideways drag across tiles while selecting: from the item it began on to the one under the finger now.
+    func timelineView(_ view: TimelineView, didDragSelectFrom start: Int, to end: Int, ended: Bool)
 }
 
 public extension TimelineViewDelegate {
     func timelineViewDidUpdate(_ view: TimelineView) {}
     func timelineViewDidReload(_ view: TimelineView) {}
+    func timelineView(_ view: TimelineView, isItemSelectedAt index: Int) -> Bool { false }
+    func timelineView(_ view: TimelineView, didDragSelectFrom start: Int, to end: Int, ended: Bool) {}
 }
 
 /// A photo grid that zooms continuously between column counts.
@@ -48,6 +54,13 @@ public final class TimelineView: UIView {
     private let scrollView = UIScrollView()
     private let pinch = UIPinchGestureRecognizer()
     private let tap = UITapGestureRecognizer()
+    private let selectPan = UIPanGestureRecognizer()
+    private var selectStart: Int?
+
+    /// Taps select (the delegate decides) and a sideways drag selects a run of photos; vertical drags still scroll.
+    public var isSelecting = false {
+        didSet { if isSelecting != oldValue { reloadSelection() } }
+    }
     private lazy var driver = DisplayLinkDriver { [weak self] in self?.tick($0) }
 
     private let store = ThumbnailStore()
@@ -99,6 +112,11 @@ public final class TimelineView: UIView {
         tap.addTarget(self, action: #selector(handleTap))
         tap.delegate = self
         scrollView.addGestureRecognizer(tap)
+        selectPan.addTarget(self, action: #selector(handleSelectPan))
+        selectPan.delegate = self
+        scrollView.addGestureRecognizer(selectPan)
+        // scrolling waits for the select drag to decline (at once, unless selecting and moving sideways)
+        scrollView.panGestureRecognizer.require(toFail: selectPan)
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
@@ -420,6 +438,33 @@ public final class TimelineView: UIView {
             ?? renderers.last?.image(forItemAt: index)
     }
 
+    /// Reads every visible tile's selection again (`TimelineViewDelegate.timelineView(_:isItemSelectedAt:)`).
+    public func reloadSelection() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for renderer in renderers { renderer.refreshSelection() }
+        CATransaction.commit()
+    }
+
+    @objc private func handleSelectPan(_ gesture: UIPanGestureRecognizer) {
+        let point = gesture.location(in: self)
+        switch gesture.state {
+        case .began:
+            selectStart = engine.item(at: point)
+            if let selectStart { delegate?.timelineView(self, didDragSelectFrom: selectStart, to: selectStart, ended: false) }
+        case .changed:
+            // shortcut: no scrolling at the screen's edges while dragging; select a longer run in steps (scroll, drag again)
+            guard let selectStart, let index = engine.item(at: point) else { return }
+            delegate?.timelineView(self, didDragSelectFrom: selectStart, to: index, ended: false)
+        case .ended, .cancelled, .failed:
+            if let selectStart {
+                delegate?.timelineView(self, didDragSelectFrom: selectStart, to: engine.item(at: point) ?? selectStart, ended: true)
+            }
+            selectStart = nil
+        default: break
+        }
+    }
+
     /// Reads these items' badges again (`MediaItem.badgeSymbol`) without reloading anything else.
     public func reloadItems(_ indices: some Sequence<Int>) {
         let set = Set(indices)
@@ -499,6 +544,12 @@ extension TimelineView: UIScrollViewDelegate {
 }
 
 extension TimelineView: UIGestureRecognizerDelegate {
+    public override func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
+        guard gesture === selectPan else { return super.gestureRecognizerShouldBegin(gesture) }
+        let v = selectPan.velocity(in: self)
+        return isSelecting && engine.phase == .resting && abs(v.x) > abs(v.y) * 1.2
+    }
+
     public func gestureRecognizer(_ gesture: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
         gesture === pinch && other === scrollView.panGestureRecognizer
     }
@@ -519,6 +570,10 @@ extension TimelineView: GridRendererDelegate {
 
     func rendererImage(for id: String, tier: Int) -> (image: CGImage, isExact: Bool)? {
         store.bestImage(for: id, tier: tier)
+    }
+
+    func rendererIsSelected(at index: Int) -> Bool {
+        isSelecting && delegate?.timelineView(self, isItemSelectedAt: index) == true
     }
 
     func rendererLoad(at index: Int, id: String, tier: Int, handler: @escaping @MainActor (CGImage) -> Void) -> any MediaRequest {
