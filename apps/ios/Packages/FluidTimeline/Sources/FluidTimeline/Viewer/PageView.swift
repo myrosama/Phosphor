@@ -17,6 +17,10 @@ final class PageView: UIView {
     private var request: (any MediaRequest)?
     private var detailRequest: (any MediaRequest)?
     private var dwellRequest: (any MediaRequest)?
+    /// Shown while an original is on its way (after a short wait, so a fast one never flashes it), as in Photos.
+    private let loading = UIVisualEffectView(effect: UIGlassEffect())
+    private let spinner = UIActivityIndicatorView(style: .medium)
+    private var loadingDelay: Task<Void, Never>?
     private var imagePixels = 0
     private weak var library: (any MediaLibrary)?
 
@@ -42,6 +46,12 @@ final class PageView: UIView {
         imageView.accessibilityTraits = .image
         scrollView.addSubview(imageView)
         addSubview(playButton)
+        loading.cornerConfiguration = .capsule()
+        loading.contentView.addSubview(spinner)
+        loading.alpha = 0
+        loading.isUserInteractionEnabled = false
+        spinner.startAnimating()
+        addSubview(loading)
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
@@ -86,7 +96,25 @@ final class PageView: UIView {
     /// `id`: the item's id there (a phone photo whose upload landed is now its cloud copy).
     func move(to index: Int, id: String) { self.index = index; itemID = id }
 
+    private func setLoading(_ on: Bool) {
+        loadingDelay?.cancel()
+        guard on else {
+            UIView.animate(withDuration: 0.2) { self.loading.alpha = 0 }
+            return
+        }
+        loadingDelay = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard let self, !Task.isCancelled else { return }
+            UIView.animate(withDuration: 0.2) { self.loading.alpha = 1 }
+            // an original that never comes (the network went): the indicator does not stay for ever
+            try? await Task.sleep(for: .seconds(30))
+            guard !Task.isCancelled else { return }
+            UIView.animate(withDuration: 0.2) { self.loading.alpha = 0 }
+        }
+    }
+
     func prepareForReuse() {
+        setLoading(false)
         request?.cancel()
         detailRequest?.cancel()
         dwellRequest?.cancel()
@@ -135,6 +163,12 @@ final class PageView: UIView {
         centerContent()
         playButton.bounds.size = CGSize(width: 64, height: 64)
         playButton.center = CGPoint(x: bounds.midX, y: bounds.midY)
+        // the photo's bottom trailing corner, kept clear of the filmstrip and the toolbar (and on screen when zoomed)
+        let r = imageRect.intersection(bounds), side: CGFloat = 34
+        let floor = bounds.height - safeAreaInsets.bottom - 118
+        loading.frame = CGRect(x: max(r.maxX, side + 16) - side - 12, y: min(max(r.maxY, side + 16), floor) - side - 8,
+                               width: side, height: side)
+        spinner.center = CGPoint(x: side / 2, y: side / 2)
         applyInfoTransform()
     }
 
@@ -189,7 +223,9 @@ final class PageView: UIView {
         detailRequest = library.requestImage(at: index, kind: .original(zoomed: true)) { [weak self] image, _ in
             guard let self, itemID == id else { return }
             show(image)
+            setLoading(false)
         }
+        setLoading(detailRequest?.isPending == true)
     }
 
     /// After a moment on the photo: the original, swapped in without a jump (it fills the same frame).
@@ -199,7 +235,9 @@ final class PageView: UIView {
         dwellRequest = library.requestImage(at: index, kind: .original(zoomed: false)) { [weak self] image, _ in
             guard let self, itemID == id else { return }
             show(image)
+            setLoading(false)
         }
+        setLoading(dwellRequest?.isPending == true)
     }
 }
 

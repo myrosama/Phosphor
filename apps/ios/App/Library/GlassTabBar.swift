@@ -8,7 +8,10 @@ struct GlassTabBar: View {
     static let height: CGFloat = 68
     @Environment(AppModel.self) private var app
     @Namespace private var glass
-    @Namespace private var selection
+    /// Where the finger is on the tabs while pressing (the lens follows it); nil when not pressed.
+    @State private var lens: CGFloat?
+    @State private var stretch: CGFloat = 0
+    private let tick = UISelectionFeedbackGenerator()
     @FocusState private var typing: Bool
 
     var body: some View {
@@ -37,13 +40,9 @@ struct GlassTabBar: View {
                     .glassEffect(.regular.interactive(), in: .capsule)
                     .glassEffectID("search", in: glass)
                 } else {
-                    HStack(spacing: 0) {
-                        item(.library)
-                        item(.collections)
-                    }
-                    .padding(4)
-                    .glassEffect(.regular.interactive(), in: .capsule)
-                    .glassEffectID("tabs", in: glass)
+                    tabs
+                        .glassEffect(.regular.interactive(), in: .capsule)
+                        .glassEffectID("tabs", in: glass)
 
                     Spacer(minLength: 0)
 
@@ -61,24 +60,70 @@ struct GlassTabBar: View {
         .padding(.bottom, 2)
     }
 
+    private static let tabs: [Tab] = [.library, .collections]
+    private static let itemWidth: CGFloat = 96
+
+    /// As in Photos on iOS 26: the selected tab sits on a soft platter; pressing lifts it into a clear glass lens that
+    /// follows the finger (stretching a little as it moves) and lands on the tab it is let go over.
+    private var tabs: some View {
+        let w = Self.itemWidth
+        let selected = CGFloat(Self.tabs.firstIndex(of: app.tab) ?? 0)
+        let lensX = lens.map { min(max($0 - w / 2, 0), w * CGFloat(Self.tabs.count - 1)) } ?? selected * w
+        return HStack(spacing: 0) { ForEach(Self.tabs, id: \.self) { item($0) } }
+            .background(alignment: .leading) {
+                Capsule()
+                    .fill(lens == nil ? Color.primary.opacity(0.12) : .clear)
+                    .glassEffect(lens == nil ? .identity : .clear.interactive(), in: .capsule)
+                    .frame(width: w, height: 54)
+                    .scaleEffect(x: lens == nil ? 1 : 1.12 + stretch, y: lens == nil ? 1 : 1.12 - stretch / 2)
+                    .offset(x: lensX)
+                    .animation(.interactiveSpring(response: 0.32, dampingFraction: 0.72), value: lensX)
+                    .animation(.bouncy(duration: 0.35), value: lens == nil)
+            }
+            .padding(4)
+            .contentShape(Capsule())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { v in
+                        let x = v.location.x - 4
+                        stretch = min(abs(v.velocity.width) / 4000, 0.18)
+                        if let i = index(at: x), i != index(at: lens ?? -1) { tick.selectionChanged() }
+                        lens = x
+                    }
+                    .onEnded { v in
+                        defer { lens = nil; stretch = 0 }
+                        guard let i = index(at: v.location.x - 4) else { return }
+                        select(Self.tabs[i])
+                    }
+            )
+    }
+
+    private func index(at x: CGFloat) -> Int? {
+        let i = Int((x / Self.itemWidth).rounded(.down))
+        return Self.tabs.indices.contains(i) ? i : (x < 0 ? 0 : Self.tabs.count - 1)
+    }
+
+    private func select(_ t: Tab) {
+        // as in Photos: the library's tab tapped again goes to the newest photos
+        if app.tab == t, t == .library { NotificationCenter.default.post(name: .scrollToNewest, object: nil) }
+        withAnimation(.snappy) { app.tab = t }
+    }
+
     private func item(_ t: Tab) -> some View {
         let on = app.tab == t
-        return Button {
-            // as in Photos: the library's tab tapped again goes to the newest photos
-            if on, t == .library { NotificationCenter.default.post(name: .scrollToNewest, object: nil) }
-            withAnimation(.snappy) { app.tab = t }
-        } label: {
-            VStack(spacing: 2) {
-                Image(systemName: icon(t)).font(.system(size: 20, weight: .medium))
-                Text(title(t)).font(.system(size: 11, weight: .semibold))
-            }
-            .foregroundStyle(on ? Color.accentColor : Color.primary)
-            .frame(width: 96, height: 54)
-            .background { if on { Capsule().fill(.primary.opacity(0.12)).matchedGeometryEffect(id: "on", in: selection) } }
-            .contentShape(Capsule())
+        return VStack(spacing: 2) {
+            Image(systemName: icon(t)).font(.system(size: 20, weight: .medium))
+            Text(title(t)).font(.system(size: 11, weight: .semibold))
         }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(on ? .isSelected : [])
+        .foregroundStyle(on ? Color.accentColor : Color.primary)
+        .frame(width: Self.itemWidth, height: 54)
+        .scaleEffect(lens != nil && index(at: lens!) == Self.tabs.firstIndex(of: t) ? 1.08 : 1)
+        .animation(.bouncy(duration: 0.3), value: lens.flatMap { index(at: $0) })
+        // the drag gesture above does the work; VoiceOver and tests still see buttons
+        .accessibilityElement()
+        .accessibilityLabel(Text(title(t)))
+        .accessibilityAddTraits(on ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction { select(t) }
     }
 
     private func enterSearch() {

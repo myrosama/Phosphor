@@ -117,11 +117,12 @@ final class LibraryK8Tests: XCTestCase {
         let app = XCUIApplication()
         // D44's original after a moment on the photo: the Simulator reports no Wi-Fi, so allow mobile data (this launch only)
         app.launchArguments = ["-AppleLanguages", "(en)", "-viewer.originalsOnMobileData", "YES"]
+        app.launchEnvironment = ["FOTOS_TEST_SLOW_ORIGINAL": "1"]   // the original's loading indicator stays ~3 s
         app.launch()
         XCTAssert(app.staticTexts["Library"].waitForExistence(timeout: 30))
         sleep(3)
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.17, dy: 0.25)).tap()   // a cloud photo, upper rows
-        sleep(2); shot("a1-viewer")
+        sleep(3); shot("a1-viewer")   // ~1 s on the photo, the original asked for, its indicator up
         app.buttons["More"].tap(); sleep(1); shot("a2-menu")
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap(); sleep(1)   // dismiss the menu
         app.buttons["Delete"].tap(); sleep(1); shot("a3-delete-question")
@@ -146,6 +147,21 @@ final class LibraryK8Tests: XCTestCase {
         XCTAssert(app.buttons["Share"].exists || app.buttons["Favorite"].exists, app.debugDescription)
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.06)).tap(); sleep(1)
         app.buttons["Library"].tap(); sleep(1); shot("l2-newest")
+    }
+
+    /// The tab switch: a slow drag from Library to Collections, held (screenshots are taken from outside meanwhile).
+    func testTabLens() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(en)"]
+        app.launch()
+        XCTAssert(app.buttons["Collections"].waitForExistence(timeout: 30))
+        sleep(4)
+        let from = app.buttons["Library"].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        let to = app.buttons["Collections"].coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        from.press(forDuration: 1.5, thenDragTo: to, withVelocity: 60, thenHoldForDuration: 2)
+        sleep(1)
+        XCTAssert(app.buttons["Collections"].isSelected, app.debugDescription)
     }
 
     private func shot(_ name: String) {

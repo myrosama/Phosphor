@@ -46,6 +46,12 @@ public struct MonthSection: Hashable, Sendable {
 /// Work that can be abandoned when a tile scrolls away.
 public protocol MediaRequest: Sendable {
     func cancel()
+    /// False when the library declined the request (nothing will arrive): no loading indicator for it.
+    var isPending: Bool { get }
+}
+
+public extension MediaRequest {
+    var isPending: Bool { true }
 }
 
 public enum MediaImageKind: Hashable, Sendable {

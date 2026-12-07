@@ -470,6 +470,10 @@ public final class TimelineView: UIView {
             ?? renderers.last?.image(forItemAt: index)
     }
 
+    /// The scroll view under the tiles, for iOS 26's scroll edge effects (a header registers itself with
+    /// `UIScrollEdgeElementContainerInteraction`; the effect blurs the tiles behind it).
+    public var edgeEffectScrollView: UIScrollView { scrollView }
+
     /// Reads every visible tile's selection again (`TimelineViewDelegate.timelineView(_:isItemSelectedAt:)`).
     public func reloadSelection() {
         CATransaction.begin()

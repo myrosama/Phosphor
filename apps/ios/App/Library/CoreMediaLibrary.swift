@@ -200,6 +200,8 @@ final class CoreMediaLibrary: MediaLibrary {
                   !Task.isCancelled else { return }
             #if DEBUG
             PerfLog.mark("D44 original arrived: \(cg.width)×\(cg.height)")
+            // UI tests: a slow network, so the loading indicator can be seen
+            if ProcessInfo.processInfo.environment["FOTOS_TEST_SLOW_ORIGINAL"] != nil { try? await Task.sleep(for: .seconds(3)) }
             #endif
             handler(cg, true)
         }
@@ -271,6 +273,8 @@ final class CoreMediaLibrary: MediaLibrary {
         let task: Task<Void, Never>?
         init(task: Task<Void, Never>?) { self.task = task }
         func cancel() { task?.cancel() }
+        /// Declined (no task, e.g. D44 on mobile data): nothing is coming.
+        var isPending: Bool { task != nil }
     }
 }
 

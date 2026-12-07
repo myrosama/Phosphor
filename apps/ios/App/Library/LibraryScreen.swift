@@ -5,16 +5,14 @@ import SwiftUI
 struct LibraryScreen: View {
     @Environment(TimelineStore.self) private var timeline
     @Environment(AppModel.self) private var app
-    @State private var header = LibraryTopBar.Model()
     @State private var confirmSignOut = false
 
     var body: some View {
         // the grid runs under the bars; it is told where they are (a hosted view under `ignoresSafeArea` is not)
         GeometryReader { g in
-            FluidGrid(library: { CoreMediaLibrary(timeline: timeline) }, header: header, insets: g.safeAreaInsets)
+            FluidGrid(library: { CoreMediaLibrary(timeline: timeline) }, showsHeader: true, insets: g.safeAreaInsets)
                 .ignoresSafeArea()
         }
-            .overlay(alignment: .top) { LibraryTopBar(model: header) }
             .overlay { emptyState }
             // signing out wipes the offline copies: a server out of reach for a moment must not cost that on one tap
             .confirmationDialog("Abmelden", isPresented: $confirmSignOut, titleVisibility: .visible) {
@@ -46,106 +44,6 @@ extension LibraryScreen {
     }
 }
 
-/// Title, the visible dates, the backup line (D49) and the grid's menu, in Liquid Glass.
-struct LibraryTopBar: View {
-    @Observable @MainActor final class Model {
-        var subtitle = ""
-        var canZoomIn = false
-        var canZoomOut = false
-        @ObservationIgnored var zoom: ((Bool) -> Void)?
-    }
-
-    let model: Model
-    @Environment(AppModel.self) private var app
-
-    private var selectedText: String {
-        app.selected.isEmpty ? String(localized: "Select Items") : String(localized: "\(app.selected.count) Selected")
-    }
-
-    var body: some View {
-        HStack(alignment: .top) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Library").font(.largeTitle.bold())
-                Text(app.selecting ? selectedText : model.subtitle).font(.subheadline.weight(.semibold)).opacity(0.85)
-                    .contentTransition(.numericText())
-                BackupLine().padding(.top, 6)
-            }
-            Spacer()
-            GlassEffectContainer {
-                HStack(spacing: 10) {
-                    Button {
-                        withAnimation(.snappy) { if app.selecting { app.endSelection() } else { app.selecting = true } }
-                    } label: {
-                        Text(app.selecting ? "Cancel" : "Select").font(.system(size: 16, weight: .semibold))
-                            .padding(.horizontal, 16).frame(height: 44)
-                    }
-                    .buttonStyle(.plain)
-                    .glassEffect(.regular.interactive(), in: .capsule)
-                    Menu {
-                        Button("Zoom In", systemImage: "plus.magnifyingglass") { model.zoom?(true) }.disabled(!model.canZoomIn)
-                        Button("Zoom Out", systemImage: "minus.magnifyingglass") { model.zoom?(false) }.disabled(!model.canZoomOut)
-                        Divider()
-                        Button(String(localized: "Einstellungen", table: "Theme"), systemImage: "gearshape") { app.showSettings = true }
-                    } label: {
-                        Image(systemName: "ellipsis").font(.system(size: 17, weight: .semibold)).frame(width: 44, height: 44)
-                    }
-                    .glassEffect(.regular.interactive(), in: .circle)
-                    .accessibilityLabel(Text("View Options"))
-                }
-            }
-            .padding(.top, 4)
-        }
-        .padding(.horizontal, 20)
-        // over the dark fade at the top of the grid (EdgeBlurView), light mode too
-        .foregroundStyle(.white)
-        .shadow(color: .black.opacity(0.25), radius: 6, y: 1)
-        .environment(\.colorScheme, .dark)
-    }
-}
-
-/// D49: the backup, always in sight while it runs or when something went wrong; a tap opens the backup screen.
-private struct BackupLine: View {
-    @Environment(AppModel.self) private var app
-    private var engine: BackupEngine { .shared }
-
-    var body: some View {
-        if let text {
-            Button { app.showBackup = true } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: icon).symbolEffect(.pulse, isActive: engine.phase == .uploading)
-                    Text(text).lineLimit(1).contentTransition(.numericText())
-                    if engine.phase == .uploading, engine.total > 0 {
-                        ProgressView(value: Double(engine.finished), total: Double(engine.total))
-                            .frame(width: 44).tint(.accentColor)
-                    }
-                }
-                .font(.footnote.weight(.semibold))
-                .padding(.horizontal, 12).padding(.vertical, 7)
-            }
-            .buttonStyle(.plain)
-            .glassEffect(.regular.interactive(), in: .capsule)
-            .transition(.blurReplace)
-        }
-    }
-
-    private var icon: String {
-        switch engine.phase {
-        case .failed: "exclamationmark.icloud"
-        case .uploading, .scanning: "arrow.up.circle"
-        default: "checkmark.icloud"
-        }
-    }
-
-    private var text: String? {
-        switch engine.phase {
-        case .scanning: String(localized: "Looking for new photos…")
-        case .uploading: String(localized: "Backing up \(engine.finished.formatted()) of \(engine.total.formatted())")
-        case .failed(let m): m
-        case .idle, .done: nil
-        }
-    }
-}
-
 /// The UIKit grid hosted in SwiftUI: the library, search results, an album.
 struct FluidGrid: UIViewControllerRepresentable {
     @Environment(AppModel.self) private var app
@@ -153,12 +51,12 @@ struct FluidGrid: UIViewControllerRepresentable {
     var albumID: String?
     /// Made once, with the controller.
     let library: () -> CoreMediaLibrary
-    /// The library's big header (title, dates, menu), or nil for a plain grid under a navigation bar.
-    var header: LibraryTopBar.Model?
+    /// The library's big header (title, dates, backup, Select, menu); off for a grid under a navigation bar.
+    var showsHeader = false
     let insets: EdgeInsets
 
     func makeUIViewController(context: Context) -> PhotoGridController {
-        let c = PhotoGridController(library: library(), header: header, app: app)
+        let c = PhotoGridController(library: library(), showsHeader: showsHeader, app: app)
         c.albumID = albumID
         return c
     }
@@ -176,9 +74,8 @@ struct FluidGrid: UIViewControllerRepresentable {
 /// animation: it flies out of its tile and back into it by itself.
 final class PhotoGridController: UIViewController {
     private let timelineView = FluidTimeline.TimelineView()
-    private let edge = EdgeBlurView()
     let library: CoreMediaLibrary
-    private let header: LibraryTopBar.Model?
+    private let header: LibraryHeaderView?
     private let app: AppModel
     var albumID: String?
     /// A drag-select's starting point: what was selected before it, and whether it adds or removes.
@@ -191,9 +88,9 @@ final class PhotoGridController: UIViewController {
     /// The status bar above, the tab bar below (from SwiftUI).
     var bars = UIEdgeInsets.zero { didSet { if bars != oldValue { view.setNeedsLayout() } } }
 
-    init(library: CoreMediaLibrary, header: LibraryTopBar.Model?, app: AppModel) {
+    init(library: CoreMediaLibrary, showsHeader: Bool, app: AppModel) {
         self.library = library
-        self.header = header
+        header = showsHeader ? LibraryHeaderView() : nil
         self.app = app
         super.init(nibName: nil, bundle: nil)
     }
@@ -205,7 +102,7 @@ final class PhotoGridController: UIViewController {
         view.backgroundColor = .systemBackground
         timelineView.delegate = self
         view.addSubview(timelineView)
-        if header != nil { view.addSubview(edge) }
+        if let header { setUp(header) }
         library.onMarksChanged = { [weak self] in self?.timelineView.reloadItems($0) }
         timelineView.library = library
         followSelection()
@@ -216,9 +113,60 @@ final class PhotoGridController: UIViewController {
                 MainActor.assumeIsolated { self?.timelineView.scrollToEnd() }
             }
         }
-        header?.zoom = { [weak self] zoomIn in
+    }
+
+    private func setUp(_ header: LibraryHeaderView) {
+        view.addSubview(header)
+        // iOS 26's soft edge: the tiles blur behind the header's labels and glass, as in Photos (no tint of ours)
+        let edge = UIScrollEdgeElementContainerInteraction()
+        edge.scrollView = timelineView.edgeEffectScrollView
+        edge.edge = .top
+        header.addInteraction(edge)
+        timelineView.edgeEffectScrollView.topEdgeEffect.style = .soft
+        header.selectButton.addAction(UIAction { [weak self] _ in
             guard let self else { return }
-            if zoomIn { timelineView.zoomIn() } else { timelineView.zoomOut() }
+            if app.selecting { app.endSelection() } else { app.selecting = true }
+        }, for: .primaryActionTriggered)
+        header.backupButton.addAction(UIAction { [weak self] _ in self?.app.showBackup = true }, for: .primaryActionTriggered)
+        header.menuButton.menu = UIMenu(children: [UIDeferredMenuElement.uncached { [weak self] done in
+            guard let self else { return done([]) }
+            let zoomIn = UIAction(title: String(localized: "Zoom In"), image: UIImage(systemName: "plus.magnifyingglass"),
+                                  attributes: timelineView.canZoomIn ? [] : .disabled) { [weak self] _ in self?.timelineView.zoomIn() }
+            let zoomOut = UIAction(title: String(localized: "Zoom Out"), image: UIImage(systemName: "minus.magnifyingglass"),
+                                   attributes: timelineView.canZoomOut ? [] : .disabled) { [weak self] _ in self?.timelineView.zoomOut() }
+            let settings = UIAction(title: String(localized: "Einstellungen", table: "Theme"), image: UIImage(systemName: "gearshape")) { [weak self] _ in
+                self?.app.showSettings = true
+            }
+            done([UIMenu(options: .displayInline, children: [zoomIn, zoomOut]), settings])
+        }])
+        followHeaderState()
+    }
+
+    /// Select/Cancel, the selection count, and the backup line (D49) follow the app's state.
+    private func followHeaderState() {
+        guard let header else { return }
+        withObservationTracking {
+            header.setSelectTitle(app.selecting ? String(localized: "Cancel") : String(localized: "Select"))
+            if app.selecting {
+                header.subtitleLabel.text = app.selected.isEmpty ? String(localized: "Select Items")
+                    : String(localized: "\(app.selected.count) Selected")
+            } else {
+                subtitleKey = ""
+                updateHeader()
+            }
+            let engine = BackupEngine.shared
+            let wasHidden = header.backupButton.isHidden
+            switch engine.phase {
+            case .scanning: header.setBackup(String(localized: "Looking for new photos…"), symbol: "magnifyingglass")
+            case .uploading:
+                header.setBackup(String(localized: "Backing up \(engine.finished.formatted()) of \(engine.total.formatted())"),
+                                 symbol: "arrow.up.circle")
+            case .failed(let m): header.setBackup(m, symbol: "exclamationmark.icloud")
+            case .idle, .done: header.setBackup(nil, symbol: "")
+            }
+            if wasHidden != header.backupButton.isHidden { view.setNeedsLayout() }
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.followHeaderState() }
         }
     }
 
@@ -226,9 +174,9 @@ final class PhotoGridController: UIViewController {
         super.viewDidLayoutSubviews()
         let top = max(bars.top, 20)
         timelineView.frame = view.bounds
-        timelineView.contentInsets = UIEdgeInsets(top: header != nil ? top + 64 : bars.top, left: 0, bottom: bars.bottom + 4, right: 0)
-        // solid under the title and the dates, fading out below them
-        edge.frame = CGRect(x: 0, y: 0, width: view.bounds.width, height: top + 120)
+        header?.layout(top: top, width: view.bounds.width)
+        let headerTop = header.map { top + $0.contentHeight } ?? bars.top
+        timelineView.contentInsets = UIEdgeInsets(top: headerTop, left: 0, bottom: bars.bottom + 4, right: 0)
     }
 
     /// The app's selection (shared with the selection bar, which also ends it) drawn on the tiles.
@@ -251,20 +199,18 @@ final class PhotoGridController: UIViewController {
         }
     }
 
+    /// The dates on screen, or the count at the newest end (every scroll frame lands here: only changes are drawn).
     private func updateHeader() {
-        guard let header else { return }
-        // every scroll frame lands here: write only changes, or SwiftUI redraws the header each frame
-        if header.canZoomIn != timelineView.canZoomIn { header.canZoomIn = timelineView.canZoomIn }
-        if header.canZoomOut != timelineView.canZoomOut { header.canZoomOut = timelineView.canZoomOut }
+        guard let header, !app.selecting else { return }
         let visible = timelineView.visibleItems
         let key = timelineView.isAtEnd ? "end-\(library.count)" : visible.map { "\($0)" } ?? ""
         guard key != subtitleKey else { return }
         subtitleKey = key
         if timelineView.isAtEnd || visible == nil {
-            header.subtitle = String(localized: "\(library.count.formatted()) Items")
+            header.subtitleLabel.text = String(localized: "\(library.count.formatted()) Items")
         } else if let visible, let a = library.item(at: visible.lowerBound).creationDate,
                   let b = library.item(at: visible.upperBound).creationDate {
-            header.subtitle = Self.range.string(from: a, to: max(a, b))
+            header.subtitleLabel.text = Self.range.string(from: a, to: max(a, b))
         }
     }
 
