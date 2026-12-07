@@ -229,6 +229,17 @@ impl Core {
         items: Vec<BatchItem>,
         daily_cap: Option<u32>,
     ) -> Result<BatchOutcome, CoreError> {
+        self.backup_batch_with(items, daily_cap, None).await
+    }
+
+    /// `backup_batch`, telling `progress` the bytes sent of the batch's total as its albums go (once
+    /// sending starts, then after each album): an app shows a long video's batch moving, not frozen.
+    pub async fn backup_batch_with(
+        &self,
+        items: Vec<BatchItem>,
+        daily_cap: Option<u32>,
+        progress: Option<Progress>,
+    ) -> Result<BatchOutcome, CoreError> {
         check_items(&items)?;
         let (worker, index, alive) = self.library()?;
         let telegram = self.telegram().await?;
@@ -264,6 +275,7 @@ impl Core {
             master,
             dir,
             uploading: self.uploading().clone(),
+            progress,
         };
         // on the core's runtime (the app's calls are not on one), stopped when the caller drops the call
         let task = self.handle().spawn(batch.run());
@@ -289,6 +301,25 @@ struct Batch {
     master: Option<Arc<MasterKey>>,
     dir: PathBuf,
     uploading: Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
+    progress: Option<Progress>,
+}
+
+/// Bytes sent so far and the batch's total, both sealed sizes.
+pub type Progress = Arc<dyn Fn(u64, u64) + Send + Sync>;
+
+impl Batch {
+    fn report(&self, journal: &Journal) {
+        let Some(progress) = &self.progress else {
+            return;
+        };
+        let (sent, total) = journal.docs.iter().fold((0u64, 0u64), |(s, t), d| {
+            (
+                s.saturating_add(if d.sent.is_some() { d.size } else { 0 }),
+                t.saturating_add(d.size),
+            )
+        });
+        progress(sent, total);
+    }
 }
 
 struct AbortOnDrop(tokio::task::AbortHandle);
@@ -399,13 +430,14 @@ impl Batch {
                 ));
             }
         }
+        self.report(&journal);
         for a in 0..journal.albums.len() {
             let mut tries = 0;
             while journal.unsent(a)? {
                 signed_in()?;
                 let _slot = scheduler.send_slot().await?;
                 match send_album(telegram, dir, &journal_path, &mut journal, a).await {
-                    Ok(()) => {}
+                    Ok(()) => self.report(&journal),
                     Err(CoreError::RateLimited { .. }) if tries < 5 => tries += 1,
                     Err(CoreError::Network(_)) if tries < 3 => {
                         tries += 1;

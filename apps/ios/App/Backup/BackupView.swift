@@ -12,7 +12,7 @@ struct BackupView: View {
         @Bindable var engine = engine
         NavigationStack {
             List {
-                Section { BackupProgress(engine: engine) }
+                Section { BackupProgressCard(engine: engine) }
                 Section {
                     HStack(spacing: 14) {
                         Image(systemName: icon).font(.system(size: 28, weight: .semibold)).foregroundStyle(tint)
@@ -173,7 +173,7 @@ private struct OfflineSection: View {
 
 /// D49: how much of this iPhone is backed up, and how the current run goes (speed and time left, measured here over
 /// the last few minutes). The operator during D42: the backup "gives 0 info about the status".
-private struct BackupProgress: View {
+private struct BackupProgressCard: View {
     let engine: BackupEngine
     @Environment(TimelineStore.self) private var timeline
     @State private var onPhone: Int?
@@ -198,8 +198,20 @@ private struct BackupProgress: View {
                 }
                 if engine.running, engine.total > 0 {
                     Text(runLine).font(.subheadline).foregroundStyle(.secondary).contentTransition(.numericText())
-                    // shortcut: foreground only until background sending (K8 Phase C, BGContinuedProcessingTask)
-                    Text("Keep the app open: the backup pauses when you leave it.").font(.footnote).foregroundStyle(.orange)
+                    if let b = engine.sendingBytes, b.total > 0 {
+                        // the batch on its way, byte by byte (a long video's batch moves, it does not freeze)
+                        ProgressView(value: Double(b.sent), total: Double(b.total)).tint(.accentColor)
+                        Text(sendingLine(b)).font(.footnote).foregroundStyle(.secondary).monospacedDigit()
+                    } else {
+                        Text("Getting the next photos ready (from iCloud when they are not on this iPhone)…")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    if engine.goesOnInBackground {
+                        Label("Goes on when you leave the app: iOS shows its progress.", systemImage: "checkmark.circle")
+                            .font(.footnote).foregroundStyle(.green)
+                    } else {
+                        Text("Keep the app open: the backup pauses when you leave it.").font(.footnote).foregroundStyle(.orange)
+                    }
                 }
             }
         }
@@ -223,6 +235,13 @@ private struct BackupProgress: View {
                 try? await Task.sleep(for: .seconds(5))
             }
         }
+    }
+
+    /// "Sending 120 MB of 450 MB · 2.1 MB/s"
+    private func sendingLine(_ b: (sent: UInt64, total: UInt64)) -> String {
+        let f: (UInt64) -> String = { ByteCountFormatter.string(fromByteCount: Int64(clamping: $0), countStyle: .file) }
+        let line = String(localized: "Sending \(f(b.sent)) of \(f(b.total))")
+        return engine.speed > 0 ? "\(line) · \(f(UInt64(engine.speed)))/s" : line
     }
 
     /// "12 of 5,646 this run · 14 a minute · about 6 h left", from the last five minutes.

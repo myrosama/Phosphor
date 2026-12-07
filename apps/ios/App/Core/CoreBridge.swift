@@ -106,9 +106,12 @@ enum CoreBridge {
     }
 
     /// Backs up 1 to 10 items in v2: the core seals, sends and creates them, and resumes its journal for the same items.
-    static func backupBatch(_ items: [BackupItem], dailyCap: UInt32?) async throws -> BackupOutcome {
+    /// `progress`: bytes sent of the batch's total, as its albums go (on the core's threads).
+    static func backupBatch(_ items: [BackupItem], dailyCap: UInt32?,
+                            progress: (@Sendable (UInt64, UInt64) -> Void)? = nil) async throws -> BackupOutcome {
         guard let core, sessionInCore else { throw CoreFailure(message: startError ?? "") }
-        do { return try await core.backupBatch(items: items, dailyCap: dailyCap) } catch { throw CoreFailure(message: message(error)) }
+        do { return try await core.backupBatch(items: items, dailyCap: dailyCap, progress: progress.map(BatchProgress.init)) }
+        catch { throw CoreFailure(message: message(error)) }
     }
 
     /// The months in the index (nil without a core session). Reads SQLite: off the main thread for big libraries.
@@ -201,4 +204,11 @@ private final class CoreLog: LogSink {
 final class KeychainSecrets: SecretStore {
     func get(name: String) -> Data? { Keychain.get("core." + name).flatMap { Data(base64Encoded: $0) } }
     func set(name: String, value: Data?) { Keychain.set(value?.base64EncodedString(), for: "core." + name) }
+}
+
+/// The core's batch progress, handed to a closure.
+private final class BatchProgress: BackupProgress {
+    let report: @Sendable (UInt64, UInt64) -> Void
+    init(_ report: @escaping @Sendable (UInt64, UInt64) -> Void) { self.report = report }
+    func sent(sentBytes: UInt64, totalBytes: UInt64) { report(sentBytes, totalBytes) }
 }

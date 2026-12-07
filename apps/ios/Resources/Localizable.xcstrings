@@ -13999,6 +13999,102 @@
           }
         }
       }
+    },
+    "Backing up photos" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Backing up photos"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Сохранение фото"
+          }
+        }
+      }
+    },
+    "Getting ready…" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Getting ready…"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Подготовка…"
+          }
+        }
+      }
+    },
+    "%@ · getting photos ready" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ · getting photos ready"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ · подготовка фото"
+          }
+        }
+      }
+    },
+    "Sending %@ of %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sending %@ of %@"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Отправлено %@ из %@"
+          }
+        }
+      }
+    },
+    "Getting the next photos ready (from iCloud when they are not on this iPhone)…" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Getting the next photos ready (from iCloud when they are not on this iPhone)…"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Подготовка следующих фото (из iCloud, если их нет на этом iPhone)…"
+          }
+        }
+      }
+    },
+    "Goes on when you leave the app: iOS shows its progress." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Goes on when you leave the app: iOS shows its progress."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Продолжится, когда вы выйдете из приложения: iOS покажет ход сохранения."
+          }
+        }
+      }
     }
   },
   "version" : "1.1"

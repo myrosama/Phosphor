@@ -159,8 +159,12 @@ final class PhotoGridController: UIViewController {
             switch engine.phase {
             case .scanning: header.setBackup(String(localized: "Looking for new photos…"), symbol: "magnifyingglass")
             case .uploading:
-                header.setBackup(String(localized: "Backing up \(engine.finished.formatted()) of \(engine.total.formatted())"),
-                                 symbol: "arrow.up.circle")
+                // what it is doing now: preparing the next photos (iCloud downloads), or sending, and how fast
+                let counts = String(localized: "Backing up \(engine.finished.formatted()) of \(engine.total.formatted())")
+                let text = engine.sendingBytes == nil ? String(localized: "\(counts) · getting photos ready")
+                    : engine.speed > 0 ? "\(counts) · \(ByteCountFormatter.string(fromByteCount: Int64(engine.speed), countStyle: .file))/s"
+                    : counts
+                header.setBackup(text, symbol: "arrow.up.circle")
             case .failed(let m): header.setBackup(m, symbol: "exclamationmark.icloud")
             case .idle, .done: header.setBackup(nil, symbol: "")
             }

@@ -93,6 +93,16 @@ final class BackupEngine {
     var duplicates = 0
     var failed = 0
     var current = ""
+    /// D49: the batch on its way, its bytes as the core reports them (nil while the next photos are being prepared).
+    var sendingBytes: (sent: UInt64, total: UInt64)?
+    /// Bytes a second over the last half minute of sending (0 until measured).
+    var speed: Double = 0
+    @ObservationIgnored private var speedSamples: [(at: Date, bytes: UInt64)] = []
+    @ObservationIgnored private var sentBefore: UInt64 = 0
+    /// A backup started here, kept going by iOS after the app leaves the screen (iOS 26), its progress on show.
+    @ObservationIgnored private var continued: BGContinuedProcessingTask? { didSet { goesOnInBackground = continued != nil } }
+    /// Whether this run goes on when the app leaves the screen (iOS took the continued task).
+    private(set) var goesOnInBackground = false
     /// Objekte, die (noch) nicht gesichert werden konnten – mit Grund.
     var problems: [String] = []
     var running: Bool { phase == .scanning || phase == .uploading }
@@ -132,6 +142,52 @@ final class BackupEngine {
             nonisolated(unsafe) let task = t
             MainActor.assumeIsolated { BackupEngine.shared.handleRefresh(task) }
         }
+    }
+
+    /// iOS 26: a backup the person started goes on after the app leaves the screen, with the system's progress.
+    nonisolated static let continuedID = "uz.daemonclient.photos.backup.continued"
+
+    /// Asked for when a run starts with the app on screen (only then does iOS take it).
+    private func requestContinued() {
+        guard continued == nil, UIApplication.shared.applicationState == .active else { return }
+        // registered with its own identifier just before it is asked for (Info.plist allows the `continued.*` family);
+        // submitting one with no handler registered is an assertion in BackgroundTasks, not an error
+        let id = "\(Self.continuedID).\(UUID().uuidString.prefix(8))"
+        let registered = BGTaskScheduler.shared.register(forTaskWithIdentifier: id, using: .main) { t in
+            nonisolated(unsafe) let task = t   // on .main, used only there
+            MainActor.assumeIsolated { BackupEngine.shared.adoptContinued(task) }
+        }
+        guard registered else { return PerfLog.mark("continued backup: not registered") }
+        let r = BGContinuedProcessingTaskRequest(identifier: id, title: String(localized: "Backing up photos"),
+                                                 subtitle: String(localized: "Getting ready…"))
+        r.strategy = .fail
+        do { try BGTaskScheduler.shared.submit(r) } catch { PerfLog.mark("continued backup not taken: \(error.localizedDescription)") }
+    }
+
+    private func adoptContinued(_ t: BGTask) {
+        guard let task = t as? BGContinuedProcessingTask, running else { return t.setTaskCompleted(success: false) }
+        continued = task
+        task.expirationHandler = { Task { @MainActor in
+            // iOS ends it (the person stopped it in the system's view, or it ran out): this run stops too
+            BackupEngine.shared.continued = nil
+            if UIApplication.shared.applicationState != .active { BackupEngine.shared.cancel() }
+        } }
+        updateContinued()
+    }
+
+    /// The system's progress view: photos done of the run, moving with the bytes of the batch on its way.
+    private func updateContinued() {
+        guard let task = continued else { return }
+        let share = sendingBytes.map { $0.total > 0 ? Double($0.sent) / Double($0.total) : 0 } ?? 0
+        task.progress.totalUnitCount = Int64(max(total, 1)) * 100
+        task.progress.completedUnitCount = Int64(finished) * 100 + Int64(share * 100)
+        task.updateTitle(String(localized: "Backing up photos"),
+                         subtitle: String(localized: "\(finished.formatted()) of \(total.formatted())"))
+    }
+
+    private func endContinued() {
+        continued?.setTaskCompleted(success: !Task.isCancelled)
+        continued = nil
     }
 
     /// Kurzer Auftrag (iOS gibt ~30 s): neue Fotos prüfen und an die Hintergrund-Übertragung übergeben – die läuft
@@ -195,9 +251,13 @@ final class BackupEngine {
         task = Task {
             // Weiterlaufen, wenn die App in den Hintergrund geht (iOS gibt dafür begrenzt Zeit; was nicht fertig wird,
             // gilt als nicht gesichert und kommt beim nächsten Lauf dran)
-            let bg = UIApplication.shared.beginBackgroundTask(withName: "backup") { BackupEngine.shared.cancel() }
+            let bg = UIApplication.shared.beginBackgroundTask(withName: "backup") {
+                // the short background time is over: stop, unless iOS keeps the backup going (continued task)
+                MainActor.assumeIsolated { if BackupEngine.shared.continued == nil { BackupEngine.shared.cancel() } }
+            }
             await run()
             while rerun, !Task.isCancelled { rerun = false; await run() }
+            endContinued()
             UIApplication.shared.endBackgroundTask(bg)
         }
     }
@@ -247,7 +307,8 @@ final class BackupEngine {
         let opts = PHFetchOptions()
         opts.includeHiddenAssets = true
         opts.includeAllBurstAssets = true
-        opts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
+        // newest first (operator, 2026-12-07): the photos just taken are safe first, an old video waits its turn
+        opts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
         if !fullLibrary, let cutoff = importCutoff { opts.predicate = NSPredicate(format: "creationDate >= %@", cutoff as NSDate) }
         let result = PHAsset.fetchAssets(with: opts)
         var todo: [PHAsset] = []
@@ -259,6 +320,7 @@ final class BackupEngine {
         background = inFlight.count
         await Self.sweepLeftovers()
         phase = .uploading
+        if total > 0 { requestContinued() }
 
         // Mehrere gleichzeitig: auf langen Strecken mit Paketverlust bringt eine einzelne Verbindung nur einen
         // Bruchteil der Leitung (siehe `parallelUploads`). Reihenfolge bleibt grob nach Aufnahmedatum.
@@ -323,37 +385,66 @@ final class BackupEngine {
     private struct V2Group { let lid: String; let name: String; let hidden: Bool; var items: [BackupItem]; var files: [URL] }
 
     /// v2 (K5b): photos in batches of at most 10 items, sealed and sent by the core.
+    /// A batch's size at most (originals): a long video goes alone, photos ten at a time.
+    private static let batchBytes = 150 << 20
+    private static let batchItems: Int = {
+        #if DEBUG
+        // Simulator checks: small batches, so preparing-while-sending runs with a handful of photos
+        if let n = ProcessInfo.processInfo.environment["FOTOS_TEST_BATCH_ITEMS"].flatMap(Int.init), n > 0 { return min(n, 10) }
+        #endif
+        return 10
+    }()
+
+    /// v2 (K5b): photos in batches of at most 10 items and ~150 MB, sealed and sent by the core. The next batch is
+    /// prepared (iCloud downloads, previews) while the one before is sent.
     private func runV2(_ list: [PHAsset]) async {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("backup-v2", isDirectory: true)
         // copies of originals a stopped run left behind (one run at a time: nothing here is in use)
         try? FileManager.default.removeItem(at: dir)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         var groups: [V2Group] = []
-        var count = 0
+        var count = 0, bytes = 0
         var filling = Date()   // when this batch began: its iCloud downloads and pictures (D42's measurements)
+        var sending: Task<Bool, Never>?   // the batch before, on its way while this one is prepared
         _ = Connectivity.shared   // its Wi-Fi monitor reports while the first batch is prepared (`sendV2` asks it)
+        /// The batch so far goes once the one before has gone; false: stop (no Wi-Fi, the daily limit, cancelled).
+        func flush() async -> Bool {
+            if let previous = sending {
+                sending = nil
+                guard await withTaskCancellationHandler(operation: { await previous.value }, onCancel: { previous.cancel() }) else { return false }
+            }
+            guard !groups.isEmpty, !Task.isCancelled else { return !Task.isCancelled }
+            let batch = groups, preparing = Date().timeIntervalSince(filling)
+            groups = []; count = 0; bytes = 0; filling = Date()
+            sending = Task { await self.sendV2(batch, preparing: preparing) }
+            return true
+        }
         for a in list {
             if Task.isCancelled || paused { break }
             let name = PHAssetResource.assetResources(for: a).first?.originalFilename ?? ""
             current = name
             do {
                 let group = try await prepareV2(a, name: name, in: dir)
-                if count + group.items.count > 10 {
-                    let go = await sendV2(groups, preparing: Date().timeIntervalSince(filling))
-                    groups = []; count = 0; filling = Date()
-                    if !go {
+                let size = group.files.reduce(0) { $0 + ((try? FileManager.default.attributesOfItem(atPath: $1.path)[.size] as? Int) ?? 0) }
+                if !groups.isEmpty, count + group.items.count > Self.batchItems || bytes + size > Self.batchBytes {
+                    guard await flush() else {
                         for f in group.files { try? FileManager.default.removeItem(at: f) }
                         break
                     }
                 }
-                groups.append(group); count += group.items.count
+                groups.append(group); count += group.items.count; bytes += size
             } catch {
                 failed += 1; finished += 1
                 problems.append("\(name): \(error.localizedDescription)")
             }
         }
-        if !groups.isEmpty { _ = await sendV2(groups, preparing: Date().timeIntervalSince(filling)) }
+        if !Task.isCancelled, !paused { _ = await flush() }
+        if let last = sending {
+            if Task.isCancelled || paused { last.cancel() }
+            _ = await last.value
+        }
         for g in groups { for f in g.files { try? FileManager.default.removeItem(at: f) } }
+        sendingBytes = nil
     }
 
     /// The original (and a Live Photo's video) written to files, with the pictures and metadata the core needs.
@@ -432,8 +523,15 @@ final class BackupEngine {
         let sending = Date()
         var outcome: BackupOutcome?
         var lastError = ""
+        sendingBytes = (0, UInt64(bytes)); sentBefore = 0
+        defer { sendingBytes = nil; updateContinued() }
         for attempt in 0..<3 where !Task.isCancelled {
-            do { outcome = try await CoreBridge.backupBatch(items, dailyCap: dailyCap); break } catch {
+            do {
+                outcome = try await CoreBridge.backupBatch(items, dailyCap: dailyCap) { sent, total in
+                    Task { @MainActor in BackupEngine.shared.batchProgress(sent: sent, total: total) }
+                }
+                break
+            } catch {
                 lastError = error.localizedDescription
                 try? await Task.sleep(for: .seconds(2 << attempt))
             }
@@ -441,7 +539,8 @@ final class BackupEngine {
         let mb = Double(bytes) / 1_048_576, secs = Date().timeIntervalSince(sending)
         PerfLog.mark(String(format: "v2 batch: %d items, %.1f MB; preparing %.0f s, sending %.0f s (%.1f MB/s); new %d, already there %d, failed %d%@",
                             items.count, mb, preparing, secs, mb / max(secs, 0.1), outcome?.created.count ?? 0,
-                            outcome?.duplicates.count ?? 0, outcome?.failed.count ?? groups.count, outcome == nil ? " (batch error)" : ""))
+                            outcome?.duplicates.count ?? 0, outcome?.failed.count ?? (Task.isCancelled ? 0 : groups.count),
+                            outcome != nil ? "" : Task.isCancelled ? " (interrupted: sent again next run)" : " (batch error)"))
         guard let outcome else {
             if Task.isCancelled { return false }
             failed += groups.count; finished += groups.count
@@ -465,7 +564,20 @@ final class BackupEngine {
         } }
         finished += groups.count
         saveState()
+        updateContinued()
         return true
+    }
+
+    /// The core's report for the batch on its way: bytes sent, the speed over the last half minute, the system view.
+    func batchProgress(sent: UInt64, total: UInt64) {
+        guard sendingBytes != nil else { return }
+        sendingBytes = (sent, total)
+        let now = Date()
+        speedSamples = (speedSamples + [(now, sentBefore + sent)]).filter { now.timeIntervalSince($0.at) < 30 }
+        if let first = speedSamples.first, let last = speedSamples.last, last.at.timeIntervalSince(first.at) > 2, last.bytes > first.bytes {
+            speed = Double(last.bytes - first.bytes) / last.at.timeIntervalSince(first.at)
+        }
+        updateContinued()
     }
 
     /// Ein Objekt des Laufs sichern und zählen. true = Lauf anhalten (pausiert/abgebrochen).

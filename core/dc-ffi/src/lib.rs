@@ -112,6 +112,12 @@ pub trait LogSink: Send + Sync {
 
 /// Where the core keeps an opened master key between launches: the app's
 /// Keychain, this device only (K4). `None` erases.
+/// A batch's progress, for the app's backup status (D49): bytes sent of the batch's total, both sealed sizes.
+#[uniffi::export(with_foreign)]
+pub trait BackupProgress: Send + Sync {
+    fn sent(&self, sent_bytes: u64, total_bytes: u64);
+}
+
 #[uniffi::export(with_foreign)]
 pub trait SecretStore: Send + Sync {
     fn get(&self, name: String) -> Option<Vec<u8>>;
@@ -301,6 +307,7 @@ impl Core {
         &self,
         items: Vec<BackupItem>,
         daily_cap: Option<u32>,
+        progress: Option<Arc<dyn BackupProgress>>,
     ) -> Result<BackupOutcome, CoreError> {
         let mut batch = Vec::with_capacity(items.len());
         for i in items {
@@ -334,7 +341,13 @@ impl Core {
                 micro: i.micro,
             });
         }
-        let outcome = self.inner.backup_batch(batch, daily_cap).await?;
+        let progress = progress.map(|p| -> dc_core::batch::Progress {
+            Arc::new(move |sent, total| p.sent(sent, total))
+        });
+        let outcome = self
+            .inner
+            .backup_batch_with(batch, daily_cap, progress)
+            .await?;
         let list = |v: Vec<(usize, String)>| {
             v.into_iter()
                 .map(|(index, value)| BackupResult {

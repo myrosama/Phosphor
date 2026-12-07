@@ -479,3 +479,43 @@ fn block_on<F: std::future::Future>(f: F) -> F::Output {
         std::thread::park();
     }
 }
+
+/// The app's backup status (D49) follows a batch's bytes: reports never go back, the total never changes, and the
+/// last one is the whole batch (a long video's batch shows moving, not frozen).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_reports_its_bytes_as_its_albums_go() {
+    let mut rng = Rng::new(11);
+    let fake = Fake::start(
+        11,
+        Faults {
+            encrypted: true,
+            ..Faults::default()
+        },
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let core = started(dir.path(), &fake).await;
+    let items: Vec<BatchItem> = (0..6)
+        .map(|n| item(dir.path(), &mut rng, n, n == 0).0)
+        .collect();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(u64, u64)>::new()));
+    let sink = seen.clone();
+    let progress: dc_core::batch::Progress =
+        std::sync::Arc::new(move |sent, total| sink.lock().unwrap().push((sent, total)));
+    let outcome = core
+        .backup_batch_with(items, None, Some(progress))
+        .await
+        .unwrap();
+    assert_eq!(outcome.created.len(), 6);
+    let seen = seen.lock().unwrap().clone();
+    assert!(seen.len() >= 2, "a start and at least one album: {seen:?}");
+    let total = seen[0].1;
+    assert!(total > 0);
+    assert!(seen.iter().all(|&(_, t)| t == total), "one total: {seen:?}");
+    assert!(
+        seen.windows(2).all(|w| w[0].0 <= w[1].0),
+        "never back: {seen:?}"
+    );
+    assert_eq!(seen[0].0, 0, "nothing sent at the start");
+    assert_eq!(seen.last().unwrap().0, total, "all of it at the end");
+}
