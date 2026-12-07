@@ -171,13 +171,18 @@ final class CoreMediaLibrary: MediaLibrary {
     /// D44: zooming in fetches the original at once; a moment on the photo fetches it on Wi-Fi, on mobile data only
     /// with the setting on. Originals stay in memory (the last few), never on disk.
     private func original(_ id: String, zoomed: Bool, handler: @escaping @MainActor (CGImage, Bool) -> Void) -> any MediaRequest {
-        guard zoomed || Connectivity.shared.onWiFi || UserDefaults.standard.bool(forKey: Self.originalsOnMobileData) else {
-            return Request(task: nil)
-        }
+        let allowed = zoomed || Connectivity.shared.onWiFi || UserDefaults.standard.bool(forKey: Self.originalsOnMobileData)
+        #if DEBUG
+        PerfLog.mark("D44 original: \(allowed ? "fetched" : "declined"), zoomed \(zoomed), Wi-Fi \(Connectivity.shared.onWiFi)")
+        #endif
+        guard allowed else { return Request(task: nil) }
         let task = Task { @MainActor in
             await Task.yield()
             let img = id.hasPrefix(LocalPending.prefix) ? await ImageCache.shared.load(id, .original) : await OriginalImages.shared.load(id)
             guard !Task.isCancelled, let cg = img?.cgImage else { return }
+            #if DEBUG
+            PerfLog.mark("D44 original arrived: \(cg.width)×\(cg.height)")
+            #endif
             handler(cg, true)
         }
         return Request(task: task)

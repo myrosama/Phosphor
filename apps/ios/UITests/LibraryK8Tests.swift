@@ -115,7 +115,8 @@ final class LibraryK8Tests: XCTestCase {
     func testViewerActions() throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
         let app = XCUIApplication()
-        app.launchArguments = ["-AppleLanguages", "(en)"]
+        // D44's original after a moment on the photo: the Simulator reports no Wi-Fi, so allow mobile data (this launch only)
+        app.launchArguments = ["-AppleLanguages", "(en)", "-viewer.originalsOnMobileData", "YES"]
         app.launch()
         XCTAssert(app.staticTexts["Library"].waitForExistence(timeout: 30))
         sleep(3)
