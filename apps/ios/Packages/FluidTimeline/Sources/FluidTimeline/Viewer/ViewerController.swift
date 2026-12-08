@@ -274,7 +274,10 @@ public final class ViewerController: UIViewController {
         pager.contentSize = CGSize(width: stride * CGFloat(library.count), height: bounds.height)
         // never under the finger or mid-glide: setting it there stopped the pager halfway between two photos (C1)
         if !pager.isDragging, !pager.isDecelerating { pager.contentOffset.x = stride * CGFloat(currentIndex) }
-        for (index, page) in pages { layout(page, at: index) }
+        for (index, page) in pages {
+            layout(page, at: index)
+            page.setCardArea(cardArea, animated: false)
+        }
         infoPanel.bounds.size = CGSize(width: bounds.width, height: bounds.height * 0.55)
         if state == .open { updatePages() }
         applyInfo()
@@ -626,6 +629,7 @@ public final class ViewerController: UIViewController {
             self.setNeedsStatusBarAppearanceUpdate()
             self.setNeedsUpdateOfHomeIndicatorAutoHidden()
         }
+        for (_, page) in pages { page.setCardArea(cardArea, animated: true) }
     }
 
     @objc private func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
@@ -690,7 +694,19 @@ public final class ViewerController: UIViewController {
     }
 
     /// Where an item rests on screen: photos and videos alike fill it.
-    private func fit(_ item: MediaItem) -> CGRect { MotionMath.aspectFit(item.aspectRatio, in: view.bounds) }
+    /// Where a photo rests: a screen-shaped one is a card between the bars while they show (R17).
+    private func fit(_ item: MediaItem) -> CGRect {
+        let bounds = view.bounds
+        let screenShaped = bounds.height > 0 && abs(item.aspectRatio / (bounds.width / bounds.height) - 1) < 0.03
+        return MotionMath.aspectFit(item.aspectRatio, in: screenShaped ? cardArea ?? bounds : bounds)
+    }
+
+    /// The area between the top bar and the filmstrip while the bars show; nil without them.
+    private var cardArea: CGRect? {
+        guard chromeVisible, topBar.frame.maxY > 0, filmstrip.frame.minY > topBar.frame.maxY + 100 else { return nil }
+        let top = topBar.frame.maxY + 10, bottom = filmstrip.frame.minY - 10
+        return CGRect(x: 0, y: top, width: view.bounds.width, height: bottom - top)
+    }
 
     private func layout(_ page: PageView, at index: Int) {
         page.frame = CGRect(x: CGFloat(index) * (view.bounds.width + Self.pageGap), y: 0,
@@ -714,6 +730,7 @@ public final class ViewerController: UIViewController {
             page.configure(index: index, item: library.item(at: index),
                            placeholder: index == currentIndex ? hero.image?.cgImage ?? placeholder(index) : placeholder(index),
                            library: library, maxPixels: fullPixels)
+            page.setCardArea(cardArea, animated: false)
             page.infoProgress = CGFloat(info.value)
             pager.addSubview(page)
             pages[index] = page

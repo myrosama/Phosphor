@@ -45,6 +45,8 @@ final class PageView: UIView {
         scrollView.clipsToBounds = false
         addSubview(scrollView)
         imageView.contentMode = .scaleToFill
+        imageView.clipsToBounds = true
+        imageView.layer.cornerCurve = .continuous
         imageView.isAccessibilityElement = true
         imageView.accessibilityTraits = .image
         scrollView.addSubview(imageView)
@@ -68,6 +70,7 @@ final class PageView: UIView {
         playButton.isHidden = !item.isVideo
         scrollView.zoomScale = 1
         if let placeholder { show(placeholder) }
+        defer { imageView.layer.cornerRadius = cardCornerRadius }
         request?.cancel()
         detailRequest?.cancel()
         detailRequest = nil
@@ -148,7 +151,36 @@ final class PageView: UIView {
 
     // MARK: Geometry
 
-    var fitRect: CGRect { MotionMath.aspectFit(aspect, in: bounds) }
+    var fitRect: CGRect { MotionMath.aspectFit(aspect, in: cardArea.flatMap { isScreenShaped ? $0 : nil } ?? bounds) }
+
+    /// R17, as Photos: while the bars show, a photo or video the shape of the screen (a screenshot, a screen
+    /// recording) is a card with rounded corners between them; without the bars it fills the screen edge to edge.
+    /// The area between the bars, or nil.
+    private(set) var cardArea: CGRect?
+    /// Within 3 % of the screen's own shape.
+    var isScreenShaped: Bool {
+        guard bounds.height > 0, aspect > 0 else { return false }
+        return abs(aspect / (bounds.width / bounds.height) - 1) < 0.03
+    }
+
+    func setCardArea(_ area: CGRect?, animated: Bool) {
+        guard area != cardArea else { return }
+        cardArea = area
+        guard isScreenShaped, !isZoomed else { return }
+        let apply = {
+            self.setNeedsLayout()
+            self.layoutIfNeeded()
+            self.imageView.layer.cornerRadius = self.cardCornerRadius
+        }
+        if animated { UIView.animate(withDuration: 0.4, delay: 0, usingSpringWithDamping: 1, initialSpringVelocity: 0, animations: apply) }
+        else { apply() }
+    }
+
+    /// The screen's own corner, scaled with the card; none at full screen (the display's corners do it there).
+    private var cardCornerRadius: CGFloat {
+        guard isScreenShaped, cardArea != nil, bounds.width > 0 else { return 0 }
+        return 55 * fitRect.width / bounds.width
+    }
     var isZoomed: Bool { scrollView.zoomScale > scrollView.minimumZoomScale + 0.01 }
 
     /// Where the photo is right now, in this view's coordinates.

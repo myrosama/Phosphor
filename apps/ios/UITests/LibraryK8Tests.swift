@@ -272,6 +272,30 @@ final class LibraryK8Tests: XCTestCase {
         sleep(2)
     }
 
+    /// R17: a screenshot is a card between the bars; a tap fills the screen with it, another brings the card back.
+    /// Needs a screenshot as the newest photo (the check adds one with `simctl addmedia`).
+    func testScreenShapedCard() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(en)"]
+        app.launch()
+        XCTAssert(app.staticTexts["Library"].waitForExistence(timeout: 30))
+        sleep(4)
+        app.buttons["Library"].tap(); sleep(2)   // the newest end
+        let tiles = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'Photo,'"))
+        XCTAssert(tiles.firstMatch.waitForExistence(timeout: 10), app.debugDescription)
+        // the newest tile: the last one, lowest and rightmost (the grid keeps it above the tab bar)
+        let f = try XCTUnwrap(tiles.allElementsBoundByIndex.map { $0.frame }.filter { !$0.isEmpty }
+            .max { ($0.minY, $0.minX) < ($1.minY, $1.minX) })
+        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: f.midX, dy: f.midY)).tap()
+        sleep(2); shot("card-with-bars")
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        usleep(150_000); shot("card-growing")
+        sleep(1); shot("card-full-screen")
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
+        sleep(1); shot("card-back")
+    }
+
     private func shot(_ name: String) {
         let a = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         a.name = name
