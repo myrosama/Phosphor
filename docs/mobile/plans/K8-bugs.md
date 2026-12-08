@@ -322,3 +322,39 @@ parts ran through; the viewer and the video-and-Live-Photo parts stopped at a st
    player, learn from the official photos app"*.
 8. **R6:** waits for the operator's description.
 
+### Later on 2026-12-08
+
+**Committed:**
+- `edb3904` loading (B2–B5)
+- `344646c` the year level (D1), landscape (C3), filmstrip ticks (W13)
+- `1471009` backup and logging (E2 part 1, B6, D3)
+- `879bbd7` consent per account (E2)
+- `0ba0c93` screen-shaped cards (R17)
+- `30bb9ab` larger marks (W14)
+- `00ecbab` the place kept across launches (R11)
+- `f93b7f7` the log's level labels
+
+All installed on the operator's phone.
+
+**The backup is still off on the phone** (the log at 16:03 says so). The operator is asked to switch it on; the
+consent fix means no prompt comes back.
+
+**New evidence, 16:03:** freezes of 0.25–1.1 s in the first 50 s, with none of the timed steps slow. The log's
+label could not say which level they were at (it showed the old app's column setting). It now does, so the next
+session ties them to a level. The first suspect is the new 33-column level: about 2,300 tiles on screen, each
+asking for its picture.
+
+**Waiting for the operator:**
+- W12: do the two long films play in Apple Photos?
+- W15: what closed the viewer in landscape?
+- R6: what looks like a video on a Live Photo?
+- R15: fade the HDR in over about a second?
+- The video player: a recording of what to copy from Photos.
+
+**Next:**
+1. The freezes, by level, once the next session's log is in.
+2. B1: the freezes after a batch, once the backup runs.
+3. E1: the backup status redesign.
+4. R10: the info panel and map.
+5. R16: share.
+
