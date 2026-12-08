@@ -91,10 +91,13 @@ struct RootView: View {
 
 extension RootView {
     /// Für das Leistungsprotokoll: wo man gerade ist.
+    /// The tab for the performance log; the library's grid names its own level and the viewer (`PhotoGridController`).
     private var perfScreen: String {
-        if app.viewer != nil { return "Einzelansicht" }
-        if app.tab == .collections { return "Sammlungen" }
-        return app.scale == .all ? "Mediathek \(app.columns) Spalten" : "Mediathek \(app.scale.rawValue)"
+        switch app.tab {
+        case .collections: "Sammlungen"
+        case .search: "Suche"
+        case .library: "Mediathek"
+        }
     }
 }
 

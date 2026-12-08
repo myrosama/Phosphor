@@ -122,6 +122,7 @@ final class PhotoGridController: UIViewController {
     // MARK: The place (R11): the level and the photo at the centre, kept across launches as in Photos
 
     private static let placeKey = "library.place"
+    private var loggedLevel = -1
     /// A saved photo still to come back to (its month may load a moment after launch); the first scroll forgets it.
     private var restoreID: String?
     private var restoreUntil = Date.distantPast
@@ -268,6 +269,11 @@ final class PhotoGridController: UIViewController {
 extension PhotoGridController: TimelineViewDelegate {
     func timelineViewDidUpdate(_ view: FluidTimeline.TimelineView) {
         if restoreID != nil, view.edgeEffectScrollView.isDragging { restoreID = nil }   // the person scrolls: no jump back
+        // the performance log says which level a hang happened at (it said the old app's column setting)
+        if header != nil, viewer == nil, view.engine.level != loggedLevel, view.engine.levels.indices.contains(view.engine.level) {
+            loggedLevel = view.engine.level
+            PerfLog.setScreen("Mediathek \(view.engine.levels[loggedLevel].columns) Spalten")
+        }
         updateHeader()
     }
 
@@ -326,6 +332,7 @@ extension PhotoGridController: TimelineViewDelegate {
         viewer.modalPresentationStyle = .overFullScreen
         viewer.modalPresentationCapturesStatusBarAppearance = true
         self.viewer = viewer
+        if header != nil { PerfLog.setScreen("Einzelansicht"); loggedLevel = -1 }
         present(viewer, animated: false) { viewer.open() }
         Orientation.set(.allButUpsideDown)   // the viewer turns, the grid stays upright (`Orientation`)
     }
@@ -418,6 +425,7 @@ extension PhotoGridController: ViewerControllerDelegate {
     }
 
     func viewerDidClose(_ viewer: ViewerController) {
+        if self.viewer === viewer { self.viewer = nil }
         timelineView.setHiddenItem(nil)
         viewer.presentingViewController?.dismiss(animated: false)   // the viewer and whatever it shows
         Orientation.set(.portrait)
