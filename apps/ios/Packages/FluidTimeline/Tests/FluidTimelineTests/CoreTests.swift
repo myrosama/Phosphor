@@ -101,7 +101,9 @@ import Testing
 @Suite struct ZoomEngineTests {
     static let size = CGSize(width: 440, height: 956)
 
-    func engine(count: Int = 2000, level: Int = 2) -> ZoomEngine {
+    /// 20,000 photos: at 33 columns 2,000 fit on the screen whole, and a grid that cannot scroll cannot keep the photo
+    /// under the fingers.
+    func engine(count: Int = 20_000, level: Int = 3) -> ZoomEngine {
         var e = ZoomEngine()
         e.configure(levels: GridLevel.standard(forWidth: Self.size.width), viewport: Self.size, itemCount: count, level: level)
         e.topInset = 110
@@ -126,16 +128,16 @@ import Testing
             #expect(e.level == 1, "scale \(scale), velocity \(velocity) settled on level \(e.level)")
         }
         // and back: a fast pinch in from 3 columns stops at 5, not in the overview
-        var e = engine(level: 2)
+        var e = engine(level: 3)
         e.begin(at: focus)
         e.update(scale: 0.9, focus: focus)
         e.release(velocity: -30)
-        #expect(e.level == 1)
+        #expect(e.level == 2)
     }
 
     /// The photo under the fingers stays under the fingers at every scale.
     @Test(arguments: focuses) func anchorNeverLeavesTheFinger(focus: CGPoint) throws {
-        for level in 0...3 {
+        for level in 0...4 {
             var e = engine(level: level)
             let anchor = try #require(e.item(at: focus))
             e.begin(at: focus)
@@ -145,7 +147,7 @@ import Testing
                     let column = p.layout.column(of: anchor), row = p.layout.row(of: anchor)
                     let cell = CGRect(x: p.origin.x + CGFloat(column) * p.pitch, y: p.origin.y + CGFloat(row) * p.pitch,
                                       width: p.pitch, height: p.pitch)
-                    #expect(cell.insetBy(dx: -0.01, dy: -0.01).contains(focus))
+                    #expect(cell.insetBy(dx: -0.01, dy: -0.01).contains(focus), "from level \(level), placement level \(p.level), scale step \(i)")
                 }
             }
         }
@@ -288,12 +290,13 @@ import Testing
         #expect(e.currentPitch == e.pitches[0])
     }
 
+    /// From 3 columns a short, deliberate pinch in settles on 5.
     @Test func shortDeliberatePinchMovesOneLevel() {
-        var e = engine(level: 2)
+        var e = engine(level: 3)
         e.begin(at: CGPoint(x: 220, y: 500))
         e.update(scale: 0.78, focus: CGPoint(x: 220, y: 500))
         e.release(velocity: -0.4)
-        #expect(e.level == 1)
+        #expect(e.level == 2)
     }
 
     @Test func startOfLibraryHasNoHoles() {

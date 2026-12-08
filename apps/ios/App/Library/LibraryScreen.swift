@@ -207,10 +207,15 @@ final class PhotoGridController: UIViewController {
     private func updateHeader() {
         guard let header, !app.selecting else { return }
         let visible = timelineView.visibleItems
-        let key = timelineView.isAtEnd ? "end-\(library.count)" : visible.map { "\($0)" } ?? ""
+        // the overview levels (years, months) carry their own labels: no dates under the title, as in Photos
+        let overview = timelineView.engine.levels.indices.contains(timelineView.engine.level)
+            && timelineView.engine.levels[timelineView.engine.level].isOverview
+        let key = overview ? "overview" : timelineView.isAtEnd ? "end-\(library.count)" : visible.map { "\($0)" } ?? ""
         guard key != subtitleKey else { return }
         subtitleKey = key
-        if timelineView.isAtEnd || visible == nil {
+        if overview {
+            header.subtitleLabel.text = nil
+        } else if timelineView.isAtEnd || visible == nil {
             header.subtitleLabel.text = String(localized: "\(library.count.formatted()) Items")
         } else if let visible, let a = library.item(at: visible.lowerBound).creationDate,
                   let b = library.item(at: visible.upperBound).creationDate {
@@ -283,6 +288,7 @@ extension PhotoGridController: TimelineViewDelegate {
         viewer.modalPresentationCapturesStatusBarAppearance = true
         self.viewer = viewer
         present(viewer, animated: false) { viewer.open() }
+        Orientation.set(.allButUpsideDown)   // the viewer turns, the grid stays upright (`Orientation`)
     }
 }
 
@@ -369,10 +375,12 @@ extension PhotoGridController: ViewerControllerDelegate {
         self.viewer = nil
         timelineView.setHiddenItem(nil)
         viewer.presentingViewController?.dismiss(animated: false)   // the viewer and whatever it shows
+        Orientation.set(.portrait)
     }
 
     func viewerDidClose(_ viewer: ViewerController) {
         timelineView.setHiddenItem(nil)
         viewer.presentingViewController?.dismiss(animated: false)   // the viewer and whatever it shows
+        Orientation.set(.portrait)
     }
 }

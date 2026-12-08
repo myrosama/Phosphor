@@ -21,9 +21,15 @@ final class MonthLabelsView: UIView {
     var sections: [MonthSection] = [] {
         didSet {
             for key in labels.keys { remove(key) }
+            years = sections.enumerated().filter { i, s in
+                i == 0 || Calendar.current.component(.year, from: sections[i - 1].date) != Calendar.current.component(.year, from: s.date)
+            }.map(\.element)
             setNeedsLayout()
         }
     }
+    /// The first month of each year: the year level's labels.
+    private var years: [MonthSection] = []
+    private var showingYears = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -33,13 +39,19 @@ final class MonthLabelsView: UIView {
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
-    func update(placement: ZoomEngine.Placement?, opacity: CGFloat, top: CGFloat) {
+    /// `years`: label by year (Photos' densest level), else by month.
+    func update(placement: ZoomEngine.Placement?, years: Bool, opacity: CGFloat, top: CGFloat) {
         guard let placement, opacity > 0.01, !sections.isEmpty else {
             isHidden = true
             return
         }
         isHidden = false
         alpha = opacity
+        if years != showingYears {
+            for key in labels.keys { remove(key) }
+            showingYears = years
+        }
+        let sections = years ? self.years : self.sections
 
         // Months that begin in a row the overview hides have nothing to point at.
         let layout = placement.layout
@@ -73,8 +85,9 @@ final class MonthLabelsView: UIView {
     private func label(for index: Int) -> PillLabel {
         if let label = labels[index] { return label }
         let label = pool.popLast() ?? PillLabel()
-        let date = sections[index].date
-        label.set(month: formatter.string(from: date), year: yearFormatter.string(from: date))
+        let date = (showingYears ? years : sections)[index].date
+        if showingYears { label.set(month: yearFormatter.string(from: date), year: "") }
+        else { label.set(month: formatter.string(from: date), year: yearFormatter.string(from: date)) }
         labels[index] = label
         addSubview(label)
         return label
@@ -117,7 +130,9 @@ private final class PillLabel: UIView {
     func set(month: String, year: String) {
         let font = UIFont.systemFont(ofSize: 16, weight: .semibold)
         let text = NSMutableAttributedString(string: month, attributes: [.font: font, .foregroundColor: UIColor.white])
-        text.append(NSAttributedString(string: " \(year)", attributes: [.font: font, .foregroundColor: UIColor(white: 1, alpha: 0.5)]))
+        if !year.isEmpty {
+            text.append(NSAttributedString(string: " \(year)", attributes: [.font: font, .foregroundColor: UIColor(white: 1, alpha: 0.5)]))
+        }
         label.attributedText = text
         label.sizeToFit()
         label.frame = CGRect(x: 8, y: 0, width: label.bounds.width, height: Self.height)

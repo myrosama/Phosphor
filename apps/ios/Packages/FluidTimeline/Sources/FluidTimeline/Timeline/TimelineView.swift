@@ -47,8 +47,8 @@ public final class TimelineView: UIView {
         didSet { needsConfiguration = true; setNeedsLayout() }
     }
 
-    /// The level shown first.
-    public var initialLevel = 2
+    /// The level shown first, counted from the sparsest: 1 is the one before it (3 columns on a phone, as in Photos).
+    public var initialLevelFromEnd = 1
 
     public private(set) var engine = ZoomEngine()
 
@@ -213,7 +213,7 @@ public final class TimelineView: UIView {
         let oldColumns = engine.levels.isEmpty ? nil : engine.levels[engine.level].columns
 
         let levels = levelsProvider(bounds.width)
-        var level = min(initialLevel, levels.count - 1)
+        var level = max(levels.count - 1 - initialLevelFromEnd, 0)
         if hasPositioned, let oldColumns {
             level = levels.indices.min { abs(levels[$0].columns - oldColumns) < abs(levels[$1].columns - oldColumns) } ?? level
         }
@@ -289,9 +289,12 @@ public final class TimelineView: UIView {
             anchorID = library.item(at: index).id
         }
 
-        let overview = placements.first.flatMap { $0.level == 0 && engine.levels[0].isOverview ? $0 : nil }
-        monthLabels.update(placement: overview, opacity: 1 - MotionMath.smoothstep(engine.zoomScale, from: 1.35, to: 1.95),
-                           top: contentInsets.top + 6)
+        // the overview on screen (years or months), its labels fading as the grid zooms in from it
+        let overviews = placements.filter { engine.levels[$0.level].isOverview }
+        let overview = overviews.last(where: { $0.opacity >= 0.5 }) ?? overviews.first
+        let fromOverview = overview.map { engine.currentPitch / engine.pitches[$0.level] } ?? 1
+        monthLabels.update(placement: overview, years: overview.map { engine.levels[$0.level].showsYears } ?? false,
+                           opacity: 1 - MotionMath.smoothstep(fromOverview, from: 1.35, to: 1.95), top: contentInsets.top + 6)
         CATransaction.commit()
         delegate?.timelineViewDidUpdate(self)
     }

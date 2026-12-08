@@ -13,6 +13,7 @@ final class FilmstripView: UIView, UIScrollViewDelegate {
     var aspectOfItem: ((Int) -> CGFloat)?
     var loadThumbnail: ((Int, @escaping @MainActor (CGImage) -> Void) -> any MediaRequest)?
     var cachedThumbnail: ((Int) -> CGImage?)?
+    private let tick = UISelectionFeedbackGenerator()
 
     static let height: CGFloat = 31
     private static let sliver: CGFloat = 20
@@ -201,6 +202,7 @@ final class FilmstripView: UIView, UIScrollViewDelegate {
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         isScrubbing = true
+        tick.prepare()
         setExpanded(false)
     }
 
@@ -210,7 +212,9 @@ final class FilmstripView: UIView, UIScrollViewDelegate {
         position = MotionMath.clamp(scrollView.contentOffset.x / Self.stride, 0...CGFloat(max(count - 1, 0)))
         render()
         let current = Int(position.rounded())
-        if current != previous { onScrub?(current) }
+        guard current != previous else { return }
+        tick.selectionChanged()   // a tick per photo, as the old app's strip (W13)
+        onScrub?(current)
     }
 
     func scrollViewWillEndDragging(_ scrollView: UIScrollView, withVelocity velocity: CGPoint,

@@ -232,6 +232,46 @@ final class LibraryK8Tests: XCTestCase {
         }
     }
 
+    /// C3: the viewer turns to landscape and stays open there (the operator was "kicked out to portrait after a moment").
+    func testRotationKeepsViewerOpen() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(en)"]
+        app.launch()
+        XCTAssert(app.staticTexts["Library"].waitForExistence(timeout: 30))
+        sleep(4)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3)).tap()
+        sleep(2)
+        XCTAssert(app.buttons["Back"].exists, "the viewer opened")
+        XCUIDevice.shared.orientation = .landscapeLeft
+        for t in [1, 3, 6] {
+            sleep(t == 1 ? 1 : (t == 3 ? 2 : 3))
+            shot("rot-landscape-\(t)s")
+            XCTAssert(app.buttons["Back"].exists, "still open in landscape after \(t) s")
+        }
+        app.swipeLeft(); sleep(2); shot("rot-landscape-next")
+        XCTAssert(app.buttons["Back"].exists, "still open after a swipe in landscape")
+        XCUIDevice.shared.orientation = .portrait
+        sleep(2); shot("rot-portrait-again")
+        XCTAssert(app.buttons["Back"].exists, "still open back in portrait")
+        app.buttons["Back"].tap(); sleep(2)
+
+        // a video, turned while it plays (the operator's case: a video page in landscape, then the grid)
+        app.buttons["Collections"].tap(); sleep(2)
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Videos'")).firstMatch.tap(); sleep(3)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.17, dy: 0.25)).tap()
+        sleep(3)
+        XCTAssert(app.buttons["Back"].exists, "the video opened")
+        XCUIDevice.shared.orientation = .landscapeRight
+        for t in 1...8 {
+            sleep(1)
+            if t % 2 == 0 { shot("rot-video-\(t)s") }
+            XCTAssert(app.buttons["Back"].exists, "the video still open in landscape after \(t) s")
+        }
+        XCUIDevice.shared.orientation = .portrait
+        sleep(2)
+    }
+
     private func shot(_ name: String) {
         let a = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         a.name = name
