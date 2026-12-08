@@ -31,6 +31,8 @@ Each problem gets its evidence, its cause and its fix, in the order fixed. One c
 | R11 | "the app should be able to save and remember the state wherre the app is left at which position and which level like zoom level okay to feel like native photos app": relaunching opens at the same tab, grid level and scroll position | open |
 | R12 | "the photos that exsit on the phone's own library should be directly loaded from the storage, and even if its both on cloud and the phone, choose the phone, do like optimizations for the local photo viewers too with icloud download functuionality so they load lighting fast": a photo on the phone is always drawn from the phone (PhotoKit), its cloud copy only when the phone copy is gone; iCloud-only phone originals download through PhotoKit with progress | open |
 | R13 | "i think when using the app while its running an active dowlnoad wil stall the rate limit of telegram": browsing (thumbnails, previews, originals from Telegram) during a backup may hit the bot's rate limits and stall the upload | open (research) |
+| R15 | "does it seem to me that the previews remove some brightness from originals or originals have more brightens that gives this shining feeling when the oriiginal and preview is swapped" (recording 2026-12-08 15:15): the swap from preview to original jumps in brightness. Likely HDR (the iPhone's originals carry a gain map; the previews are SDR JPEGs) and the colour space (Display P3 originals, sRGB previews). Photos ramps HDR in gradually. | open (research) |
+| R16 | "do you also think we could make our share button and feature like this too?" (recording 15:17): Photos' share sheet: "1 Photo Selected · Location Included · Options", a carousel to tick more photos, Copy Photo, Add to Album, Export Unmodified Original. Ours can: the header with a preview and the count; Options (location in or out, the original or a compatible copy); our own actions. The carousel inside the sheet is private to Photos; a quick picker before the sheet gives the same result. | open |
 | R14 | "zoom levels should be fixed too, here is a comparision with the real iphone photos app" (two screenshots): our densest level is 15 columns with month labels; Photos goes to about 33 columns with year labels. The levels and their labels should match Photos'. | open |
 
 ## The plan (for the operator's approval before any more code)
@@ -53,7 +55,7 @@ more).
 | # | What | For | Size |
 |---|---|---|---|
 | A1 | **Walk 2** (running now): viewer, video, Live Photos, landscape, collections, search, settings, and three minutes of scrolling during a backup with each slow step timed in the log. | R1, R3, R6, R8, W4–W6 | S |
-| A2 | **Photos' own zoom levels**, measured: a read-only test pinches through Apple's Photos on the phone and screenshots each level. | R14 | S |
+| A2 | **Done 2026-12-08.** Photos' own zoom levels. XCUITest's pinch does not register on a real phone (it failed on Photos as on ours), so the operator sent a screenshot of each level. The tile period, measured from the files: **1, 3, 5, 15 and 33 columns** on the iPhone 15 Pro Max. | R14 | S |
 | A3 | **Time Profiler while opening videos, and during a batch landing while scrolling**, with Auto-Lock off (the last recording slept and caught almost nothing). | W11, R1 | S |
 | A4 | **One v2 photo's metadata from the worker** (one request, no loop): is everything the backup sent there? | R10 | S |
 
@@ -73,17 +75,17 @@ more).
 
 | # | Problem | Cause | Fix | Checked by | Size |
 |---|---|---|---|---|---|
-| C1 | **R3, W5** the incoming page sits lower, or the pager stops between two pages | not yet known (A1 screenshots, then a slow-swipe test) | after the cause | walk paging screenshots | M |
+| C1 | **R3, W5** the incoming page sits lower, or the pager stops between two pages | **Found 2026-12-08 (Simulator, `testSwipesSettleOnAPage`):** at the halfway point of a swipe the viewer switches to the next photo and asks for a layout. That layout set the pager's offset while it still moved, which stopped it there. 6 of 16 swipes stuck. | **Done, `2bcd251`:** the offset is left alone while the pager is dragged or gliding; 0 of 16 stuck. R3's vertical offset is to be rechecked on the phone. | the test; the operator's phone | M |
 | C2 | **R6** Live Photos treated as videos | Not yet known: the index and the viewer's Live Photo path look right; A1 reaches the Live Photos collection this time. | after the cause | walk Live Photo screenshots | S–M |
 | C3 | **R8** no landscape, for photos and videos | The new viewer never unlocked rotation (the old one did). | Unlock while the viewer is open; the grid stays upright. | walk landscape screenshots | S |
 | C4 | **W4** the first double-tap did not zoom | not known; by hand first | after the cause | by hand | S |
-| C5 | **R10** metadata and the info panel | The info panel shows only the date, name and size. Videos upload no camera information; v2 uploads get no place names. | An info panel like Photos': caption, date and zone, camera and lens, an exposure row, size, and a map. Data from the worker (cloud) and PhotoKit (phone). Videos send their camera information; place names filled in. | walk info screenshots; A4 | L |
+| C5 | **R10** metadata and the info panel (target: the operator's screenshot of Photos' info, 2026-12-08: Ask Siri and Image Search; caption; date and time with Adjust, the file name with its cloud state; camera with the format and Live badges; lens line "Main Camera — 24 mm ƒ1.78"; "24 MP · 4284 × 5712 · 3.6 MB"; the row ISO · mm · ev · ƒ · shutter; a map with the photo as its pin; the place with Adjust; keywords) | The info panel shows only the date, name and size. Videos upload no camera information; v2 uploads get no place names. | An info panel like Photos': caption, date and zone, camera and lens, an exposure row, size, and a map. Data from the worker (cloud) and PhotoKit (phone). Videos send their camera information; place names filled in. | walk info screenshots; A4 | L |
 
 ### D. The grid and the library
 
 | # | Problem | Cause | Fix | Checked by | Size |
 |---|---|---|---|---|---|
-| D1 | **R14** zoom levels unlike Photos' | ours: 15 (months), 5, 3, 1 columns | Photos' levels and labels, from A2 | screenshots side by side | M |
+| D1 | **R14** zoom levels unlike Photos' | ours: 15 (months), 5, 3, 1 columns | **Photos' levels, measured (A2 done 2026-12-08):** 1 (whole photos, full width), 3 and 5 (square, the date range under the title), 15 (month pills, no date under the title), 33 (year pills). Ours gain the 33-column year level; the 1-column level keeps each photo's shape. | screenshots side by side | M |
 | D2 | **R11** the app forgets where it was | nothing is saved | the tab, the level and the photo at the centre saved on leaving, restored on launch | relaunch screenshots | M |
 | D3 | **W2, W7** the backup pill and the Cancel button wrap | titles may wrap; the header is not laid out again when its texts change | one line, cut at the end; layout on every change | screenshots | S |
 | D4 | **W6** the Videos card and some video tiles are black | not yet known | after the cause | walk collections screenshots | S |
