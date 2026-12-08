@@ -104,15 +104,50 @@ final class PhotoGridController: UIViewController {
         view.addSubview(timelineView)
         if let header { setUp(header) }
         library.onMarksChanged = { [weak self] in self?.timelineView.reloadItems($0) }
+        if header != nil { restorePlace() }
         timelineView.library = library
         followSelection()
         if header != nil {
+            NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.savePlace() }
+            }
             // the library itself: "Show in Library" from a collection, and the tab tapped again (the newest photos)
             followReveal()
             NotificationCenter.default.addObserver(forName: .scrollToNewest, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.timelineView.scrollToEnd() }
             }
         }
+    }
+
+    // MARK: The place (R11): the level and the photo at the centre, kept across launches as in Photos
+
+    private static let placeKey = "library.place"
+    /// A saved photo still to come back to (its month may load a moment after launch); the first scroll forgets it.
+    private var restoreID: String?
+    private var restoreUntil = Date.distantPast
+
+    private func savePlace() {
+        let level = timelineView.engine.level
+        guard timelineView.engine.levels.indices.contains(level) else { return }
+        var place: [String: Any] = ["columns": timelineView.engine.levels[level].columns]
+        // at the newest end nothing is kept: the next launch opens there anyway, with what is new since
+        if !timelineView.isAtEnd, let id = timelineView.anchorItemID { place["id"] = id }
+        UserDefaults.standard.set(place, forKey: Self.placeKey)
+    }
+
+    private func restorePlace() {
+        guard let place = UserDefaults.standard.dictionary(forKey: Self.placeKey) else { return }
+        timelineView.initialColumns = place["columns"] as? Int
+        restoreID = place["id"] as? String
+        restoreUntil = Date(timeIntervalSinceNow: 5)
+    }
+
+    private func goToSavedPhoto() {
+        guard let id = restoreID else { return }
+        guard Date() < restoreUntil else { restoreID = nil; return }
+        guard let index = library.index(of: id) else { return }
+        restoreID = nil
+        timelineView.revealItem(at: index)
     }
 
     private func setUp(_ header: LibraryHeaderView) {
@@ -231,10 +266,14 @@ final class PhotoGridController: UIViewController {
 }
 
 extension PhotoGridController: TimelineViewDelegate {
-    func timelineViewDidUpdate(_ view: FluidTimeline.TimelineView) { updateHeader() }
+    func timelineViewDidUpdate(_ view: FluidTimeline.TimelineView) {
+        if restoreID != nil, view.edgeEffectScrollView.isDragging { restoreID = nil }   // the person scrolls: no jump back
+        updateHeader()
+    }
 
     func timelineViewDidReload(_ view: FluidTimeline.TimelineView) {
         subtitleKey = ""
+        goToSavedPhoto()
         updateHeader()
         viewer?.libraryDidChange()
     }

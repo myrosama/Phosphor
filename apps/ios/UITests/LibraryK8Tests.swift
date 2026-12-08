@@ -296,6 +296,53 @@ final class LibraryK8Tests: XCTestCase {
         sleep(1); shot("card-back")
     }
 
+    /// R11: a relaunch opens where the app was left: the same level, the same photos, the same tab.
+    func testRelaunchKeepsThePlace() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(en)"]
+        app.launch()
+        XCTAssert(app.staticTexts["Library"].waitForExistence(timeout: 30))
+        sleep(4)
+        for _ in 0..<2 {
+            app.buttons["View Options"].tap(); sleep(1)
+            app.buttons["Zoom Out"].firstMatch.tap(); sleep(2)
+        }
+        app.swipeDown(); sleep(2)
+        shot("place-before")
+        XCUIDevice.shared.press(.home); sleep(2)
+        app.terminate()
+        app.launch()
+        XCTAssert(app.staticTexts["Library"].waitForExistence(timeout: 30))
+        sleep(5); shot("place-after")
+
+        app.buttons["Collections"].tap(); sleep(2)
+        XCUIDevice.shared.press(.home); sleep(2)
+        app.terminate()
+        app.launch()
+        sleep(5); shot("tab-after")
+        XCTAssert(app.buttons["Collections"].isSelected, "Collections comes back as the tab")
+        app.buttons["Library"].tap(); sleep(1)   // leave it on the library for the other checks
+        XCUIDevice.shared.press(.home); sleep(1)
+    }
+
+    /// The overview levels at the newest end: the last row rests above the tab bar (no empty band).
+    func testOverviewEnd() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(en)"]
+        app.launch()
+        XCTAssert(app.staticTexts["Library"].waitForExistence(timeout: 30))
+        sleep(4)
+        for i in 0..<3 {
+            app.buttons["View Options"].tap(); sleep(1)
+            app.buttons["Zoom Out"].firstMatch.tap(); sleep(2)
+            app.buttons["Library"].tap(); sleep(2)   // the newest end
+            shot("end-zoom-out-\(i + 1)")
+        }
+        for _ in 0..<3 { app.buttons["View Options"].tap(); sleep(1); app.buttons["Zoom In"].firstMatch.tap(); sleep(1) }
+    }
+
     private func shot(_ name: String) {
         let a = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         a.name = name

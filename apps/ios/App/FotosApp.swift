@@ -83,6 +83,7 @@ final class AppModel {
         CoreBridge.signOut(); ImmichClient.shared.logout(); timeline.clearCache(); LocalCopy.reset()
         // nothing of this account's screens carries into the next sign-in (a search for a place, a selection)
         searchText = ""; tab = .library; lastTab = .library; endSelection(); LocalPending.shared.clear()
+        UserDefaults.standard.removeObject(forKey: "library.place")   // a photo of the account signed out of
         privateUnlocked = false; OriginalImages.shared.clear(); ShareService.clear()   // originals in memory, share copies
         // alles vom Konto vom Gerät löschen: Offline-Vorschauen, Bild-Speicher (GitHub-Issue #8)
         OfflineSync.shared.stop(); OfflineStore.shared.clear(); ImageCache.shared.purge()
@@ -93,11 +94,14 @@ final class AppModel {
         }
         loggedIn = false
     }
-    var tab: Tab = .library
+    /// Library or Collections, kept across launches (R11; search starts afresh).
+    var tab: Tab = UserDefaults.standard.string(forKey: "app.tab") == "collections" ? .collections : .library {
+        didSet { if tab != .search { UserDefaults.standard.set(tab == .collections ? "collections" : "library", forKey: "app.tab") } }
+    }
     /// The search field's text: the field belongs to the tab bar (K8), the results to `SearchScreen`.
     var searchText = ""
     /// Where search was opened from: its back circle returns there.
-    var lastTab: Tab = .library
+    var lastTab: Tab = UserDefaults.standard.string(forKey: "app.tab") == "collections" ? .collections : .library
     /// Erscheinungsbild: Automatisch (wie das iPhone), Hell oder Dunkel – bleibt gespeichert (Einstellungen)
     var theme = AppTheme.saved { didSet {
         UserDefaults.standard.set(theme.rawValue, forKey: AppTheme.key)

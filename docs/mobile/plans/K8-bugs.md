@@ -87,7 +87,7 @@ more).
 | # | Problem | Cause | Fix | Checked by | Size |
 |---|---|---|---|---|---|
 | D1 | **R14** zoom levels unlike Photos' | ours: 15 (months), 5, 3, 1 columns | **Photos' levels, measured (A2 done 2026-12-08):** 1 (whole photos, full width), 3 and 5 (square, the date range under the title), 15 (month pills, no date under the title), 33 (year pills). Ours gain the 33-column year level; the 1-column level keeps each photo's shape. | screenshots side by side | M |
-| D2 | **R11** the app forgets where it was | nothing is saved | the tab, the level and the photo at the centre saved on leaving, restored on launch | relaunch screenshots | M |
+| D2 | **R11** the app forgets where it was | nothing is saved | **Done (to check on the phone):** on going to the background the library saves its level (by columns) and the photo at the centre (none at the newest end); a launch opens at that level and scrolls the photo back to the middle once its month is in (within 5 s; a scroll of the person's cancels it). The tab (Library or Collections) is kept too. Sign-out forgets the place. Simulator: `testRelaunchKeepsThePlace` (level and tab come back). | relaunch screenshots | M |
 | D3 | **W2, W7** the backup pill and the Cancel button wrap | titles may wrap; the header is not laid out again when its texts change | one line, cut at the end; layout on every change | screenshots | S |
 | D4 | **W6** the Videos card and some video tiles are black | not yet known | after the cause | walk collections screenshots | S |
 

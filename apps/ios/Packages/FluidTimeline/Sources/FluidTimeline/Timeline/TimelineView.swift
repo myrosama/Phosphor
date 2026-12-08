@@ -49,6 +49,10 @@ public final class TimelineView: UIView {
 
     /// The level shown first, counted from the sparsest: 1 is the one before it (3 columns on a phone, as in Photos).
     public var initialLevelFromEnd = 1
+    /// The level to open at, by its columns (a saved place); else `initialLevelFromEnd`.
+    public var initialColumns: Int?
+    /// The photo at the centre of the grid at rest (to save the place and come back to it).
+    public var anchorItemID: String? { anchorID }
 
     public private(set) var engine = ZoomEngine()
 
@@ -213,7 +217,7 @@ public final class TimelineView: UIView {
         let oldColumns = engine.levels.isEmpty ? nil : engine.levels[engine.level].columns
 
         let levels = levelsProvider(bounds.width)
-        var level = max(levels.count - 1 - initialLevelFromEnd, 0)
+        var level = initialColumns.flatMap { c in levels.firstIndex { $0.columns == c } } ?? max(levels.count - 1 - initialLevelFromEnd, 0)
         if hasPositioned, let oldColumns {
             level = levels.indices.min { abs(levels[$0].columns - oldColumns) < abs(levels[$1].columns - oldColumns) } ?? level
         }
