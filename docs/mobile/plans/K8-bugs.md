@@ -95,7 +95,7 @@ more).
 | # | Problem | Cause | Fix | Checked by | Size |
 |---|---|---|---|---|---|
 | E1 | **R5, W9, W10** the status goes stale and says little | Bytes are reported only per album. Nothing shows the wait for Telegram or the worker. Two cards disagree, and three different counts appear. | The redesign in R5 below: never frozen, one clear line, a backup screen with the whole library, now, holds, runs and failures, one count everywhere. Byte progress from the core while each album uploads. | walk backup screenshots over a minute | L |
-| E2 | **W8** the backup stops on the home screen and does not resume | not yet known (the continued-processing task, or the run ending) | after the cause | walk: home and back | M |
+| E2 | **W8** the backup stops on the home screen and does not resume; **no batch at all since 2026-12-07 21:54** (the phone's log) | **Suspect (2026-12-08):** a stopped run waits for good inside `write` (PhotoKit's `writeData` cannot be cancelled) while an original comes from iCloud. `running` is the phase, so the engine stays "running" and `runIfDue` never starts another run. Not confirmed yet: the operator's 15:08 screenshot shows no backup line at all (idle?). | Drafted: originals through `requestData`, cancellable. The run's start and end, slow items (> 10 s) and slow cloud checks (> 3 s) now go to the log (counts, sizes, seconds; no names). | the phone's log | M |
 | E3 | **R13** Telegram limits during browsing | A1 answers it. | If 429s show: pacing in the core. If not: B4 covers it. | log | S–M |
 
 **R5 in detail** (the operator: *"make the backup status stuff more informative and useful"*):
@@ -171,6 +171,10 @@ parts ran through; the viewer and the video-and-Live-Photo parts stopped at a st
 | W8 | The backup stopped after 20 s on the home screen ("Backup is on · 10 uploaded · Back Up Now") and did not start again on return. | open |
 | W9 | **The backup screen:**<ul><li>It showed "Sending 40.9 MB of 40.9 MB" for 30 s: every byte sent, the batch waiting on Telegram or the worker, and nothing to say so.</li><li>A second card said "0 of 5,738 backed up · Last run 8 minutes ago" during the run.</li><li>The counts disagree between screens: 6,178 items (header), 432 of 6,157 (backup ring), 453 items on the server (Settings).</li></ul> | open (part of R5) |
 | W10 | The header showed "Backing up 0 of 5,738" for over 20 s, with no speed and no bytes. | open (R5) |
+| W12 | **The operator's recording (2026-12-08 15:35):**<ul><li>Long and old videos show black tiles (1:42:02, 2:06:50, some short ones).</li><li>A 2012 video plays (its playhead moves) but shows no picture for over 37 s, with the play button and an empty frame strip. A 2023 video is black for about 3 s.</li><li>Some photos stay blurry with the ring for over 10 s; see B2.</li></ul> | open (B0) |
+| W13 | The filmstrip under a photo used to tick (haptics) as it scrolled, in the old app; it does not now. | open |
+| W14 | The "not backed up" marks on tiles are too small; study Immich's. | open |
+| W15 | In landscape, the viewer closed itself about 0.9 s after a swipe onto a video page, back to the grid in portrait (the recording, 191.6–192.8 s; it was the viewer's own close animation). Not reproduced on the Simulator (an iPhone 18 Pro: a photo, a swipe and a video turned, 8 s each). Only the Back button, a drag down or a pinch closes it; asked the operator which happened. | open (cause unknown) |
 | W11 | **Walk 2:** tapping a video tile left the grid on screen for more than 5 s (screenshots at 0.5, 2.5 and 5.5 s) before the viewer opened. The log has 6,156 ms, 5,870 ms, 4,571 ms and several 2.3–2.8 s freezes in that part, with no batch landing. **Opening a video blocks the main thread.** | open |
 
 **The test's own faults (fixed in the walk, not in the app):**
@@ -262,4 +266,58 @@ parts ran through; the viewer and the video-and-Live-Photo parts stopped at a st
   - **B4:** a zoomed original (1290 × 2796) arrived 16,042 ms after it was asked for, on LTE.
   - **E2:** no backup batch landed between about 21:55 and 22:10, across five launches. The backup had stopped.
   - **R13:** no Telegram rate-limit line could appear yet (the forwarding is not in this build).
+- **R15 (code, 2026-12-08):**
+  - **The cause is HDR.** Originals are decoded with `UIImageReader` and `prefersHighDynamicRange = true`
+    (`OriginalImages.load`), so the original shows its gain map: brighter highlights. The preview is SDR: the
+    backup's previews come from `CGImageSourceCreateThumbnailAtIndex`, which keeps Display P3 but drops the gain
+    map. So the swap jumps in brightness. The old app did the same (its setting was "Original immer anzeigen
+    (HDR)").
+  - **Options:**
+    1. Ramp the HDR in over about a second, as Photos does, instead of the 0.2 s crossfade.
+    2. Keep the gain map in new previews at upload (HEIC with a gain map; larger previews; new uploads only, older
+       ones through K6).
+    3. Originals in SDR (no shine, no HDR).
+  - **Proposed:** 1 now, 2 with K6.
+
+## 2026-12-08: the operator's session, five recordings and what changed
+
+**Confirmed fixed on the operator's phone:**
+- The pager stopping between photos (C1, `2bcd251`).
+- Originals load and swap in quietly (after the default went back to "on mobile data too").
+- The slow fade-in of phone photos.
+
+**Changed since, uncommitted (each waits for its own check):**
+- **B2 regression found and fixed.** Phone first waited for PhotoKit's iCloud download when the phone kept a photo
+  in iCloud only. Seen in the recording: a blur with the ring for over 10 s. Now a photo that is in our cloud
+  too comes from there when the phone has it in iCloud only (`PhotoKitImages` reports "in iCloud only"; a
+  `Fallback` request hands over). A phone-only photo is still downloaded by PhotoKit.
+- **The 15-column level's empty tiles:** each phone tile had looked its photo up by id, one at a time on one
+  queue. Tiles now use the scan's own PhotoKit objects (`LocalPending.phoneAssets`).
+- **B4:**
+  - the old app's own ring code (`LoadingRing`, its SwiftUI as it was), shown after 2 s;
+  - the original requested 200 ms after the photo settles, once its preview is in;
+  - neighbours as `next`, and the image cache no longer merging the screen's request into a preload;
+  - the original swapped in with the old app's 0.2 s fade;
+  - "Download originals on mobile data" on by default (the old app's "Original immer anzeigen").
+- **E2:** originals for the backup through a cancellable PhotoKit request; the run's start and end, slow items
+  and slow cloud checks in the log.
+- **The audio session** off the main thread (each call measured at 100–170 ms on the phone; it was not the big
+  freezes).
+
+**Evidence from the phone's log (2026-12-08):**
+- The new build's sessions with many videos show one hang of 270 ms, where earlier builds had 0.7–6 s ones.
+- Originals arrive 1.9–2.9 s after being asked for on 5G.
+
+**Open, in order:**
+1. **B0/W12:** old and long videos (black tiles; a picture that never shows).
+2. **W15:** landscape closing the viewer (waits for the operator's answer).
+3. **W13:** filmstrip haptics.
+4. **R15:** the HDR fade-in. The operator asked whether HDR previews grow; the answer is yes, about 10–25 %, unless
+   previews also move to HEIC.
+5. **D1:** the year level. The operator, 2026-12-08: *"I also didnt see the year level zoom out"*; it is not
+   built yet.
+6. **W14:** bigger backup marks (Immich).
+7. **The video player** learning from Photos'. The operator, 2026-12-08: *"we need upgrades for the mobile video
+   player, learn from the official photos app"*.
+8. **R6:** waits for the operator's description.
 
