@@ -5,16 +5,29 @@ import AVFoundation
 /// Idee aus dem Fork vands2013/HomeRoll (PlaybackAudioSession).
 @MainActor enum PlaybackAudioSession {
     private static var active = false
+    /// `setActive` blocks while iOS rearranges audio (seconds, when other apps must stop or resume): never on the main
+    /// thread. The viewer calls this mid-swipe, and froze there for up to 6 s (W5, W11). One queue keeps the order.
+    private static let queue = DispatchQueue(label: "uz.daemonclient.photos.audio-session", qos: .userInitiated)
+
     static func activate() {
         guard !active else { return }
-        let s = AVAudioSession.sharedInstance()
-        try? s.setCategory(.playback, mode: .moviePlayback)
-        try? s.setActive(true)
         active = true
+        queue.async {
+            let start = Date()
+            let s = AVAudioSession.sharedInstance()
+            try? s.setCategory(.playback, mode: .moviePlayback)
+            try? s.setActive(true)
+            PerfLog.slow("audio session on", since: start)
+        }
     }
+
     static func release() {
         guard active else { return }
         active = false
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        queue.async {
+            let start = Date()
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            PerfLog.slow("audio session off", since: start)
+        }
     }
 }

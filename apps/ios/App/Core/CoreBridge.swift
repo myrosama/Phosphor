@@ -195,7 +195,11 @@ private final class CoreLog: LogSink {
     #if DEBUG
     func line(line: String) { log.info("\(line, privacy: .public)") }
     #else
-    func line(line: String) { log.info("\(line, privacy: .private)") }
+    func line(line: String) {
+        log.info("\(line, privacy: .private)")
+        // R13: Telegram's pauses in the performance log too (the line holds only the seconds)
+        if line.contains("rate limited") { PerfLog.mark(line) }
+    }
     #endif
 }
 

@@ -42,6 +42,11 @@ enum PerfLog {
 
     static func setScreen(_ s: String) { screen = s }
     static func mark(_ s: String) { line(s) }
+    /// A step on the main thread that took more than 30 ms (R1: what follows a backup batch).
+    static func slow(_ what: String, since start: Date) {
+        let ms = Int(Date().timeIntervalSince(start) * 1000)
+        if ms > 30 { line("slow: \(what) \(ms) ms") }
+    }
 
     private static func line(_ s: String) {
         let ctx = activity.isEmpty ? screen : "\(screen), \(activity)"

@@ -253,7 +253,11 @@ final class BackupEngine {
             // gilt als nicht gesichert und kommt beim nächsten Lauf dran)
             let bg = UIApplication.shared.beginBackgroundTask(withName: "backup") {
                 // the short background time is over: stop, unless iOS keeps the backup going (continued task)
-                MainActor.assumeIsolated { if BackupEngine.shared.continued == nil { BackupEngine.shared.cancel() } }
+                MainActor.assumeIsolated {
+                    guard BackupEngine.shared.continued == nil else { return }
+                    PerfLog.mark("backup: background time over, stopped (no continued task)")
+                    BackupEngine.shared.cancel()
+                }
             }
             await run()
             while rerun, !Task.isCancelled { rerun = false; await run() }
@@ -333,7 +337,9 @@ final class BackupEngine {
                 phase = .failed(String(localized: "Sicherung im neuen Format gerade nicht möglich"))
                 return
             }
+            PerfLog.mark("backup run (v2): \(list.count) to go")
             await runV2(list)
+            PerfLog.mark("backup run ended: \(finished) of \(total) done, \(failed) failed\(Task.isCancelled ? ", stopped" : "")\(paused ? ", paused" : "")")
             current = ""
             lastRun = Date(); UserDefaults.standard.set(lastRun, forKey: "backup.lastRun")
             storedPending = max(0, total - uploaded - duplicates); UserDefaults.standard.set(storedPending, forKey: "backup.pending")
@@ -424,7 +430,23 @@ final class BackupEngine {
             let name = PHAssetResource.assetResources(for: a).first?.originalFilename ?? ""
             current = name
             do {
+                let started = Date()
                 let group = try await prepareV2(a, name: name, in: dir)
+                let took = Date().timeIntervalSince(started)
+                if took > 10 {   // E2: an original from iCloud can hold a run up for minutes
+                    PerfLog.mark(String(format: "v2: one %@ took %.0f s to get ready (%.1f MB)", a.mediaType == .video ? "video" : "photo", took,
+                                        Double(group.files.reduce(0) { $0 + ((try? FileManager.default.attributesOfItem(atPath: $1.path)[.size] as? Int) ?? 0) }) / 1e6))
+                }
+                // already in the cloud (another device, the website, a reinstall that lost this phone's record):
+                // paired by checksum and never sent again (operator, 2026-12-07: "match")
+                if let existing = await alreadyInCloud(group) {
+                    state[group.lid] = Entry(remote: existing, edited: nil, editedAt: nil)
+                    duplicates += 1; finished += 1
+                    PerfLog.mark("v2: already in the cloud, paired by checksum (not sent)")
+                    saveState()
+                    for f in group.files { try? FileManager.default.removeItem(at: f) }
+                    continue
+                }
                 let size = group.files.reduce(0) { $0 + ((try? FileManager.default.attributesOfItem(atPath: $1.path)[.size] as? Int) ?? 0) }
                 if !groups.isEmpty, count + group.items.count > Self.batchItems || bytes + size > Self.batchBytes {
                     guard await flush() else {
@@ -463,8 +485,16 @@ final class BackupEngine {
                 .appendingPathExtension(named.isEmpty ? UTType(r.uniformTypeIdentifier)?.preferredFilenameExtension ?? "" : named)
             files.append(file)
             try await Self.write(r, to: file, network: allowNetwork)
-            let pictures = video ? try await ImageEngine.pictures(videoAt: file) : try ImageEngine.pictures(photoAt: file)
-            var capture = video ? ImageEngine.Capture() : ImageEngine.capture(photoAt: file)
+            let pictures: ImageEngine.Pictures
+            var capture = ImageEngine.Capture()
+            if video {
+                pictures = try await ImageEngine.pictures(videoAt: file)
+            } else {
+                // a whole photo decoded and scaled: off the main thread, where it made the library stutter (R1)
+                (pictures, capture) = try await Task.detached(priority: .utility) {
+                    (try ImageEngine.pictures(photoAt: file), ImageEngine.capture(photoAt: file))
+                }.value
+            }
             // videos and screenshots carry no capture time of their own: the phone's wall clock and zone
             if capture.dateTimeOriginal == nil {
                 let local = ImageEngine.capture(at: a.creationDate ?? Date())
@@ -566,6 +596,20 @@ final class BackupEngine {
         saveState()
         updateContinued()
         return true
+    }
+
+    /// The cloud photo with this photo's checksum, if there is one (its still, for a Live Photo). Nil when the check
+    /// cannot be made: the photo is then sent, and the worker's own create still keeps a duplicate out.
+    private func alreadyInCloud(_ group: V2Group) async -> String? {
+        guard let main = group.items.last else { return nil }
+        let path = URL(fileURLWithPath: main.path)
+        let started = Date()
+        defer {
+            let took = Date().timeIntervalSince(started)
+            if took > 3 { PerfLog.mark(String(format: "v2: the cloud check took %.0f s", took)) }
+        }
+        guard let sha1 = try? await Task.detached(priority: .utility, operation: { try Self.sha1(of: path) }).value else { return nil }
+        return try? await ImmichClient.shared.bulkUploadCheck(id: group.lid, checksum: sha1)
     }
 
     /// The core's report for the batch on its way: bytes sent, the speed over the last half minute, the system view.
@@ -693,14 +737,40 @@ final class BackupEngine {
         }.value
     }
 
+    /// The original into `url`. Cancellable: a stopped run used to wait here for good on an iCloud download (`writeData`
+    /// cannot be cancelled), so the engine stayed "running" and no later run began (E2: no batch for a day).
     private static func write(_ res: PHAssetResource, to url: URL, network: Bool) async throws {
         let o = PHAssetResourceRequestOptions()
         o.isNetworkAccessAllowed = network
-        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
-            PHAssetResourceManager.default().writeData(for: res, toFile: url, options: o) { err in
-                if let err { c.resume(throwing: network ? err : BackupError.onlyInICloud) } else { c.resume() }
+        guard FileManager.default.createFile(atPath: url.path, contents: nil) else { throw BackupError.noOriginal }
+        let file = try FileHandle(forWritingTo: url)
+        defer { try? file.close() }
+        let manager = PHAssetResourceManager.default()
+        let request = DataRequest()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+                var failed: Error?
+                let id = manager.requestData(for: res, options: o, dataReceivedHandler: { data in
+                    do { try file.write(contentsOf: data) } catch { failed = error }
+                }) { err in
+                    if let err { c.resume(throwing: network ? err : BackupError.onlyInICloud) }
+                    else if let failed { c.resume(throwing: failed) } else { c.resume() }
+                }
+                if request.started(id) { manager.cancelDataRequest(id) }   // cancelled before it began
             }
+        } onCancel: {
+            if let id = request.cancel() { manager.cancelDataRequest(id) }
         }
+    }
+
+    /// A PhotoKit data request that a task's cancellation can stop, whichever comes first.
+    private final class DataRequest: @unchecked Sendable {
+        private let lock = NSLock()
+        private var id: PHAssetResourceDataRequestID?
+        private var cancelled = false
+        /// true: cancelled already, stop it now.
+        func started(_ id: PHAssetResourceDataRequestID) -> Bool { lock.withLock { self.id = id; return cancelled } }
+        func cancel() -> PHAssetResourceDataRequestID? { lock.withLock { cancelled = true; return id } }
     }
 
     /// Dateien ohne Zeitzone (Videos, Bildschirmfotos, PNG) – sonst zeigt Immich UTC. Gilt auch für bearbeitete Fassungen.

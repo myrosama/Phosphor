@@ -34,6 +34,9 @@ final class LibraryHeaderView: UIView {
         backupButton.configuration?.imagePadding = 7
         backupButton.configuration?.preferredSymbolConfigurationForImage = .init(pointSize: 13, weight: .semibold)
         backupButton.configuration?.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12)
+        // one line, cut at the end: two lines spilled out of the pill over the subtitle (W2, W7)
+        backupButton.configuration?.titleLineBreakMode = .byTruncatingTail
+        selectButton.configuration?.titleLineBreakMode = .byTruncatingTail
         backupButton.isHidden = true
         [titleLabel, subtitleLabel, backupButton, selectButton, menuButton].forEach(addSubview)
     }
@@ -44,6 +47,7 @@ final class LibraryHeaderView: UIView {
         var c = selectButton.configuration
         c?.attributedTitle = AttributedString(title, attributes: AttributeContainer([.font: UIFont.systemFont(ofSize: 16, weight: .semibold)]))
         selectButton.configuration = c
+        superview?.setNeedsLayout()   // "Cancel" is wider than "Select"
     }
 
     /// nil hides the line.
@@ -54,6 +58,7 @@ final class LibraryHeaderView: UIView {
         c?.image = UIImage(systemName: symbol)
         c?.attributedTitle = AttributedString(text, attributes: AttributeContainer([.font: UIFont.systemFont(ofSize: 13, weight: .semibold)]))
         backupButton.configuration = c
+        superview?.setNeedsLayout()   // the pill's width follows its text
     }
 
     /// `top`: the safe area's top (the status bar).

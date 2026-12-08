@@ -405,9 +405,11 @@ final class TimelineStore {
             let rev = contentRevision
             let bs = buckets, lists = bs.map { data[$0.timeBucket]?.assets }, local = localAssets
             let (all, cells, idx) = await Task.detached(priority: .userInitiated) { Self.build(bs, lists, local) }.value
+            let start = Date()
             allLoaded = all; gridCells = cells; gridIndex = idx
             builtRevision = rev
-            version += 1
+            version += 1   // every view that follows the timeline updates here, on the main thread
+            PerfLog.slow("timeline \(cells.count) set", since: start)
             if !localAssets.isEmpty { LocalPending.shared.refresh() }
         }
         rebuildChain = t
