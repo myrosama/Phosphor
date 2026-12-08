@@ -269,7 +269,8 @@ private final class Tile {
             }
             return
         }
-        let side = min(max(size.width * 0.14, 11), 17)
+        // larger than Immich's 16 pt: the mark is wider than tall and was lost at 13 pt high (W14, operator)
+        let side = min(max(size.width * 0.18, 14), 22)
         let layer = symbol ?? CALayer()
         symbol = layer
         CATransaction.begin()
@@ -279,11 +280,11 @@ private final class Tile {
         layer.contentsGravity = .resizeAspect
         layer.contentsScale = scale
         layer.shadowColor = UIColor.black.cgColor
-        layer.shadowOpacity = 0.45
+        layer.shadowOpacity = 0.55
         layer.shadowRadius = 2
         layer.shadowOffset = .zero
         layer.opacity = 1
-        layer.frame = CGRect(x: size.width - side - 5, y: 5, width: side, height: side)
+        layer.frame = CGRect(x: size.width - side - 6, y: 6, width: side, height: side)
         if layer.superlayer == nil { self.layer.addSublayer(layer) }
         CATransaction.commit()
     }
