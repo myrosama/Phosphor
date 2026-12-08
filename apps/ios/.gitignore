@@ -10,3 +10,4 @@ Resources/HeimnetzCA.der
 *.mobileprovision
 build-device/
 build-device-test/
+build-pkg/

@@ -22,6 +22,11 @@ final class CoreMediaLibrary: MediaLibrary {
     private var twin: [String: String] = [:]
     private var lastBadges: [String: LocalPending.Badge] = [:]
     private var prefetch: Task<Void, Never>?
+    /// Phone photos as Photos draws them: a quick first image, then the sharp one (R2).
+    private let phone = PhotoKitImages()
+    /// The phone photos PhotoKit keeps ready for the grid (identifiers), at `warmPixels`.
+    private var warm: Set<String> = []
+    private var warmPixels = 0
 
     /// nil: the whole library, following the store.
     private var fixed: [Asset]?
@@ -101,7 +106,9 @@ final class CoreMediaLibrary: MediaLibrary {
             justBackedUp[remote] = Date(); twin[remote] = lid
         }
         scheduleFade()
+        let start = Date()
         onChange?()
+        PerfLog.slow("grid reload after a library change", since: start)
     }
 
     /// The cloud photo a phone photo became: its edited version where there is one (the library shows that one).
@@ -159,8 +166,51 @@ final class CoreMediaLibrary: MediaLibrary {
                       handler: @escaping @MainActor (CGImage, Bool) -> Void) -> any MediaRequest {
         guard let a = asset(at: i) else { return Request(task: nil) }
         let id = a.id
-        if case .original(let zoomed) = kind { return original(id, zoomed: zoomed, handler: handler) }
         let size = Self.size(for: kind)
+        // R12: a photo on this iPhone is drawn from it, also when it is in the cloud too. The original is capped like
+        // the cloud's (D44: 4,096 px).
+        // shortcut: a phone copy deleted since the last scan draws nothing until the next scan (PhotoKit's change
+        // notice runs one within a second); fall back to the cloud per request if that shows up as blank tiles.
+        let onPhone = id.hasPrefix(LocalPending.prefix)
+        if let lid = onPhone ? String(id.dropFirst(LocalPending.prefix.count)) : LocalPending.shared.phoneCopies[id] {
+            let tile = size == .thumbnail
+            let want: MediaImageKind = if case .original = kind { .full(maxPixels: 4096) } else { kind }
+            let drawn: @MainActor (CGImage, Bool) -> Void = { cg, final in
+                // kept for the moment its upload lands: the cloud copy's tile shows it until its own arrives (`twin`)
+                if final, tile { ImageCache.shared.set("\(id)-thumbnail", UIImage(cgImage: cg)) }
+                handler(cg, final)
+            }
+            // Kept in iCloud only (Optimize iPhone Storage): a photo that is in our cloud too comes from there (its
+            // preview is at hand at once; PhotoKit's download took 10 s and more); a phone-only one PhotoKit downloads.
+            let request = Fallback()
+            var inCloud: (@MainActor () -> Void)?
+            if !onPhone, !tile {
+                inCloud = { @MainActor [weak self] in
+                    guard let self, !request.isCancelled else { return }
+                    request.second = cloudRequest(id, kind: kind, size: size, handler: handler)
+                }
+            }
+            // by the scan's own PhotoKit object; by id only until the first scan of a launch is in
+            request.first = if let asset = LocalPending.shared.phoneAssets[lid] { phone.request(asset, kind: want, inCloud: inCloud, handler: drawn) }
+                else { phone.request(localIdentifier: lid, kind: want, inCloud: inCloud, handler: drawn) }
+            return request
+        }
+        return cloudRequest(id, kind: kind, size: size, handler: handler)
+    }
+
+    /// The phone's picture first; the cloud's when the phone has it in iCloud only. Main thread only.
+    private final class Fallback: MediaRequest, @unchecked Sendable {
+        var first: (any MediaRequest)?
+        var second: (any MediaRequest)?
+        private(set) var isCancelled = false
+        func cancel() { isCancelled = true; first?.cancel(); second?.cancel() }
+    }
+
+    private func cloudRequest(_ id: String, kind: MediaImageKind, size: ImmichClient.Size,
+                              handler: @escaping @MainActor (CGImage, Bool) -> Void) -> any MediaRequest {
+        if case .original(let zoomed) = kind { return original(id, zoomed: zoomed, handler: handler) }
+        // the viewer's neighbours come after the photo on screen (the core's `next` class, as the old app's prefetch)
+        let next: Bool = if case .full = kind { viewerFocus.map { $0 != id } ?? false } else { false }
         let cache = ImageCache.shared
         let task = Task { @MainActor in
             await Task.yield()   // the handler never runs before this method returns
@@ -168,7 +218,7 @@ final class CoreMediaLibrary: MediaLibrary {
             // what is on hand first: the phone's own copy of a photo just backed up, else the ThumbHash
             let stand = twin[id].flatMap { cache.get("\($0)-\(ImmichClient.Size.thumbnail.rawValue)") } ?? cache.placeholder(id)
             if let stand = stand?.cgImage { handler(stand, false) }
-            guard let img = await cache.load(id, size), !Task.isCancelled, let cg = img.cgImage else { return }
+            guard let img = await cache.load(id, size, next: next), !Task.isCancelled, let cg = img.cgImage else { return }
             handler(cg, true)
         }
         return Request(task: task)
@@ -187,11 +237,11 @@ final class CoreMediaLibrary: MediaLibrary {
     /// D44: zooming in fetches the original at once; a moment on the photo fetches it on Wi-Fi, on mobile data only
     /// with the setting on. Originals stay in memory (the last few), never on disk.
     private func original(_ id: String, zoomed: Bool, handler: @escaping @MainActor (CGImage, Bool) -> Void) -> any MediaRequest {
-        let allowed = zoomed || Connectivity.shared.onWiFi || UserDefaults.standard.bool(forKey: Self.originalsOnMobileData)
-        #if DEBUG
+        // on by default, as in the old app ("Original immer anzeigen"); the operator, 2026-12-08
+        let allowed = zoomed || Connectivity.shared.onWiFi || (UserDefaults.standard.object(forKey: Self.originalsOnMobileData) as? Bool ?? true)
         PerfLog.mark("D44 original: \(allowed ? "fetched" : "declined"), zoomed \(zoomed), Wi-Fi \(Connectivity.shared.onWiFi)")
-        #endif
         guard allowed else { return Request(task: nil) }
+        let asked = Date()
         let task = Task { @MainActor in
             await Task.yield()
             let img = id.hasPrefix(LocalPending.prefix) ? await ImageCache.shared.load(id, .original) : await OriginalImages.shared.load(id)
@@ -200,8 +250,8 @@ final class CoreMediaLibrary: MediaLibrary {
             guard let cg = img.imageOrientation == .up ? img.cgImage
                     : await Task.detached(priority: .userInitiated, operation: { Self.upright(img) }).value,
                   !Task.isCancelled else { return }
+            PerfLog.mark("D44 original arrived: \(cg.width)×\(cg.height) after \(Int(Date().timeIntervalSince(asked) * 1000)) ms")
             #if DEBUG
-            PerfLog.mark("D44 original arrived: \(cg.width)×\(cg.height)")
             // UI tests: a slow network, so the loading indicator can be seen
             if ProcessInfo.processInfo.environment["FOTOS_TEST_SLOW_ORIGINAL"] != nil { try? await Task.sleep(for: .seconds(3)) }
             #endif
@@ -221,7 +271,13 @@ final class CoreMediaLibrary: MediaLibrary {
 
     func prepareThumbnails(for indices: Range<Int>, pixels: Int) {
         guard pixels <= 480 else { return }
-        let ids = indices.prefix(120).compactMap { asset(at: $0)?.id }.filter { ImageCache.shared.get("\($0)-thumbnail") == nil }
+        let all = indices.prefix(120).compactMap { asset(at: $0)?.id }, copies = LocalPending.shared.phoneCopies
+        let local = Set(all.compactMap { $0.hasPrefix(LocalPending.prefix) ? String($0.dropFirst(LocalPending.prefix.count)) : copies[$0] })
+        let reset = pixels != warmPixels
+        phone.cache(start: Array(reset ? local : local.subtracting(warm)), stop: reset ? [] : Array(warm.subtracting(local)),
+                    pixels: pixels, resetAll: reset)
+        warm = local; warmPixels = pixels
+        let ids = all.filter { !$0.hasPrefix(LocalPending.prefix) && copies[$0] == nil && ImageCache.shared.get("\($0)-thumbnail") == nil }
         prefetch?.cancel()
         prefetch = Task(priority: .utility) {
             for id in ids where !Task.isCancelled { _ = await ImageCache.shared.load(id, .thumbnail) }
@@ -259,6 +315,7 @@ final class CoreMediaLibrary: MediaLibrary {
     func livePhotoMotion(at i: Int) async -> AVPlayerItem? {
         guard let a = asset(at: i), a.isImage, let clip = a.livePhotoVideoId else { return nil }
         if a.id.hasPrefix(LocalPending.prefix) { return await Self.phoneMotion(String(a.id.dropFirst(LocalPending.prefix.count))) }
+        if let lid = LocalPending.shared.phoneCopies[a.id], let motion = await Self.phoneMotion(lid) { return motion }   // R12
         return ImmichClient.shared.videoURL(clip).map { AVPlayerItem(asset: ImmichClient.shared.avAsset($0)) }
     }
 
@@ -292,6 +349,10 @@ final class CoreMediaLibrary: MediaLibrary {
     }
 
     /// Sound as in Photos: on with the silent switch on, other apps' audio back once it stops.
+    /// The photo on screen in the viewer: its neighbours' previews are asked for as `next`.
+    private var viewerFocus: String?
+    func viewerFocusChanged(to index: Int) { viewerFocus = asset(at: index)?.id }
+
     func videoPlaybackChanged(_ playing: Bool) {
         if playing { PlaybackAudioSession.activate() } else { PlaybackAudioSession.release() }
     }

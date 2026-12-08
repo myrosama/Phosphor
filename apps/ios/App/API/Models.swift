@@ -105,7 +105,7 @@ extension LibraryAsset {
 
 /// Ein Foto/Video. `date` ist die lokale Aufnahme-Uhrzeit („Wanduhr“), als UTC gespeichert
 /// und immer mit `Calendar.wall` / UTC-Formattern angezeigt → Tage kippen nie um Mitternacht.
-struct Asset: Identifiable, Hashable, Sendable {
+struct Asset: Identifiable, Hashable, Sendable, Codable {
     let id: String
     let isImage: Bool
     var isFavorite: Bool

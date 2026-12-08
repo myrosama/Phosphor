@@ -9,11 +9,8 @@ public final class PhotoKitLibrary: NSObject, MediaLibrary {
     public var onChange: (() -> Void)?
 
     private var assets: PHFetchResult<PHAsset>
-    private let manager = PHCachingImageManager()
-    /// Requests are issued off the main thread: each one costs a fraction of a millisecond,
-    /// and the overview asks for hundreds at once.
-    private let queue = DispatchQueue(label: "FluidTimeline.PhotoKit", qos: .userInitiated)
-    private let decodeQueue = DispatchQueue(label: "FluidTimeline.Decode", qos: .userInitiated, attributes: .concurrent)
+    private let images = PhotoKitImages()
+    private var manager: PHCachingImageManager { images.manager }
     private var observer: ChangeObserver?
     private var prepared: (range: Range<Int>, pixels: Int)?
 
@@ -64,51 +61,9 @@ public final class PhotoKitLibrary: NSObject, MediaLibrary {
 
     public func requestImage(at index: Int, kind: MediaImageKind,
                              handler: @escaping @MainActor (CGImage, Bool) -> Void) -> any MediaRequest {
-        guard (0..<assets.count).contains(index) else { return Request(manager: manager) }
-        let asset = assets.object(at: index)
-        let options = PHImageRequestOptions()
-        options.deliveryMode = .opportunistic
-        options.isNetworkAccessAllowed = true
-        let size: CGSize
-        let mode: PHImageContentMode
-        switch kind {
-        case .thumbnail(let pixels):
-            options.resizeMode = .fast
-            size = CGSize(width: pixels, height: pixels)
-            mode = .aspectFill
-        case .full(let maxPixels):
-            options.resizeMode = .exact
-            size = CGSize(width: maxPixels, height: maxPixels)
-            mode = .aspectFit
-        case .original:
-            options.resizeMode = .none
-            size = PHImageManagerMaximumSize
-            mode = .default
-        }
-
-        let request = Request(manager: manager)
-        let manager = manager
-        let decodeQueue = decodeQueue
-        let input = SendableBox((asset: asset, options: options))
-        queue.async {
-            guard !request.isCancelled else { return }
-            let id = manager.requestImage(for: input.value.asset, targetSize: size, contentMode: mode,
-                                          options: input.value.options) { @Sendable image, info in
-                guard let image, !request.isCancelled else { return }
-                let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
-                // Results can arrive on the main thread. Decode elsewhere, so the first
-                // frame that shows the image does not pay for it.
-                decodeQueue.async {
-                    guard !request.isCancelled, let ready = image.decodedUprightCGImage else { return }
-                    DispatchQueue.main.async {
-                        guard !request.isCancelled else { return }
-                        handler(ready, !degraded)
-                    }
-                }
-            }
-            request.started(id)
-        }
-        return request
+        guard (0..<assets.count).contains(index) else { return PhotoKitImages.Request(manager: manager) }
+        let asset = SendableBox(assets.object(at: index))
+        return images.request({ asset.value }, kind: kind, handler: handler)
     }
 
     public func monthSections() async -> [MonthSection] {
@@ -139,12 +94,8 @@ public final class PhotoKitLibrary: NSObject, MediaLibrary {
         let resetAll = previous != nil && previous?.pixels != pixels
         let manager = manager
         let size = CGSize(width: pixels, height: pixels)
-        queue.async {
-            // These must match the options used when requesting, or the cache is not hit.
-            let options = PHImageRequestOptions()
-            options.deliveryMode = .opportunistic
-            options.resizeMode = .fast
-            options.isNetworkAccessAllowed = true
+        images.queue.async {
+            let options = PhotoKitImages.tileOptions()
             if resetAll { manager.stopCachingImagesForAllAssets() }
             if !removed.value.isEmpty {
                 manager.stopCachingImages(for: removed.value, targetSize: size, contentMode: .aspectFill, options: options)
@@ -172,7 +123,121 @@ public final class PhotoKitLibrary: NSObject, MediaLibrary {
 
     // MARK: Helpers
 
-    private final class Request: MediaRequest, @unchecked Sendable {
+    private final class ChangeObserver: NSObject, PHPhotoLibraryChangeObserver {
+        private let handler: @MainActor (PHChange) -> Void
+        init(handler: @escaping @MainActor (PHChange) -> Void) { self.handler = handler }
+
+        func photoLibraryDidChange(_ changeInstance: PHChange) {
+            let change = SendableBox(changeInstance)
+            let handler = handler
+            DispatchQueue.main.async { handler(change.value) }
+        }
+    }
+}
+
+/// Phone photos drawn as Photos draws them: a quick first image, then the sharp one, decoded off the main thread.
+/// `PhotoKitLibrary` uses it, and so can an app that mixes phone photos into a library of its own.
+public final class PhotoKitImages: Sendable {
+    let manager = PHCachingImageManager()
+    /// Requests are issued off the main thread: each one costs a fraction of a millisecond,
+    /// and the overview asks for hundreds at once.
+    let queue = DispatchQueue(label: "FluidTimeline.PhotoKit", qos: .userInitiated)
+    private let decodeQueue = DispatchQueue(label: "FluidTimeline.Decode", qos: .userInitiated, attributes: .concurrent)
+
+    public init() {}
+
+    /// A phone photo by its PhotoKit identifier (looked up off the main thread).
+    public func request(localIdentifier: String, kind: MediaImageKind, inCloud: (@MainActor () -> Void)? = nil,
+                        handler: @escaping @MainActor (CGImage, Bool) -> Void) -> any MediaRequest {
+        request({ PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil).firstObject }, kind: kind,
+                inCloud: inCloud, handler: handler)
+    }
+
+    /// A phone photo the app already holds (no lookup by id). `inCloud`: see `request(_:kind:inCloud:handler:)`.
+    public func request(_ asset: PHAsset, kind: MediaImageKind, inCloud: (@MainActor () -> Void)? = nil,
+                        handler: @escaping @MainActor (CGImage, Bool) -> Void) -> any MediaRequest {
+        let box = SendableBox(asset)
+        return request({ box.value }, kind: kind, inCloud: inCloud, handler: handler)
+    }
+
+    /// Keeps grid tiles ready: `start` and `stop` are PhotoKit identifiers, `pixels` the tile's side.
+    public func cache(start: [String], stop: [String], pixels: Int, resetAll: Bool = false) {
+        let manager = manager
+        queue.async {
+            let size = CGSize(width: pixels, height: pixels), options = Self.tileOptions()
+            func assets(_ ids: [String]) -> [PHAsset] {
+                var out: [PHAsset] = []
+                if !ids.isEmpty { PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil).enumerateObjects { a, _, _ in out.append(a) } }
+                return out
+            }
+            if resetAll { manager.stopCachingImagesForAllAssets() }
+            let gone = assets(stop), new = assets(start)
+            if !gone.isEmpty { manager.stopCachingImages(for: gone, targetSize: size, contentMode: .aspectFill, options: options) }
+            if !new.isEmpty { manager.startCachingImages(for: new, targetSize: size, contentMode: .aspectFill, options: options) }
+        }
+    }
+
+    /// The options for tiles: caching and requesting must use the same ones, or the cache is not hit.
+    static func tileOptions() -> PHImageRequestOptions {
+        let options = PHImageRequestOptions()
+        options.deliveryMode = .opportunistic
+        options.resizeMode = .fast
+        options.isNetworkAccessAllowed = true
+        return options
+    }
+
+    /// `inCloud`: asks for what is on the phone only, and is called when the picture is in iCloud only (Optimize
+    /// iPhone Storage), so the caller can take it from somewhere faster. Nil: PhotoKit downloads it.
+    func request(_ asset: @escaping @Sendable () -> PHAsset?, kind: MediaImageKind,
+                 inCloud: (@MainActor () -> Void)? = nil,
+                 handler: @escaping @MainActor (CGImage, Bool) -> Void) -> any MediaRequest {
+        let request = Request(manager: manager)
+        let manager = manager
+        let decodeQueue = decodeQueue
+        queue.async {
+            guard !request.isCancelled, let asset = asset() else { return }
+            let options = PHImageRequestOptions()
+            options.deliveryMode = .opportunistic
+            options.isNetworkAccessAllowed = inCloud == nil
+            let size: CGSize
+            let mode: PHImageContentMode
+            switch kind {
+            case .thumbnail(let pixels):
+                options.resizeMode = .fast
+                size = CGSize(width: pixels, height: pixels)
+                mode = .aspectFill
+            case .full(let maxPixels):
+                options.resizeMode = .exact
+                size = CGSize(width: maxPixels, height: maxPixels)
+                mode = .aspectFit
+            case .original:
+                options.resizeMode = .none
+                size = PHImageManagerMaximumSize
+                mode = .default
+            }
+            let id = manager.requestImage(for: asset, targetSize: size, contentMode: mode,
+                                          options: options) { @Sendable image, info in
+                if image == nil, let inCloud, (info?[PHImageResultIsInCloudKey] as? Bool) == true, !request.isCancelled {
+                    DispatchQueue.main.async { if !request.isCancelled { inCloud() } }
+                }
+                guard let image, !request.isCancelled else { return }
+                let degraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
+                // Results can arrive on the main thread. Decode elsewhere, so the first
+                // frame that shows the image does not pay for it.
+                decodeQueue.async {
+                    guard !request.isCancelled, let ready = image.decodedUprightCGImage else { return }
+                    DispatchQueue.main.async {
+                        guard !request.isCancelled else { return }
+                        handler(ready, !degraded)
+                    }
+                }
+            }
+            request.started(id)
+        }
+        return request
+    }
+
+    final class Request: MediaRequest, @unchecked Sendable {
         private let lock = NSLock()
         private let manager: PHImageManager
         private var id: PHImageRequestID?
@@ -196,17 +261,6 @@ public final class PhotoKitLibrary: NSObject, MediaLibrary {
                 return self.id
             }
             if let id { manager.cancelImageRequest(id) }
-        }
-    }
-
-    private final class ChangeObserver: NSObject, PHPhotoLibraryChangeObserver {
-        private let handler: @MainActor (PHChange) -> Void
-        init(handler: @escaping @MainActor (PHChange) -> Void) { self.handler = handler }
-
-        func photoLibraryDidChange(_ changeInstance: PHChange) {
-            let change = SendableBox(changeInstance)
-            let handler = handler
-            DispatchQueue.main.async { handler(change.value) }
         }
     }
 }

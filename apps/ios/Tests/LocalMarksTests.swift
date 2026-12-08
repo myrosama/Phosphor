@@ -130,4 +130,20 @@ final class WallClockDSTTests: XCTestCase {
             XCTAssertEqual([c.hour, c.minute], [h, m], "\(h):\(m)")
         }
     }
+
+    /// W1: the phone list saved after a scan comes back whole on the next launch, marks and phone copies included.
+    func testPhoneListComesBackAsSaved() throws {
+        let user = "test-\(UUID().uuidString)"
+        defer { try? FileManager.default.removeItem(at: LocalPending.listFile(user)) }   // the app's caches stay as they were
+        let a = Asset(id: "local:A", isImage: true, isFavorite: false, date: Date(timeIntervalSince1970: 1_000_000), ratio: 0.75, durationMs: nil,
+                      livePhotoVideoId: "phone", city: nil, country: nil)
+        let b = Asset(id: "local:B", isImage: false, isFavorite: true, date: Date(timeIntervalSince1970: 1_000_005), ratio: 1.5, durationMs: 1200,
+                      livePhotoVideoId: nil, city: nil, country: nil)
+        LocalPending.saveList(user, ([(a, .waiting), (b, .processing)], ["cloud-1": "C"]))
+        let back = try XCTUnwrap(LocalPending.loadList(user))
+        XCTAssertEqual(back.items.map(\.0), [a, b])
+        XCTAssertEqual(back.items.map(\.1), [.waiting, .processing])
+        XCTAssertEqual(back.copies, ["cloud-1": "C"])
+        XCTAssertNil(LocalPending.loadList("someone-else"))
+    }
 }

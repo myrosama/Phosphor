@@ -104,6 +104,10 @@ public protocol MediaLibrary: AnyObject {
 
     /// A Live Photo's motion clip. Nil: it stays a still.
     func livePhotoMotion(at index: Int) async -> AVPlayerItem?
+
+    /// The photo the viewer shows now, told before its page and its neighbours ask for pictures: a library may serve
+    /// the neighbours after it.
+    func viewerFocusChanged(to index: Int)
 }
 
 public extension MediaLibrary {
@@ -113,6 +117,7 @@ public extension MediaLibrary {
     func playerItem(at index: Int) async -> AVPlayerItem? { nil }
     func videoPlaybackChanged(_ playing: Bool) {}
     func livePhotoMotion(at index: Int) async -> AVPlayerItem? { nil }
+    func viewerFocusChanged(to index: Int) {}
 }
 
 /// Groups dates into months. Expects dates in ascending order.

@@ -699,6 +699,7 @@ public final class ViewerController: UIViewController {
 
     private func updatePages() {
         guard library.count > 0 else { return }
+        library.viewerFocusChanged(to: currentIndex)
         let wanted = max(0, currentIndex - 1)...min(library.count - 1, currentIndex + 1)
         for (index, page) in pages where !wanted.contains(index) {
             page.prepareForReuse()
@@ -962,13 +963,14 @@ extension ViewerController {
         }
     }
 
-    /// The page came to rest: after a second there, its photo's original (fast swiping fetches nothing extra).
+    /// The page came to rest: a moment later, its photo's original, once its preview is in (the old app's timing;
+    /// fast swiping fetches nothing extra).
     private func settled() {
         dwell?.cancel()
         guard state == .open, library.count > 0, !library.item(at: currentIndex).isVideo else { return }
         let id = currentID
         dwell = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(1))
+            try? await Task.sleep(for: .milliseconds(200))
             guard let self, !Task.isCancelled, state == .open, currentID == id else { return }
             pages[currentIndex]?.loadOriginal()
         }

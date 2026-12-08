@@ -47,28 +47,69 @@ final class LocalPending {
     @ObservationIgnored weak var timeline: TimelineStore?
     /// Zustand je Kachel-Kennung
     private(set) var badges: [String: Badge] = [:]
+    /// Cloud photos whose phone copy is still on this iPhone: cloud id → PhotoKit id. The library draws those from the
+    /// phone (R12); the cloud copy only when the phone's is gone.
+    @ObservationIgnored private(set) var phoneCopies: [String: String] = [:]
+    /// Every photo on this iPhone by PhotoKit id, from the last scan: tiles ask PhotoKit with these directly (a lookup by
+    /// id per tile queued hundreds of fetches behind each other and left the dense levels empty).
+    @ObservationIgnored private(set) var phoneAssets: [String: PHAsset] = [:]
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var reloadTask: Task<Void, Never>?
     @ObservationIgnored private var marks = MarkState()
+    /// The last scan, shown at once on the next launch while PhotoKit is read again (W1: ~4 s for 6,000 photos).
+    @ObservationIgnored private var restoredList = false
 
     /// Signed out: nothing of the previous account's phone marks stays.
     func clear() {
         task?.cancel(); reloadTask?.cancel(); reloadTask = nil
-        badges = [:]; marks = MarkState()
+        badges = [:]; phoneCopies = [:]; phoneAssets = [:]; marks = MarkState(); restoredList = false
+        try? FileManager.default.removeItem(at: Self.listDir)   // every account's saved list
+    }
+
+    private nonisolated static var listDir: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("phone-list", isDirectory: true)
+    }
+    nonisolated static func listFile(_ user: String) -> URL {
+        listDir.appendingPathComponent(String(user.unicodeScalars.filter(CharacterSet.alphanumerics.contains)) + ".json")
+    }
+
+    /// The scan as saved: each photo with whether it waits (the marks settle again on apply, D48 fail closed).
+    private struct SavedList: Codable {
+        var items: [Asset]
+        var waiting: Set<String>
+        var copies: [String: String]
+    }
+
+    nonisolated static func saveList(_ user: String, _ c: (items: [(Asset, Badge)], copies: [String: String])) {
+        let saved = SavedList(items: c.items.map(\.0), waiting: Set(c.items.filter { $0.1 == .waiting }.map(\.0.id)), copies: c.copies)
+        guard let data = try? JSONEncoder().encode(saved) else { return }
+        try? FileManager.default.createDirectory(at: listDir, withIntermediateDirectories: true)
+        try? data.write(to: listFile(user), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    }
+
+    nonisolated static func loadList(_ user: String) -> (items: [(Asset, Badge)], copies: [String: String])? {
+        guard let data = try? Data(contentsOf: listFile(user)), let s = try? JSONDecoder().decode(SavedList.self, from: data) else { return nil }
+        return (s.items.map { ($0, s.waiting.contains($0.id) ? Badge.waiting : .processing) }, s.copies)
     }
 
     func refresh() {
         task?.cancel()
         task = Task { @MainActor in
+            if !restoredList, let user = timeline?.account, !user.isEmpty {
+                restoredList = true
+                let saved = await Task.detached(priority: .userInitiated) { Self.loadList(user) }.value
+                if let saved, badges.isEmpty { apply(saved, save: false) }
+            }
             try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled else { return }   // a newer refresh runs instead (never "no photos" for this)
-            guard let input = snapshot() else { return apply([]) }
+            guard let input = snapshot() else { return apply(([], [:])) }
             // PhotoKit is read off the main thread: a whole library (85,000 photos) takes a few hundred ms; a newer
             // refresh cancels this one, its PhotoKit pass included
             let work = Task.detached(priority: .userInitiated) { Self.collect(input) }
-            let items = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
+            let scan = await withTaskCancellationHandler { await work.value } onCancel: { work.cancel() }
             guard !Task.isCancelled else { return }
-            apply(items)
+            phoneAssets = scan.assets
+            apply((scan.items, scan.copies))
         }
     }
 
@@ -93,16 +134,28 @@ final class LocalPending {
                      cutoff: engine.fullLibrary ? nil : engine.importCutoff)
     }
 
-    private nonisolated static func collect(_ input: Input) -> [(Asset, Badge)] {
+    /// One PhotoKit pass. PhotoKit's objects are immutable snapshots, safe between threads (not marked `Sendable`).
+    private struct Scan: @unchecked Sendable {
+        let items: [(Asset, Badge)]
+        let copies: [String: String]
+        let assets: [String: PHAsset]
+    }
+
+    private nonisolated static func collect(_ input: Input) -> Scan {
         let o = PHFetchOptions()
         o.predicate = NSPredicate(format: "mediaType == %d OR mediaType == %d", PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
         o.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
         var out: [(Asset, Badge)] = []
+        var copies: [String: String] = [:]
+        var assets: [String: PHAsset] = [:]
         PHAsset.fetchAssets(with: o).enumerateObjects { a, _, stop in
             if Task.isCancelled { stop.pointee = true; return }
-            if let cutoff = input.cutoff, (a.creationDate ?? .distantPast) < cutoff { return }
             let lid = a.localIdentifier
+            assets[lid] = a
             let done = input.backedUp[lid]
+            // the version the timeline shows: the edited one where there is one
+            if let done { copies[done.edited ?? done.remote] = lid }
+            if let cutoff = input.cutoff, (a.creationDate ?? .distantPast) < cutoff { return }
             // schon gesichert und in der Zeitleiste → das Server-Objekt zeigt es. Bei Bearbeiteten zeigt die Zeitleiste
             // nur die Fassung oben auf dem Stapel, das Original selbst nie → auch nach der bearbeiteten Fassung schauen.
             if let r = done?.remote, input.inTimeline[r] != nil || input.hidden.contains(r) { return }
@@ -110,7 +163,7 @@ final class LocalPending {
             let badge: Badge = input.uploading[lid].map { .uploading($0) } ?? (done != nil ? .processing : .waiting)
             out.append((asset(a), badge))
         }
-        return out
+        return Scan(items: out, copies: copies, assets: assets)
     }
 
     /// A phone photo as the app's `Asset` (`local:` id, wall-clock date like the cloud's).
@@ -125,7 +178,14 @@ final class LocalPending {
                      livePhotoVideoId: a.mediaSubtypes.contains(.photoLive) ? "phone" : nil, city: nil, country: nil)
     }
 
-    private func apply(_ items: [(Asset, Badge)]) {
+    private func apply(_ collected: (items: [(Asset, Badge)], copies: [String: String]), save: Bool = true) {
+        let items = collected.items
+        phoneCopies = collected.copies
+        if save, let user = timeline?.account, !user.isEmpty {
+            Task.detached(priority: .utility) { Self.saveList(user, collected) }
+        }
+        let start = Date()
+        defer { PerfLog.slow("phone photos applied (\(items.count))", since: start) }
         let b = marks.settle(Dictionary(items.map { ($0.0.id, $0.1) }, uniquingKeysWith: { a, _ in a }), at: Date())
         if b != badges { badges = b; NotificationCenter.default.post(name: .localBadgesChanged, object: nil) }
         timeline?.setLocal(items.map(\.0))

@@ -13600,18 +13600,18 @@
         }
       }
     },
-    "On Wi-Fi a photo's original loads after a moment on it. On mobile data only when you zoom in, unless this is on." : {
+    "A photo's original loads a moment after it opens, on mobile data too, as before. Turn this off to load originals on mobile data only when you zoom in." : {
       "localizations" : {
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "On Wi-Fi a photo's original loads after a moment on it. On mobile data only when you zoom in, unless this is on."
+            "value" : "A photo's original loads a moment after it opens, on mobile data too, as before. Turn this off to load originals on mobile data only when you zoom in."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "По Wi‑Fi оригинал фото загружается, если немного задержаться на нём. По сотовой сети — только при увеличении, если этот параметр выключен."
+            "value" : "Оригинал фото загружается через мгновение после открытия, в том числе по сотовой сети, как раньше. Выключите, чтобы по сотовой сети оригинал загружался только при увеличении."
           }
         }
       }

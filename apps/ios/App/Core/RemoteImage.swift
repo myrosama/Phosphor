@@ -124,12 +124,15 @@ final class ImageCache: @unchecked Sendable {
     func load(_ id: String, _ size: ImmichClient.Size, next: Bool = false) async -> UIImage? {
         let key = "\(id)-\(size.rawValue)"
         if let i = get(key) { return i }
+        // a preload and the screen's own request go out apart: the core shares the download and serves it at the
+        // screen's class (joining the preload here would leave the photo on screen waiting behind the others)
+        let flight = next ? key + "#next" : key
         let entry: (task: Task<UIImage?, Never>, token: UUID) = lock.withLock {
-            if let e = inflight[key] { inflight[key]!.waiters += 1; return (e.task, e.token) }
+            if let e = inflight[flight] { inflight[flight]!.waiters += 1; return (e.task, e.token) }
             let token = UUID()
             let t = Task<UIImage?, Never> { [weak self] in
                 // nur den eigenen Eintrag entfernen (nach einem Abbruch kann schon ein neuer Download laufen)
-                defer { self?.lock.withLock { if self?.inflight[key]?.token == token { self?.inflight.removeValue(forKey: key) } } }
+                defer { self?.lock.withLock { if self?.inflight[flight]?.token == token { self?.inflight.removeValue(forKey: flight) } } }
                 if id.hasPrefix(LocalPending.prefix) {
                     let img = await LocalPending.image(String(id.dropFirst(LocalPending.prefix.count)), size)
                     if let img { self?.set(key, img) }
@@ -148,16 +151,16 @@ final class ImageCache: @unchecked Sendable {
                 self.set(key, frame)
                 return frame
             }
-            inflight[key] = (t, 1, token)
+            inflight[flight] = (t, 1, token)
             return (t, token)
         }
         return await withTaskCancellationHandler {
             await entry.task.value
         } onCancel: { [weak self] in
             self?.lock.withLock {
-                guard var e = self?.inflight[key], e.token == entry.token else { return }
+                guard var e = self?.inflight[flight], e.token == entry.token else { return }
                 e.waiters -= 1
-                if e.waiters <= 0 { e.task.cancel(); self?.inflight.removeValue(forKey: key) } else { self?.inflight[key] = e }
+                if e.waiters <= 0 { e.task.cancel(); self?.inflight.removeValue(forKey: flight) } else { self?.inflight[flight] = e }
             }
         }
     }

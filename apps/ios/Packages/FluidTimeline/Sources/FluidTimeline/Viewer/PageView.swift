@@ -1,4 +1,5 @@
 #if canImport(UIKit)
+import SwiftUI
 import UIKit
 
 /// One photo in the viewer, with pinch and double-tap zoom.
@@ -17,10 +18,12 @@ final class PageView: UIView {
     private var request: (any MediaRequest)?
     private var detailRequest: (any MediaRequest)?
     private var dwellRequest: (any MediaRequest)?
-    /// Shown while an original is on its way (after a short wait, so a fast one never flashes it), as in Photos.
-    private let loading = Glass.capsule()
-    private let spinner = UIActivityIndicatorView(style: .medium)
+    /// Shown while a picture is on its way for more than 2 s (the old app's ring).
+    private let loading = LoadingMark()
     private var loadingDelay: Task<Void, Never>?
+    /// The preview is in: the original may follow (`loadOriginal` waits for it, as the old app did).
+    private var previewArrived = false
+    private var wantsOriginal = false
     private var imagePixels = 0
     private weak var library: (any MediaLibrary)?
 
@@ -48,10 +51,6 @@ final class PageView: UIView {
         playerView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         imageView.addSubview(playerView)
         addSubview(playButton)
-        loading.contentView.addSubview(spinner)
-        loading.alpha = 0
-        loading.isUserInteractionEnabled = false
-        spinner.startAnimating()
         addSubview(loading)
     }
 
@@ -74,11 +73,18 @@ final class PageView: UIView {
         detailRequest = nil
         dwellRequest?.cancel()
         dwellRequest = nil
+        previewArrived = false
+        wantsOriginal = false
         let id = item.id
-        request = library.requestImage(at: index, kind: .full(maxPixels: maxPixels)) { [weak self] image, _ in
+        request = library.requestImage(at: index, kind: .full(maxPixels: maxPixels)) { [weak self] image, final in
             guard let self, itemID == id else { return }
             show(image)
+            guard final, !previewArrived else { return }
+            previewArrived = true
+            if dwellRequest == nil, detailRequest == nil { setLoading(false) }
+            if wantsOriginal { loadOriginal() }
         }
+        setLoading(request?.isPending == true)
         setNeedsLayout()
         layoutIfNeeded()
     }
@@ -96,25 +102,24 @@ final class PageView: UIView {
     /// `id`: the item's id there (a phone photo whose upload landed is now its cloud copy).
     func move(to index: Int, id: String) { self.index = index; itemID = id }
 
+    /// The ring shows when a load passes 2 s, fills when it ends (the old app's `withRing`).
     private func setLoading(_ on: Bool) {
         loadingDelay?.cancel()
-        guard on else {
-            UIView.animate(withDuration: 0.2) { self.loading.alpha = 0 }
-            return
-        }
+        guard on else { return loading.finish() }
         loadingDelay = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(350))
+            try? await Task.sleep(for: .seconds(2))
             guard let self, !Task.isCancelled else { return }
-            UIView.animate(withDuration: 0.2) { self.loading.alpha = 1 }
-            // an original that never comes (the network went): the indicator does not stay for ever
+            loading.start()
+            // a picture that never comes (the network went): the ring does not stay for ever
             try? await Task.sleep(for: .seconds(30))
             guard !Task.isCancelled else { return }
-            UIView.animate(withDuration: 0.2) { self.loading.alpha = 0 }
+            loading.hide()
         }
     }
 
     func prepareForReuse() {
-        setLoading(false)
+        loadingDelay?.cancel()
+        loading.hide()
         request?.cancel()
         detailRequest?.cancel()
         dwellRequest?.cancel()
@@ -128,10 +133,15 @@ final class PageView: UIView {
         playerView.alpha = 0
     }
 
-    private func show(_ image: CGImage) {
+    /// `fade`: the original replacing the preview, swapped in quietly as the old app did (0.2 s).
+    private func show(_ image: CGImage, fade: Bool = false) {
         guard image.width * image.height >= imagePixels else { return }
         imagePixels = image.width * image.height
-        imageView.image = UIImage(cgImage: image)
+        let picture = UIImage(cgImage: image)
+        guard fade, imageView.image != nil else { return imageView.image = picture }
+        UIView.transition(with: imageView, duration: 0.2, options: [.transitionCrossDissolve, .curveEaseOut]) {
+            self.imageView.image = picture
+        }
     }
 
     var image: UIImage? { imageView.image }
@@ -164,11 +174,10 @@ final class PageView: UIView {
         playButton.bounds.size = CGSize(width: 64, height: 64)
         playButton.center = CGPoint(x: bounds.midX, y: bounds.midY)
         // the photo's bottom trailing corner, kept clear of the filmstrip and the toolbar (and on screen when zoomed)
-        let r = imageRect.intersection(bounds), side: CGFloat = 34
+        let r = imageRect.intersection(bounds), side: CGFloat = 24
         let floor = bounds.height - safeAreaInsets.bottom - 118
-        loading.frame = CGRect(x: max(r.maxX, side + 16) - side - 12, y: min(max(r.maxY, side + 16), floor) - side - 8,
+        loading.frame = CGRect(x: max(r.maxX, side + 20) - side - 10, y: min(max(r.maxY, side + 20), floor) - side - 10,
                                width: side, height: side)
-        spinner.center = CGPoint(x: side / 2, y: side / 2)
         applyInfoTransform()
     }
 
@@ -220,22 +229,24 @@ final class PageView: UIView {
     private func loadDetailIfNeeded() {
         guard detailRequest == nil, scrollView.zoomScale > 1.3, let library, index >= 0 else { return }
         let id = itemID
-        detailRequest = library.requestImage(at: index, kind: .original(zoomed: true)) { [weak self] image, _ in
+        detailRequest = library.requestImage(at: index, kind: .original(zoomed: true)) { [weak self] image, final in
             guard let self, itemID == id else { return }
-            show(image)
-            setLoading(false)
+            show(image, fade: final)
+            if final { setLoading(false) }   // a phone photo's quick first picture comes before the sharp one
         }
         setLoading(detailRequest?.isPending == true)
     }
 
-    /// After a moment on the photo: the original, swapped in without a jump (it fills the same frame).
+    /// After a moment on the photo: the original, swapped in without a jump (it fills the same frame). It waits for the
+    /// preview, so the two never compete for the connection.
     func loadOriginal() {
+        guard previewArrived else { wantsOriginal = true; return }
         guard dwellRequest == nil, detailRequest == nil, let library, index >= 0 else { return }
         let id = itemID
-        dwellRequest = library.requestImage(at: index, kind: .original(zoomed: false)) { [weak self] image, _ in
+        dwellRequest = library.requestImage(at: index, kind: .original(zoomed: false)) { [weak self] image, final in
             guard let self, itemID == id else { return }
-            show(image)
-            setLoading(false)
+            show(image, fade: final)
+            if final { setLoading(false) }   // a phone photo's quick first picture comes before the sharp one
         }
         setLoading(dwellRequest?.isPending == true)
     }
@@ -249,6 +260,74 @@ extension PageView: UIScrollViewDelegate {
         playButton.alpha = isZoomed ? 0 : 1 - infoProgress
         loadDetailIfNeeded()
         onZoom?()
+    }
+}
+/// The old app's loading mark, its own SwiftUI code (the operator wanted it back as it was, 2026-12-08): a ring whose
+/// pie creeps towards 90 % while waiting (the real share is unknown) and fills when the picture arrives.
+struct LoadingRing: View {
+    var done = false
+    @State private var shown = Date()
+    var body: some View {
+        SwiftUI.TimelineView(.periodic(from: .now, by: 1.0 / 30)) { t in   // the package has a TimelineView of its own
+            let p = done ? 1 : 0.9 * (1 - exp(-t.date.timeIntervalSince(shown) / 2.5))
+            ZStack {
+                Circle().stroke(.white, lineWidth: 2)
+                Wedge(fraction: p).fill(.white).padding(4)
+            }
+        }
+        .frame(width: 24, height: 24)
+        .shadow(color: .black.opacity(0.4), radius: 2)
+        .onAppear { shown = Date() }
+        .accessibilityLabel(localized("Loading"))
+    }
+    private struct Wedge: Shape {
+        var fraction: Double
+        func path(in r: CGRect) -> Path {
+            var p = Path()
+            let c = CGPoint(x: r.midX, y: r.midY)
+            p.move(to: c)
+            p.addArc(center: c, radius: r.width / 2, startAngle: .degrees(-90), endAngle: .degrees(-90 + 360 * fraction), clockwise: false)
+            p.closeSubpath()
+            return p
+        }
+    }
+}
+
+/// Holds the old ring in the page: a fresh one each time it shows (its creep starts then), filled when done.
+@MainActor
+final class LoadingMark: UIView {
+    private var host: UIHostingController<LoadingRing>?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        alpha = 0
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+    func start() {
+        host?.view.removeFromSuperview()
+        let ring = UIHostingController(rootView: LoadingRing())
+        ring.view.backgroundColor = .clear
+        ring.view.frame = bounds
+        ring.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        addSubview(ring.view)
+        host = ring
+        UIView.animate(withDuration: 0.2, delay: 0, options: .curveEaseIn) { self.alpha = 1 }
+    }
+
+    /// The picture arrived: the pie fills, and the mark goes 0.3 s later. Not shown: nothing to do.
+    func finish() {
+        guard alpha > 0, let host else { return }
+        host.rootView = LoadingRing(done: true)
+        UIView.animate(withDuration: 0.2, delay: 0.3, options: .curveEaseOut) { self.alpha = 0 }
+    }
+
+    func hide() {
+        alpha = 0
+        host?.view.removeFromSuperview()
+        host = nil
     }
 }
 #endif

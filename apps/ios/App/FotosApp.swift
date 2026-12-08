@@ -11,6 +11,7 @@ struct FotosApp: App {
         BackupEngine.registerBackgroundTask()
         BackgroundUploader.shared.reconnect()   // Ergebnisse von Übertragungen aus früheren Sitzungen abholen
         PerfLog.start()
+        _ = Connectivity.shared   // its first path update arrives before the first photo opens: D44 sees the Wi-Fi (R4)
         Diagnostics.shared.start()   // Hänger-/Absturzberichte von iOS (MetricKit)
         #if DEBUG
         // Simulator-Test „lokale Kopie bevorzugen“: simctl kann vollen Fotozugriff nicht setzen → Systemdialog

@@ -8,7 +8,7 @@ struct SettingsScreen: View {
     @State private var engine = BackupEngine.shared
     @State private var confirmSignOut = false
     @State private var showBackup = false
-    @AppStorage(CoreMediaLibrary.originalsOnMobileData) private var originalsOnMobile = false
+    @AppStorage(CoreMediaLibrary.originalsOnMobileData) private var originalsOnMobile = true
 
     var body: some View {
         @Bindable var app = app
@@ -44,7 +44,7 @@ struct SettingsScreen: View {
                 Section {
                     Toggle(isOn: $originalsOnMobile) { Label("Download originals on mobile data", systemImage: "antenna.radiowaves.left.and.right") }
                 } header: { Text("Viewing") } footer: {
-                    Text("On Wi-Fi a photo's original loads after a moment on it. On mobile data only when you zoom in, unless this is on.")
+                    Text("A photo's original loads a moment after it opens, on mobile data too, as before. Turn this off to load originals on mobile data only when you zoom in.")
                 }
 
                 Section {
