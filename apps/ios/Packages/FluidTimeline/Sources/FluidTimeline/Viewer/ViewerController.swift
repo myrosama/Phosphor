@@ -272,7 +272,8 @@ public final class ViewerController: UIViewController {
         let stride = bounds.width + Self.pageGap
         pager.frame = CGRect(x: 0, y: 0, width: stride, height: bounds.height)
         pager.contentSize = CGSize(width: stride * CGFloat(library.count), height: bounds.height)
-        pager.contentOffset.x = stride * CGFloat(currentIndex)
+        // never under the finger or mid-glide: setting it there stopped the pager halfway between two photos (C1)
+        if !pager.isDragging, !pager.isDecelerating { pager.contentOffset.x = stride * CGFloat(currentIndex) }
         for (index, page) in pages { layout(page, at: index) }
         infoPanel.bounds.size = CGSize(width: bounds.width, height: bounds.height * 0.55)
         if state == .open { updatePages() }

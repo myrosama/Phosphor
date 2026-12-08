@@ -182,6 +182,56 @@ final class LibraryK8Tests: XCTestCase {
         shot("lp3-after-hold")
     }
 
+    /// Paging between photos: a slow half swipe, held (frames are taken from outside meanwhile).
+    func testHalfSwipe() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(en)"]
+        app.launch()
+        XCTAssert(app.staticTexts["Library"].waitForExistence(timeout: 30))
+        sleep(4)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3)).tap()
+        sleep(3)
+        for _ in 0..<2 {
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5))
+            start.press(forDuration: 0.1, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.45, dy: 0.5)),
+                        withVelocity: 80, thenHoldForDuration: 2.5)
+            sleep(2)
+        }
+    }
+
+    /// C1 (W5, R3): after every swipe the viewer comes to rest on one page. Fast flicks, slow drags, quick pairs.
+    func testSwipesSettleOnAPage() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(en)"]
+        app.launch()
+        XCTAssert(app.staticTexts["Library"].waitForExistence(timeout: 30))
+        sleep(4)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3)).tap()
+        sleep(3)
+        let width = app.windows.firstMatch.frame.width
+        let mid = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        func swipe(_ style: Int, _ i: Int) {
+            switch style {
+            case 0: app.swipeLeft()
+            case 1: mid.press(forDuration: 0.05, thenDragTo: mid.withOffset(CGVector(dx: -width * 0.6, dy: 0)), withVelocity: 300, thenHoldForDuration: 0)
+            case 2: app.swipeLeft(); usleep(150_000); app.swipeLeft()
+            default: mid.press(forDuration: 0.05, thenDragTo: mid.withOffset(CGVector(dx: width * 0.3, dy: 8)), withVelocity: 600, thenHoldForDuration: 0)
+            }
+        }
+        for i in 0..<16 {
+            swipe(i % 4, i)
+            sleep(1)
+            // a page at rest fits the screen; a pager stuck between pages shows two, each cut by an edge
+            let pages = app.images.matching(NSPredicate(format: "label == 'Photo' OR label == 'Video'")).allElementsBoundByIndex
+                .map { $0.frame }.filter { $0.maxX > 1 && $0.minX < width - 1 }
+            let cut = pages.filter { $0.minX < -1 || $0.maxX > width + 1 }
+            if !cut.isEmpty { shot("stuck-\(i)-style-\(i % 4)") }
+            XCTAssert(cut.isEmpty, "swipe \(i) (style \(i % 4)): pages \(pages)")
+        }
+    }
+
     private func shot(_ name: String) {
         let a = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         a.name = name
