@@ -57,17 +57,25 @@ final class BackupEngine {
     /// Für welchen Server der Nutzer dem Backup zugestimmt hat (GitHub-Issue #11): nichts wird hochgeladen, bevor er
     /// einmal „Backup einschalten“ gewählt hat, und nach einem Serverwechsel wird erneut gefragt.
     private(set) var consentedServer = UserDefaults.standard.string(forKey: "backup.consentedServer")
+    /// The account the person agreed to back up to. Consent belongs to the account, not to the address it is reached
+    /// at: the worker's own host and api.daemonclient.uz are the same server, and the change of address asked again
+    /// (a "Not now" there turned the backup off, 2026-12-08).
+    private(set) var consentedAccount = UserDefaults.standard.string(forKey: "backup.consentedAccount")
     var needsConsent: Bool {
-        guard enabled, !hardOff, let s = ImmichClient.shared.baseURL?.absoluteString else { return false }
-        // wer schon gesichert hat (ältere Fassung), muss nicht nochmal zustimmen
-        if consentedServer == nil, lastRun != nil { consentedServer = s; UserDefaults.standard.set(s, forKey: "backup.consentedServer") }
-        return consentedServer != s
+        guard enabled, !hardOff, ImmichClient.shared.baseURL != nil,
+              let account = LocalPending.shared.timeline?.account, !account.isEmpty else { return false }
+        // who agreed before (to a server address, or an older version that backed up without asking) keeps that
+        if consentedAccount == nil, consentedServer != nil || lastRun != nil { remember(account) }
+        return consentedAccount != account
     }
     func consent(_ yes: Bool) {
-        consentedServer = ImmichClient.shared.baseURL?.absoluteString
-        UserDefaults.standard.set(consentedServer, forKey: "backup.consentedServer")
+        if let account = LocalPending.shared.timeline?.account, !account.isEmpty { remember(account) }
         enabled = yes
         if yes { start() }
+    }
+    private func remember(_ account: String) {
+        consentedAccount = account
+        UserDefaults.standard.set(account, forKey: "backup.consentedAccount")
     }
     /// Pausiert bis (wie iCloud-Fotos „Pausieren“: einen Tag lang, auch nachts im Hintergrund); nil = läuft.
     private(set) var pausedUntil = UserDefaults.standard.object(forKey: "backup.pausedUntil") as? Date
@@ -236,9 +244,15 @@ final class BackupEngine {
 
     /// Beim Öffnen der App: jedes Mal abgleichen (nur Neues kostet Zeit), höchstens alle 30 s.
     func runIfDue() {
-        guard enabled, !paused, !running, !needsConsent, Date().timeIntervalSince(lastRun ?? .distantPast) > 30 else { return }
+        // E2: why no run began, once per reason (the log showed no run for a day and no reason)
+        let why = !enabled ? "backup off" : paused ? "paused" : running ? "already running (\(phase))" : needsConsent ? "waiting for consent"
+            : Date().timeIntervalSince(lastRun ?? .distantPast) <= 30 ? nil : ""
+        if let why, !why.isEmpty, why != lastSkip { lastSkip = why; PerfLog.mark("backup not started: \(why)") }
+        guard why == "" else { return }
+        lastSkip = nil
         start()
     }
+    private var lastSkip: String?
 
     /// Neues Foto oder Bildschirmfoto, während die App offen ist (LibraryWatcher) → gleich sichern.
     func libraryChanged() {
@@ -303,9 +317,15 @@ final class BackupEngine {
         problems = []; total = 0; finished = 0; uploaded = 0; duplicates = 0; failed = 0; current = ""
         phase = .scanning
         let auth = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
-        guard auth == .authorized || auth == .limited else { phase = .failed(String(localized: "Kein Zugriff auf Fotos – in den Einstellungen erlauben.")); return }
+        guard auth == .authorized || auth == .limited else {
+            PerfLog.mark("backup run: no photo access")
+            phase = .failed(String(localized: "Kein Zugriff auf Fotos – in den Einstellungen erlauben.")); return
+        }
         let api = ImmichClient.shared
-        guard let me = try? await api.me() else { phase = .failed(String(localized: "Server nicht erreichbar")); return }
+        guard let me = try? await api.me() else {
+            PerfLog.mark("backup run: server not reachable (me)")
+            phase = .failed(String(localized: "Server nicht erreichbar")); return
+        }
         loadState(user: me.id)
 
         let opts = PHFetchOptions()
@@ -320,6 +340,7 @@ final class BackupEngine {
             if a.mediaType == .image || a.mediaType == .video, self.state[a.localIdentifier] == nil { todo.append(a) }
         }
         total = todo.count
+        PerfLog.mark("backup run: \(todo.count) not backed up\(fullLibrary || importCutoff == nil ? "" : " (after the import cutoff)")")
         let inFlight = await BackgroundUploader.shared.activeLocalIDs()
         background = inFlight.count
         await Self.sweepLeftovers()
@@ -334,6 +355,7 @@ final class BackupEngine {
         if v2Enabled {
             // never a silent v1 run when v2 was asked for: a library meant to be all v2 stays v2 (D42)
             if !list.isEmpty, !(await CoreBridge.v2Uploads()) {
+                PerfLog.mark("backup run: v2 uploads not available")
                 phase = .failed(String(localized: "Sicherung im neuen Format gerade nicht möglich"))
                 return
             }
