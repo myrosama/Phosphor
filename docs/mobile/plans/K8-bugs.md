@@ -358,3 +358,21 @@ asking for its picture.
 4. R10: the info panel and map.
 5. R16: share.
 
+### 2026-12-12: the backup crashed the app (my slip, fixed)
+
+- **The operator:** *"The app is crashing when enabled backup on phone app"*.
+- **The phone's crash reports:** 2026-12-10 09:16 to 2026-12-11 07:16, one every 15 minutes (each background
+  backup attempt), all the same.
+- **The crash:** `EXC_BREAKPOINT` in `_dispatch_assert_queue_fail`, from the data handler of
+  `PHAssetResourceManager.requestData` inside `BackupEngine.write`.
+- **Cause:** the cancellable download (E2, `1471009`) made its handlers inside the main actor's code, so Swift 6
+  checks at run time that they run there. PhotoKit calls them on its own queue, and the check traps on the first
+  photo a run fetches. Gate 2 on the phone had not run a backup since; the backup was off until the operator
+  switched it on.
+- **Fix:** the two handlers are `@Sendable` (not tied to the main actor); the write error is kept by the request
+  object. Built and installed 2026-12-12 12:43; checking on the phone waits for the operator (it was locked).
+- **Also found:** an uncommitted one-letter typo in `LoginView.swift` from 2026-12-09 (`false` → `fals`) broke
+  the build; restored.
+- **Lesson:** any closure handed to a framework that calls back on its own queue, from code on the main actor,
+  is marked `@Sendable`. Check with a real run on the phone before calling it done.
+

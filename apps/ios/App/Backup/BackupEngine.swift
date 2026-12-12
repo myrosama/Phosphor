@@ -761,6 +761,8 @@ final class BackupEngine {
 
     /// The original into `url`. Cancellable: a stopped run used to wait here for good on an iCloud download (`writeData`
     /// cannot be cancelled), so the engine stayed "running" and no later run began (E2: no batch for a day).
+    /// PhotoKit calls the handlers below on its own queues: they are `@Sendable`, so not tied to the main actor (one
+    /// made inside the main actor's code is checked to run there, and the backup crashed on its first photo, 2026-12-10).
     private static func write(_ res: PHAssetResource, to url: URL, network: Bool) async throws {
         let o = PHAssetResourceRequestOptions()
         o.isNetworkAccessAllowed = network
@@ -771,13 +773,12 @@ final class BackupEngine {
         let request = DataRequest()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
-                var failed: Error?
-                let id = manager.requestData(for: res, options: o, dataReceivedHandler: { data in
-                    do { try file.write(contentsOf: data) } catch { failed = error }
-                }) { err in
+                let id = manager.requestData(for: res, options: o, dataReceivedHandler: { @Sendable data in
+                    do { try file.write(contentsOf: data) } catch { request.fail(error) }
+                }, completionHandler: { @Sendable err in
                     if let err { c.resume(throwing: network ? err : BackupError.onlyInICloud) }
-                    else if let failed { c.resume(throwing: failed) } else { c.resume() }
-                }
+                    else if let failed = request.failure { c.resume(throwing: failed) } else { c.resume() }
+                })
                 if request.started(id) { manager.cancelDataRequest(id) }   // cancelled before it began
             }
         } onCancel: {
@@ -790,9 +791,12 @@ final class BackupEngine {
         private let lock = NSLock()
         private var id: PHAssetResourceDataRequestID?
         private var cancelled = false
+        private var error: Error?
         /// true: cancelled already, stop it now.
         func started(_ id: PHAssetResourceDataRequestID) -> Bool { lock.withLock { self.id = id; return cancelled } }
         func cancel() -> PHAssetResourceDataRequestID? { lock.withLock { cancelled = true; return id } }
+        func fail(_ error: Error) { lock.withLock { self.error = self.error ?? error } }
+        var failure: Error? { lock.withLock { error } }
     }
 
     /// Dateien ohne Zeitzone (Videos, Bildschirmfotos, PNG) – sonst zeigt Immich UTC. Gilt auch für bearbeitete Fassungen.
