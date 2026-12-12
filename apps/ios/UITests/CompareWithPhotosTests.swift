@@ -1,0 +1,79 @@
+import XCTest
+
+/// Apple's Photos and ours on the same Simulator, the same screens, for the operator's "compare elements and tiny
+/// details" (2026-12-13). Screenshots only; nothing is changed in either app. The shots stay on the Mac.
+final class CompareWithPhotosTests: XCTestCase {
+    override func setUp() { continueAfterFailure = true }
+
+    func testPhotosScreens() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        walk(XCUIApplication(bundleIdentifier: "com.apple.mobileslideshow"), prefix: "apple")
+    }
+
+    func testOurScreens() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(en)"]
+        walk(app, prefix: "ours")
+    }
+
+    private func walk(_ app: XCUIApplication, prefix: String) {
+        app.launch()
+        sleep(5)
+        for name in ["Continue", "Not Now", "OK"] where app.buttons[name].exists { app.buttons[name].tap(); sleep(1) }
+        if app.buttons["Library"].exists { app.buttons["Library"].tap(); sleep(2) }
+        frames(app, "\(prefix) library")
+        shot(app, "\(prefix)-1-library")
+        app.swipeDown(velocity: .slow); sleep(1)
+        frames(app, "\(prefix) scrolled")
+        shot(app, "\(prefix)-2-scrolled")
+        app.pinch(withScale: 4, velocity: 2); sleep(2)
+        app.pinch(withScale: 4, velocity: 2); sleep(2)
+        shot(app, "\(prefix)-3-one-column")
+        let middle = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45))
+        middle.press(forDuration: 1.3); sleep(1)
+        frames(app, "\(prefix) hold")
+        shot(app, "\(prefix)-4-hold")
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.04)).tap(); sleep(1)   // the status bar closes the menu
+        middle.tap(); sleep(2)
+        frames(app, "\(prefix) viewer")
+        shot(app, "\(prefix)-5-viewer")
+        middle.tap(); sleep(1)
+        shot(app, "\(prefix)-6-viewer-tapped")
+        middle.tap(); sleep(1)
+        app.swipeUp(velocity: .slow); sleep(2)
+        frames(app, "\(prefix) info")
+        shot(app, "\(prefix)-7-info")
+        app.swipeDown(velocity: .slow); sleep(1)
+        app.swipeDown(velocity: .fast); sleep(2)
+        shot(app, "\(prefix)-8-closed")
+        if app.buttons["Select"].exists { app.buttons["Select"].tap(); sleep(1); middle.tap(); sleep(1) }
+        frames(app, "\(prefix) select")
+        shot(app, "\(prefix)-9-select")
+        if app.buttons["Cancel"].exists { app.buttons["Cancel"].tap(); sleep(1) }
+        if app.buttons["Collections"].exists { app.buttons["Collections"].tap(); sleep(2) }
+        shot(app, "\(prefix)-10-collections")
+        if app.buttons["Search"].exists { app.buttons["Search"].tap(); sleep(2) }
+        shot(app, "\(prefix)-11-search")
+        if app.buttons["Library"].exists { app.buttons["Library"].tap(); sleep(1) }
+    }
+
+    /// The buttons and texts on screen with their frames, for exact comparison.
+    private func frames(_ app: XCUIApplication, _ title: String) {
+        var out = ["FRAMES \(title):"]
+        for e in app.buttons.allElementsBoundByIndex.prefix(40) where !e.frame.isEmpty && e.frame.width < 600 && !e.label.hasPrefix("Photo,") {
+            out.append("  button '\(e.label)' \(e.identifier) \(Int(e.frame.minX)),\(Int(e.frame.minY)) \(Int(e.frame.width))x\(Int(e.frame.height))")
+        }
+        for e in app.staticTexts.allElementsBoundByIndex.prefix(20) where !e.frame.isEmpty {
+            out.append("  text '\(e.label.prefix(30))' \(Int(e.frame.minX)),\(Int(e.frame.minY)) \(Int(e.frame.width))x\(Int(e.frame.height))")
+        }
+        print(out.joined(separator: "\n"))
+    }
+
+    private func shot(_ app: XCUIApplication, _ name: String) {
+        let a = XCTAttachment(screenshot: app.screenshot())
+        a.name = name
+        a.lifetime = .keepAlways
+        add(a)
+    }
+}

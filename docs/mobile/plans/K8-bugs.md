@@ -376,3 +376,25 @@ asking for its picture.
 - **Lesson:** any closure handed to a framework that calls back on its own queue, from code on the main actor,
   is marked `@Sendable`. Check with a real run on the phone before calling it done.
 
+
+## Details against Photos (the operator, 2026-12-13: *"compare elements and tiny details of our app with the original iphone app and fix"*)
+
+Method: `UITests/CompareWithPhotosTests.swift` walks Apple's Photos and ours on the same Simulator (iPhone 18 Pro,
+402 × 874 pt) through the same screens and prints every button's frame. The operator's phone screenshots of
+Photos at the year level (2026-12-13) add what the Simulator's small library cannot show. Frames are in points,
+x,y w×h. The shots stay on the Mac.
+
+| # | Where | Photos | Ours | Proposed |
+|---|---|---|---|---|
+| D1 | Tab bar | Library/Collections at y 795 (54 tall), Search 319,791 62×62 | y 784, Search 320,772: **19 pt higher** (also on the phone: screenshots 13 against 15) | Lower it to Photos' place |
+| D2 | Library header | `[Sort and Filter]` 252,66 35×34 (filter icon) then `[Select]` 308,66 73×36. On the phone at the year level: `[account]` `[Select]` | `[Select]` 248,66 80×44 then `[…]` 338,66 44×44 | Icon button left of Select, filter icon, Photos' sizes (36 tall) |
+| D3 | Select mode | Header `[filter] [… ] [✕]` (Cancel is a 36×36 ✕); the subtitle keeps the date; bottom: Share 38×38, a **"Show Selected (1)"** button, Delete, at y 803 | Header `[Cancel]` (text, 84×44) `[…]`; subtitle "1 Selected"; bottom: 58×58 buttons at y 778 and the text "1 Photo Selected" | As Photos |
+| D4 | Hold menu | Top row **Copy · Duplicate · Hide**; then Share, Favorite; Add To ›, Adjust Info ›; Delete | Top row Share · Favorite · Delete; then Copy, Hide, Add to Album | Photos' order; "Adjust Info" opens our date and place sheets; no Duplicate (the cloud has no copy action) |
+| D5 | Viewer bars | Back 16,62 44×44; "…" 346,66 **36×36**; bottom buttons 38×38 at y 803 (Share · Favorite Info Edit · Delete) | Back 20,66; "…" 338,66 44×44; bottom buttons 48 at y 798 | Photos' sizes and places; no Edit (we have no editor) |
+| D6 | Info panel (= R10) | Caption field; date card with **Adjust** and the file name; camera and format badge (JPEG); lens, MP, dimensions, size; ISO · focal length · exposure · aperture · shutter row; location / map; keywords. Date written "Saturday • 5 Dec 2026 • 12:02" | Date card ("Monday • 7 Dec 2026 at 18:22") and "Photo / 1 MP • 750 × 1000" only | R10, already planned: as Photos, with the metadata the backup keeps |
+| D7 | Collections, Search | Large title right under the status bar, the buttons on the title's line (Collections: `[…] [account]`) | An empty bar row above the title: the title sits **~55 pt lower**; Collections' `[+] [avatar]` above it. Search field: Photos has a mic and a ✕ (close), placeholder "Search your library…" | Title and buttons on one line; the search field as Photos' |
+| D8 | Library while scrolling (phone) | The tab bar turns into `[Library icon] [Years · Months · All] [Search]` | The tabs stay | Build it: the level picker in the bar, as Photos |
+| D9 | Year level, the newest end | The grid runs down to the tab bar | A black band (the operator's screenshot) | Fixed in 2a (a block never drawn); to confirm on the phone |
+| D10 | Library subtitle | Semibold, the label colour ("5 Dec 2026") | Lighter, secondary colour | Photos' weight and colour |
+
+Proposed order: D1, D2, D3, D10, D4, D5, D7 (small, each a few lines), then D8, then D6 (R10).
