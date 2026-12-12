@@ -85,6 +85,20 @@ enum AssetActions {
         }
     }
 
+    /// D50: from the phone and from the cloud. The phone's copies go first (iOS asks); a "no" there keeps every copy.
+    /// `done` runs once they are gone (the grid drops the tiles then, not before an answer).
+    static func deleteEverywhere(_ ids: [String], app: AppModel, timeline: TimelineStore, done: (() -> Void)? = nil) {
+        let cloud = ids.filter { !$0.hasPrefix(LocalPending.prefix) }
+        let phone = ids.compactMap { $0.hasPrefix(LocalPending.prefix) ? String($0.dropFirst(LocalPending.prefix.count)) : LocalPending.shared.phoneCopies[$0] }
+        Task { @MainActor in
+            guard await PhoneActions.delete(phone) else { return }
+            if !cloud.isEmpty { deleteForever(cloud, app: app, timeline: timeline) }
+            else { app.toast(ids.count == 1 ? String(localized: "Gelöscht") : String(localized: "\(ids.count) gelöscht")) }
+            LocalPending.shared.refresh()
+            done?()
+        }
+    }
+
     /// Endgültig: der Worker hat noch keinen Papierkorb (SPEC D30, CONTRACT_V2 §5b) – nur nach der Rückfrage.
     static func deleteForever(_ ids: [String], app: AppModel, timeline: TimelineStore) {
         ids.forEach(timeline.remove)
@@ -399,7 +413,7 @@ private struct ConfirmDialogs: ViewModifier {
                 }
             case .confirmDeleteForever(let a, let done):
                 Button(String(localized: "\(AssetActions.noun(a)) löschen"), role: .destructive) {
-                    AssetActions.deleteForever(a.map(\.id), app: app, timeline: timeline); done()
+                    AssetActions.deleteEverywhere(a.map(\.id), app: app, timeline: timeline, done: done)   // D50
                 }
             default: EmptyView()
             }

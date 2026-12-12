@@ -110,3 +110,23 @@ cloud copy goes for good behind the warning; the Linux machine is asked to bring
 | 6 | The item model's edges: paired by checksum, a phone copy or a cloud copy deleted, the phone always preferred | M | proposed |
 
 Each step is checked on the phone against the targets above before the next begins.
+
+## Phone photos like cloud ones (D50), built 2026-12-12
+
+The operator's recording of 2026-12-08: hold-to-preview and Select "not working at all". Both were switched off
+for phone-only photos (the selection's actions were cloud actions). Now:
+
+- **Select:** a tap and a sideways drag select phone photos too.
+- **The hold menu** (with the system's haptic preview): Share, Favourite, Delete, Hide.
+- **The viewer:** share, delete, its "…" menu, and the heart.
+- **`PhoneActions`:** PhotoKit's share (the edited version, as Photos does), favourite, hide and delete.
+- **Delete (D50):**
+  - a photo on both goes from the phone first (iOS asks; a "no" keeps every copy), then from the cloud;
+  - anything in the cloud is asked here first, because it goes for good until the worker has a Trash;
+  - a phone-only selection gets iOS's own question only;
+  - the grid drops the tiles once the photos are gone, not before.
+- **Sharing a photo that is on the phone** uses the phone's file (R12).
+- **Not yet:** "Add to Album" for a phone-only photo (it waits for its backup).
+- **Checked:** builds and 36 unit tests. The UI check of a phone-only photo is on the operator's phone; the
+  Simulator test could not tell phone-only tiles apart.
+

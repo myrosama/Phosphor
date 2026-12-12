@@ -285,9 +285,40 @@ extension PhotoGridController: TimelineViewDelegate {
     }
 
     func timelineView(_ view: FluidTimeline.TimelineView, menuForItemAt index: Int) -> UIMenu? {
-        guard let a = library.asset(at: index), !a.id.hasPrefix(LocalPending.prefix) else { return nil }
+        guard let a = library.asset(at: index) else { return nil }
+        if a.id.hasPrefix(LocalPending.prefix) { return phoneMenu(a, sharing: true) }
         let base = AssetMenuUIKit.context(a, app: app, timeline: library.timeline) { [weak self] in self?.library.remove([a.id]) }
         return albumItems(a).isEmpty ? base : UIMenu(children: base.children + [UIMenu(options: .displayInline, children: albumItems(a))])
+    }
+
+    /// A phone-only photo's menu (D50): what the cloud's has, through PhotoKit. Albums wait for its backup.
+    private func phoneMenu(_ a: Asset, sharing: Bool) -> UIMenu {
+        let lid = String(a.id.dropFirst(LocalPending.prefix.count))
+        func img(_ n: String) -> UIImage? { UIImage(systemName: n) }
+        var top: [UIMenuElement] = [
+            UIAction(title: a.isFavorite ? String(localized: "Kein Favorit") : String(localized: "Favorit"), image: img(a.isFavorite ? "heart.slash" : "heart")) { _ in
+                Task { await PhoneActions.setFavorite([lid], !a.isFavorite) }
+            },
+            UIAction(title: String(localized: "Löschen"), image: img("trash"), attributes: .destructive) { [weak self] _ in self?.delete([a.id]) },
+        ]
+        if sharing {
+            top.insert(UIAction(title: String(localized: "Teilen"), image: img("square.and.arrow.up")) { [app] _ in
+                Task { await ShareService.share([a.id], app: app) }
+            }, at: 0)
+        }
+        return UIMenu(children: [
+            UIMenu(options: .displayInline, preferredElementSize: .medium, children: top),
+            UIAction(title: String(localized: "Ausblenden"), image: img("eye.slash")) { _ in Task { await PhoneActions.hide([lid]) } },
+        ])
+    }
+
+    /// D50: from the phone (iOS asks) and the cloud (asked here first, as it is for good until the worker has a Trash).
+    private func delete(_ ids: [String], from source: UIView? = nil) {
+        let run = { [app, library] in AssetActions.deleteEverywhere(ids, app: app, timeline: library.timeline) { library.remove(Set(ids)) } }
+        guard ids.contains(where: { !$0.hasPrefix(LocalPending.prefix) }) else { return run() }   // phone only: iOS's own question
+        confirm(on: (viewer as UIViewController?) ?? self,
+                title: String(localized: "Dieses Objekt wird endgültig gelöscht. Dieser Vorgang kann nicht widerrufen werden."),
+                action: String(localized: "\(AssetActions.noun(library.timeline.assets(ids))) löschen"), source: source, run)
     }
 
     /// In a cloud album: remove from it (the photo stays in the library), make it the album's key photo.
@@ -316,8 +347,7 @@ extension PhotoGridController: TimelineViewDelegate {
             tick.prepare()
         }
         guard let drag else { return }
-        // phone-only photos are not in the cloud yet: the selection's actions are cloud actions
-        let run = Set((min(start, end)...max(start, end)).compactMap { library.asset(at: $0)?.id }.filter { !$0.hasPrefix(LocalPending.prefix) })
+        let run = Set((min(start, end)...max(start, end)).compactMap { library.asset(at: $0)?.id })   // phone photos too (D50)
         let next = drag.adds ? drag.before.union(run) : drag.before.subtracting(run)
         if next != app.selected { app.selected = next; tick.selectionChanged() }
         if ended { self.drag = nil }
@@ -357,7 +387,8 @@ extension PhotoGridController: ViewerControllerDelegate {
     // MARK: Actions (the original goes out, D44; confirmations in UIKit, over the viewer)
 
     func viewer(_ viewer: ViewerController, menuForItemAt index: Int) -> UIMenu? {
-        guard let a = library.asset(at: index), !a.id.hasPrefix(LocalPending.prefix) else { return nil }
+        guard let a = library.asset(at: index) else { return nil }
+        if a.id.hasPrefix(LocalPending.prefix) { return phoneMenu(a, sharing: false) }   // share and delete are in the toolbar
         func img(_ n: String) -> UIImage? { UIImage(systemName: n) }
         // in Hidden: show it again (no question: nothing is lost)
         let hideItem: UIMenuElement = a.isHidden
@@ -385,25 +416,18 @@ extension PhotoGridController: ViewerControllerDelegate {
         ] + albumItems(a))
     }
 
-    func viewer(_ viewer: ViewerController, canDeleteItemAt index: Int) -> Bool {
-        library.asset(at: index).map { !$0.id.hasPrefix(LocalPending.prefix) } ?? false
-    }
+    func viewer(_ viewer: ViewerController, canDeleteItemAt index: Int) -> Bool { library.asset(at: index) != nil }
 
     func viewer(_ viewer: ViewerController, shareItemAt index: Int, from source: UIView) -> Bool {
-        guard let a = library.asset(at: index), !a.id.hasPrefix(LocalPending.prefix) else { return false }
+        guard let a = library.asset(at: index) else { return false }
         shareTask?.cancel()
         shareTask = Task { [app] in await ShareService.share([a.id], app: app) }
         return true
     }
 
     func viewer(_ viewer: ViewerController, deleteItemAt index: Int, from source: UIView) {
-        guard let a = library.asset(at: index), !a.id.hasPrefix(LocalPending.prefix) else { return }
-        // the worker keeps no trash (D30): say so, as the old question did
-        confirm(on: viewer, title: String(localized: "Dieses Objekt wird endgültig gelöscht. Dieser Vorgang kann nicht widerrufen werden."),
-                action: String(localized: "\(AssetActions.noun([a])) löschen"), source: source) { [app, library] in
-            library.remove([a.id])
-            AssetActions.deleteForever([a.id], app: app, timeline: library.timeline)
-        }
+        guard let a = library.asset(at: index) else { return }
+        delete([a.id], from: source)
     }
 
     /// A destructive action, asked first (as Photos does, from the button that asked).

@@ -309,8 +309,9 @@ final class CoreMediaLibrary: MediaLibrary {
     }
 
     func setFavorite(_ favorite: Bool, at i: Int) async throws {
-        // a phone-only photo is not in the cloud yet: the viewer puts its heart back
-        guard let a = asset(at: i), !a.id.hasPrefix(LocalPending.prefix) else { throw CoreFailure(message: "") }
+        guard let a = asset(at: i) else { throw CoreFailure(message: "") }
+        // a phone-only photo: its heart is PhotoKit's (D50)
+        if a.id.hasPrefix(LocalPending.prefix) { return await PhoneActions.setFavorite([String(a.id.dropFirst(LocalPending.prefix.count))], favorite) }
         AssetActions.setFavorite([a], favorite, timeline: timeline)
     }
 

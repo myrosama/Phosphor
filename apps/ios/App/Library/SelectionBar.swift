@@ -23,7 +23,10 @@ struct SelectionBar: View {
                 .font(.system(size: 17, weight: .semibold))
                 .frame(maxWidth: .infinity)
                 .shadow(color: Color.appBackground.opacity(0.5), radius: 6)
-            Button { confirmDelete = true } label: {
+            Button {
+                // D50: phone-only photos get iOS's own question; anything in the cloud is asked here first (for good)
+                if ids.allSatisfy({ $0.hasPrefix(LocalPending.prefix) }) { deleteSelection() } else { confirmDelete = true }
+            } label: {
                 Image(systemName: "trash").frame(width: 58, height: 58).contentShape(.rect)
             }
             .glassEffect(.regular.interactive(), in: .circle)
@@ -33,13 +36,14 @@ struct SelectionBar: View {
         .foregroundStyle(.primary)
         .buttonStyle(.plain)
         .confirmationDialog("", isPresented: $confirmDelete) {
-            Button(SelectionText.deleteTitle(app.selected, timeline), role: .destructive) {
-                AssetActions.deleteForever(ids, app: app, timeline: timeline)
-                withAnimation(.snappy) { app.endSelection() }
-            }
+            Button(SelectionText.deleteTitle(app.selected, timeline), role: .destructive) { deleteSelection() }
         } message: {
             Text(String(localized: "Diese \(ids.count) Objekte werden endgültig gelöscht. Dieser Vorgang kann nicht widerrufen werden."))
         }
+    }
+
+    private func deleteSelection() {
+        AssetActions.deleteEverywhere(ids, app: app, timeline: timeline) { withAnimation(.snappy) { app.endSelection() } }
     }
 }
 

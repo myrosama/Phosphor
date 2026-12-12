@@ -34,6 +34,14 @@ enum ShareService {
         for (n, id) in ids.enumerated() {
             app.busy = ids.count > 1 ? String(localized: "Wird vorbereitet … \(n + 1) von \(ids.count)") : String(localized: "Wird vorbereitet …")
             let o = ShareOptions.saved
+            // a photo on this iPhone is shared from it (R12, D50): at once, and a phone-only one at all
+            let onPhone = id.hasPrefix(LocalPending.prefix) ? String(id.dropFirst(LocalPending.prefix.count)) : LocalPending.shared.phoneCopies[id]
+            if let onPhone, var file = await PhoneActions.writeForSharing(onPhone, into: dir) {
+                if o.needsProcessing, let done = await prepare(file, o) { file = done }
+                files.append(file)
+                continue
+            }
+            if id.hasPrefix(LocalPending.prefix) { continue }
             guard let url = api.originalURL(id, edited: !o.unedited), let data = try? await api.data(url) else { continue }
             let name = safeFilename((try? await api.asset(id))?.originalFileName ?? "", fallback: "\(id).jpg")
             var file = dir.appendingPathComponent(name)
