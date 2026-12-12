@@ -167,6 +167,20 @@ final class CoreMediaLibrary: MediaLibrary {
         guard let a = asset(at: i) else { return Request(task: nil) }
         let id = a.id
         let size = Self.size(for: kind)
+        var handler = handler
+        if case .full = kind, id == viewerFocus {
+            // how long the photo opened takes to be sharp (the operator: "terrible for opening local photos")
+            let start = Date(), from = id.hasPrefix(LocalPending.prefix) || LocalPending.shared.phoneCopies[id] != nil ? "phone" : "cloud"
+            let inner = handler
+            var logged = false
+            handler = { cg, final in
+                if final, !logged {
+                    logged = true
+                    PerfLog.mark("open: \(from) picture \(cg.width)×\(cg.height) after \(Int(Date().timeIntervalSince(start) * 1000)) ms")
+                }
+                inner(cg, final)
+            }
+        }
         // R12: a photo on this iPhone is drawn from it, also when it is in the cloud too. The original is capped like
         // the cloud's (D44: 4,096 px).
         // shortcut: a phone copy deleted since the last scan draws nothing until the next scan (PhotoKit's change

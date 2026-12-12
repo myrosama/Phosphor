@@ -95,7 +95,7 @@ public final class PhotoKitLibrary: NSObject, MediaLibrary {
         let manager = manager
         let size = CGSize(width: pixels, height: pixels)
         images.queue.async {
-            let options = PhotoKitImages.tileOptions()
+            let options = PhotoKitImages.tileOptions(pixels: pixels)
             if resetAll { manager.stopCachingImagesForAllAssets() }
             if !removed.value.isEmpty {
                 manager.stopCachingImages(for: removed.value, targetSize: size, contentMode: .aspectFill, options: options)
@@ -142,6 +142,9 @@ public final class PhotoKitImages: Sendable {
     /// Requests are issued off the main thread: each one costs a fraction of a millisecond,
     /// and the overview asks for hundreds at once.
     let queue = DispatchQueue(label: "FluidTimeline.PhotoKit", qos: .userInitiated)
+    /// The viewer's own: the photo opened never waits behind the grid's tiles (2,300 of them a screen at 33 columns
+    /// queued ahead of it, and a phone photo took seconds to sharpen).
+    private let viewerQueue = DispatchQueue(label: "FluidTimeline.PhotoKit.viewer", qos: .userInteractive)
     private let decodeQueue = DispatchQueue(label: "FluidTimeline.Decode", qos: .userInitiated, attributes: .concurrent)
 
     public init() {}
@@ -164,7 +167,7 @@ public final class PhotoKitImages: Sendable {
     public func cache(start: [String], stop: [String], pixels: Int, resetAll: Bool = false) {
         let manager = manager
         queue.async {
-            let size = CGSize(width: pixels, height: pixels), options = Self.tileOptions()
+            let size = CGSize(width: pixels, height: pixels), options = Self.tileOptions(pixels: pixels)
             func assets(_ ids: [String]) -> [PHAsset] {
                 var out: [PHAsset] = []
                 if !ids.isEmpty { PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil).enumerateObjects { a, _, _ in out.append(a) } }
@@ -177,14 +180,16 @@ public final class PhotoKitImages: Sendable {
         }
     }
 
-    /// The options for tiles: caching and requesting must use the same ones, or the cache is not hit.
-    static func tileOptions() -> PHImageRequestOptions {
+    /// The options for tiles: caching and requesting must use the same ones, or the cache is not hit. A small tile
+    /// (the overview levels) takes PhotoKit's one fast picture instead of a quick one and then a sharp one.
+    static func tileOptions(pixels: Int = .max) -> PHImageRequestOptions {
         let options = PHImageRequestOptions()
-        options.deliveryMode = .opportunistic
+        options.deliveryMode = pixels <= Self.smallTile ? .fastFormat : .opportunistic
         options.resizeMode = .fast
         options.isNetworkAccessAllowed = true
         return options
     }
+    static let smallTile = 120
 
     /// `inCloud`: asks for what is on the phone only, and is called when the picture is in iCloud only (Optimize
     /// iPhone Storage), so the caller can take it from somewhere faster. Nil: PhotoKit downloads it.
@@ -194,7 +199,8 @@ public final class PhotoKitImages: Sendable {
         let request = Request(manager: manager)
         let manager = manager
         let decodeQueue = decodeQueue
-        queue.async {
+        let tile: Bool = if case .thumbnail = kind { true } else { false }
+        (tile ? queue : viewerQueue).async {
             guard !request.isCancelled, let asset = asset() else { return }
             let options = PHImageRequestOptions()
             options.deliveryMode = .opportunistic
@@ -204,6 +210,7 @@ public final class PhotoKitImages: Sendable {
             switch kind {
             case .thumbnail(let pixels):
                 options.resizeMode = .fast
+                if pixels <= Self.smallTile { options.deliveryMode = .fastFormat }
                 size = CGSize(width: pixels, height: pixels)
                 mode = .aspectFill
             case .full(let maxPixels):

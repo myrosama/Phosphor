@@ -1,0 +1,107 @@
+# K8: one grid engine for phone and cloud photos, instant at every level (proposal, 2026-12-12)
+
+The operator, 2026-12-12: *"the app is lagging when I go to year level, it should be able to directly open the
+photos like the photos native app do like smart stuff for that i dont ned any lag, i need perfecgt alghorithm to
+be able to open and show bothl ocal and the cloud photos on the same grid, if the photo is both on cloud and the
+local then show from local, implemennt a perfect iron still alghotrithm that opens all the local stuff at instant
+without lags or trouble and build around that the same idea like optimized packs and etc and propose ur plan to
+me"*.
+
+Status: **proposal, for the operator's approval.** Step 1 is built and on the phone (below); nothing after it is.
+
+## What is slow today, and why (measured)
+
+| Where | What the operator sees | Cause |
+|---|---|---|
+| The year level (33 columns) | lag, empty grey bands while scrolling | One layer and one image request per tile. The smallest picture size the grid keeps is 96 px, so each 39 px tile asks for a 96 px picture: about 2,300 requests, decodes and layers per screen. |
+| Opening a phone photo | a blur for 2–3 s (recordings 2026-12-08) | All PhotoKit work went through one queue in order; the opened photo waited behind the grid's tiles. Before the first phone scan of a launch, each tile also looked its photo up by id on that queue. |
+| Opening a cloud photo | sometimes slow | The preview comes from the core (pack or Telegram) unless it is in the memory or disk cache. The neighbours are fetched after it (`next`); nothing is fetched before the tap. |
+| Launch | "0 Items" and a spinner, then the phone photos 2–4 s later | The cloud index loads in 0.2 s; the phone list came from a scan (now saved and shown at once, B3). |
+
+## The design
+
+### 1. One item, two sources; the phone is preferred
+
+- Every grid cell is one item. It knows its cloud id, its phone id, or both. They are paired by the backup's
+  record (phone id ↔ cloud id) and, for photos backed up from elsewhere, by checksum.
+- **A picture is always drawn from the phone when the phone holds it locally.** A photo kept in iCloud only
+  ("Optimize iPhone Storage") is drawn from our cloud if it is there; else PhotoKit downloads it, with the ring.
+- A phone copy deleted means the cloud copy draws; a cloud copy deleted means the phone copy draws again, marked
+  "not backed up" and queued for backup.
+
+### 2. Picture tiers, the same on both sides (the packs' idea, on the phone)
+
+| Tier | Size | Used for | Phone photo | Cloud photo |
+|---|---|---|---|---|
+| micro | 64 px | the year and month levels | PhotoKit's fast format, once | the pack's micro record (v2), or made from the thumbnail (v1) |
+| tile | ~360 px | 3 and 5 columns | PhotoKit's caching manager | the pack's thumbnail (270 × 360) |
+| preview | screen size | the viewer, at once | PhotoKit, from the local file | the core's 2,048 px preview |
+| original | full | after a moment, or on zoom | PhotoKit (iCloud download with progress) | the core |
+
+- **A micro store on the phone.** Every item's micro sits in a few large page files with one index: the same
+  layout as the cloud's packs, memory-mapped, no per-photo files. Cloud items' micros come straight out of the
+  packs the phone has already read; phone items' micros are written once. It is filled in the background and
+  is what the year and month levels draw from.
+
+### 3. The year and month levels as mosaics
+
+- The overview levels do not draw 2,300 tiles. Each month is drawn once into one bitmap at that level's size,
+  from the micro store, off the main thread, and kept on disk.
+- A screen of the year level is then about ten bitmaps. Scrolling and zooming there costs what Photos'
+  costs. A month whose photos change has its mosaic redrawn.
+- **While pinching between levels,** the mosaic crossfades with the 15-column grid the same way the levels
+  crossfade now.
+
+### 4. One scheduler for both sources, by priority
+
+- **Classes, highest first:**
+  1. the photo opened;
+  2. tiles on screen;
+  3. the neighbours of the photo opened;
+  4. the tiles ahead in the scroll's direction;
+  5. background (micros, mosaics).
+- **Separate lanes** for PhotoKit (local) and the core (network), so neither waits for the other. The opened
+  photo has its own lane on both (step 1 did this for PhotoKit; the core already has its classes).
+- **Cancelled when scrolled away.**
+- **During a fast fling** only micros and mosaics are drawn; sharper tiles are asked for once the scroll slows,
+  as Photos does.
+
+### 5. Opening: instant
+
+- **Touch-down prefetch:** when a finger lands on a tile, its preview is asked for before the tap is complete
+  (about 100 ms head start). Its neighbours follow once it is open.
+- **What shows when:**
+  - The tile itself shows at once (the flight from the grid).
+  - A phone photo's local preview follows in tens of milliseconds.
+  - A cloud photo's cached preview is instant; an uncached one arrives in the core's time, with the ring after
+    2 s.
+  - The original follows quietly after a moment (the old app's logic, now back).
+
+### 6. Launch: instant
+
+- The cloud index (local) and the saved phone list draw the grid at once.
+- PhotoKit's objects are fetched in one batch (step 1). The mosaics are on disk, so the year level is instant
+  at launch too.
+
+## Targets (checked on the operator's iPhone with the app's log and Time Profiler)
+
+| What | Target |
+|---|---|
+| Open a phone photo (local file): sharp | ≤ 100 ms |
+| Open a cloud photo, preview cached | ≤ 50 ms |
+| Open a cloud photo, preview not cached | ≤ 700 ms on 5G, the ring after 2 s |
+| Scrolling and zooming at every level | no hang over 50 ms (the log's hang detector) |
+| Launch to a full grid | ≤ 300 ms |
+
+## Steps
+
+| # | Step | Size | State |
+|---|---|---|---|
+| 1 | The viewer's own PhotoKit lane; one PhotoKit fetch for the saved phone list at launch; one fast picture for small tiles; each photo opened timed in the log (`open: phone|cloud … ms`) | S | **built, on the phone 2026-12-12** |
+| 2 | Mosaics for the year and month levels (from the tiles already cached, before the micro store exists) | M | proposed |
+| 3 | The micro store (local packs, both sources), filled in the background; the mosaics drawn from it | L | proposed |
+| 4 | One scheduler with lanes and classes; prefetch in the scroll's direction; sharper tiles only when the scroll slows | M | proposed |
+| 5 | Touch-down prefetch of the preview | S | proposed |
+| 6 | The item model's edges: paired by checksum, a phone copy or a cloud copy deleted, the phone always preferred | M | proposed |
+
+Each step is checked on the phone against the targets above before the next begins.

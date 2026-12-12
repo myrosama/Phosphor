@@ -98,7 +98,13 @@ final class LocalPending {
             if !restoredList, let user = timeline?.account, !user.isEmpty {
                 restoredList = true
                 let saved = await Task.detached(priority: .userInitiated) { Self.loadList(user) }.value
-                if let saved, badges.isEmpty { apply(saved, save: false) }
+                if let saved, badges.isEmpty {
+                    apply(saved, save: false)
+                    // their PhotoKit objects in one fetch: tiles must not look photos up one by one until the scan is in
+                    let ids = saved.items.map { String($0.0.id.dropFirst(Self.prefix.count)) } + saved.copies.values
+                    let found = await Task.detached(priority: .userInitiated) { Self.lookUp(ids) }.value
+                    if phoneAssets.isEmpty { phoneAssets = found.assets }
+                }
             }
             try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled else { return }   // a newer refresh runs instead (never "no photos" for this)
@@ -132,6 +138,14 @@ final class LocalPending {
         engine.useAccount(timeline.account)
         return Input(backedUp: engine.backedUp, uploading: engine.uploading, inTimeline: timeline.gridIndex, hidden: timeline.hiddenIDs,
                      cutoff: engine.fullLibrary ? nil : engine.importCutoff)
+    }
+
+    private struct Found: @unchecked Sendable { let assets: [String: PHAsset] }   // see `Scan`
+
+    private nonisolated static func lookUp(_ ids: [String]) -> Found {
+        var assets: [String: PHAsset] = [:]
+        if !ids.isEmpty { PHAsset.fetchAssets(withLocalIdentifiers: ids, options: nil).enumerateObjects { a, _, _ in assets[a.localIdentifier] = a } }
+        return Found(assets: assets)
     }
 
     /// One PhotoKit pass. PhotoKit's objects are immutable snapshots, safe between threads (not marked `Sendable`).
