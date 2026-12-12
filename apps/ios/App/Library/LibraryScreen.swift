@@ -175,6 +175,10 @@ final class PhotoGridController: UIViewController {
             }
             done([UIMenu(options: .displayInline, children: [zoomIn, zoomOut]), settings])
         }])
+        header.selectionMenuButton.menu = UIMenu(children: [UIDeferredMenuElement.uncached { [weak self] done in
+            guard let self else { return done([]) }
+            done(AssetMenuUIKit.selection(library.timeline.assets(app.selected), app: app, timeline: library.timeline))
+        }])
         followHeaderState()
     }
 
@@ -182,11 +186,9 @@ final class PhotoGridController: UIViewController {
     private func followHeaderState() {
         guard let header else { return }
         withObservationTracking {
-            header.setSelectTitle(app.selecting ? String(localized: "Cancel") : String(localized: "Select"))
-            if app.selecting {
-                header.subtitleLabel.text = app.selected.isEmpty ? String(localized: "Select Items")
-                    : String(localized: "\(app.selected.count) Selected")
-            } else {
+            // select mode keeps the dates under the title; the count is in the bar below (Photos, D3)
+            if app.selecting != header.selecting {
+                header.setSelecting(app.selecting)
                 subtitleKey = ""
                 updateHeader()
             }
@@ -295,20 +297,23 @@ extension PhotoGridController: TimelineViewDelegate {
     private func phoneMenu(_ a: Asset, sharing: Bool) -> UIMenu {
         let lid = String(a.id.dropFirst(LocalPending.prefix.count))
         func img(_ n: String) -> UIImage? { UIImage(systemName: n) }
-        var top: [UIMenuElement] = [
+        // Photos' order (D4): Hide; Share, Favorite; Delete
+        var list: [UIMenuElement] = [
             UIAction(title: a.isFavorite ? String(localized: "Kein Favorit") : String(localized: "Favorit"), image: img(a.isFavorite ? "heart.slash" : "heart")) { _ in
                 Task { await PhoneActions.setFavorite([lid], !a.isFavorite) }
             },
-            UIAction(title: String(localized: "Löschen"), image: img("trash"), attributes: .destructive) { [weak self] _ in self?.delete([a.id]) },
         ]
         if sharing {
-            top.insert(UIAction(title: String(localized: "Teilen"), image: img("square.and.arrow.up")) { [app] _ in
+            list.insert(UIAction(title: String(localized: "Teilen"), image: img("square.and.arrow.up")) { [app] _ in
                 Task { await ShareService.share([a.id], app: app) }
             }, at: 0)
         }
         return UIMenu(children: [
-            UIMenu(options: .displayInline, preferredElementSize: .medium, children: top),
             UIAction(title: String(localized: "Ausblenden"), image: img("eye.slash")) { _ in Task { await PhoneActions.hide([lid]) } },
+            UIMenu(options: .displayInline, children: list),
+            UIMenu(options: .displayInline, children: [
+                UIAction(title: String(localized: "Löschen"), image: img("trash"), attributes: .destructive) { [weak self] _ in self?.delete([a.id]) },
+            ]),
         ])
     }
 

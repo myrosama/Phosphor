@@ -17,6 +17,51 @@ final class CompareWithPhotosTests: XCTestCase {
         walk(app, prefix: "ours")
     }
 
+    /// Photos' select mode: what its "…" holds and what "Show Selected" does.
+    func testPhotosSelectMenu() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        let app = XCUIApplication(bundleIdentifier: "com.apple.mobileslideshow")
+        app.launch()
+        sleep(4)
+        if app.buttons["Library"].exists { app.buttons["Library"].tap(); sleep(2) }
+        app.buttons["Select"].tap(); sleep(1)
+        let middle = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45))
+        middle.tap(); sleep(1)
+        app.buttons["More"].firstMatch.tap(); sleep(1)
+        frames(app, "apple select menu")
+        shot(app, "apple-select-menu")
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.04)).tap(); sleep(1)
+        app.buttons["Sort and Filter"].firstMatch.tap(); sleep(1)
+        frames(app, "apple filter menu")
+        shot(app, "apple-filter-menu")
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.04)).tap(); sleep(1)
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Show Selected'")).firstMatch.tap(); sleep(2)
+        frames(app, "apple show selected")
+        shot(app, "apple-show-selected")
+        if app.buttons["Cancel"].exists { app.buttons["Cancel"].tap() }
+    }
+
+    /// Ours in select mode: the header and its "…" (D3).
+    func testOurSelectMenu() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(en)"]
+        app.launch()
+        sleep(5)
+        app.buttons["Library"].tap(); sleep(2)
+        frames(app, "ours library header")
+        app.buttons["Select"].tap(); sleep(1)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45)).tap(); sleep(1)
+        frames(app, "ours select")
+        shot(app, "ours-select")
+        app.buttons["More"].firstMatch.tap(); sleep(1)
+        frames(app, "ours select menu")
+        shot(app, "ours-select-menu")
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8)).tap(); sleep(1)   // away from the menu
+        app.buttons["Cancel"].tap(); sleep(1)
+        shot(app, "ours-select-done")
+    }
+
     private func walk(_ app: XCUIApplication, prefix: String) {
         app.launch()
         sleep(5)

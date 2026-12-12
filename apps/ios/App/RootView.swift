@@ -19,7 +19,7 @@ struct RootView: View {
             Group {
                 if app.selecting { SelectionBar().frame(maxWidth: 600).padding(.horizontal, 22) } else { GlassTabBar() }
             }
-            .padding(.bottom, 4)
+            .padding(.bottom, GlassTabBar.bottomPadding)
         }
         .overlay(alignment: .top) { VStack { BusyBadge(); ToastBadge() } }
         .actionSheets($app.sheet)

@@ -332,32 +332,79 @@ struct AssetMenu: View {
 /// (das Raster hat UIKit-Kacheln, ein SwiftUI-`.contextMenu` je Kachel kostete beim Scrollen spürbar).
 @MainActor
 enum AssetMenuUIKit {
+    /// Photos' order (D4, measured on the Simulator 2026-12-13): Copy · Hide on top; Share, Favorite; Add to Album;
+    /// Delete. Photos also has Duplicate (the cloud has no copy action) and Adjust Info (no date or place sheets yet).
     static func context(_ a: Asset, app: AppModel, timeline: TimelineStore, onRemove: (() -> Void)? = nil) -> UIMenu {
         let ids = [a.id]
-        func img(_ n: String) -> UIImage? { UIImage(systemName: n) }
-        let top = UIMenu(options: .displayInline, preferredElementSize: .medium, children: [
-            UIAction(title: String(localized: "Teilen"), image: img("square.and.arrow.up")) { _ in Task { await ShareService.share(ids, app: app) } },
-            UIAction(title: a.isFavorite ? String(localized: "Kein Favorit") : String(localized: "Favorit"), image: img(a.isFavorite ? "heart.slash" : "heart")) { _ in
-                AssetActions.setFavorite([a], !a.isFavorite, timeline: timeline)
-            },
-            UIAction(title: String(localized: "Löschen"), image: img("trash"), attributes: .destructive) { _ in
-                app.sheet = .confirmDeleteForever([a], done: { onRemove?() })
-            },
-        ])
-        var common: [UIMenuElement] = []
+        var share: [UIMenuElement] = []
         if app.outsideLibrary, !a.isHidden {
-            common.append(UIAction(title: String(localized: "In Mediathek zeigen"), image: img("photo.on.rectangle")) { _ in app.showInLibrary(a.id) })
+            share.append(UIAction(title: String(localized: "In Mediathek zeigen"), image: img("photo.on.rectangle")) { _ in app.showInLibrary(a.id) })
         }
-        common += [
-            UIAction(title: String(localized: "Kopieren"), image: img("doc.on.doc")) { _ in Task { await AssetActions.copy([a], app: app) } },
-            a.isHidden
-                ? UIAction(title: String(localized: "Einblenden"), image: img("eye")) { _ in
-                    AssetActions.unhide(ids, app: app, timeline: timeline); onRemove?()
-                }
-                : UIAction(title: String(localized: "Ausblenden"), image: img("eye.slash")) { _ in app.sheet = .confirmHide([a], done: { onRemove?() }) },
-            UIAction(title: String(localized: "Zum Album hinzufügen"), image: img("rectangle.stack.badge.plus")) { _ in app.sheet = .addToAlbum(ids) },
+        share += [
+            UIAction(title: String(localized: "Teilen"), image: img("square.and.arrow.up")) { _ in Task { await ShareService.share(ids, app: app) } },
+            favorite([a], timeline: timeline),
         ]
-        return UIMenu(children: [top] + common)
+        return UIMenu(children: [
+            UIMenu(options: .displayInline, preferredElementSize: .medium, children: [copy([a], app: app), hide([a], app: app, timeline: timeline) { onRemove?() }]),
+            UIMenu(options: .displayInline, children: share),
+            UIMenu(options: .displayInline, children: [addToAlbum(ids, app: app)]),
+            UIMenu(options: .displayInline, children: [
+                UIAction(title: String(localized: "Löschen"), image: img("trash"), attributes: .destructive) { _ in
+                    app.sheet = .confirmDeleteForever([a], done: { onRemove?() })
+                },
+            ]),
+        ])
+    }
+
+    /// Select mode's "…" (D3), Photos' order: Copy · Hide on top; Favorite; Add to Album. Share and Delete are in the
+    /// bar below. A selection can hold phone-only photos (D50): their favourite and hiding go through PhotoKit, and
+    /// the cloud's actions take the cloud's photos only (a phone id must never reach the server).
+    static func selection(_ all: [Asset], app: AppModel, timeline: TimelineStore) -> [UIMenuElement] {
+        guard !all.isEmpty else { return [] }
+        let cloud = all.filter { !$0.id.hasPrefix(LocalPending.prefix) }
+        let phone = all.compactMap { $0.id.hasPrefix(LocalPending.prefix) ? String($0.id.dropFirst(LocalPending.prefix.count)) : nil }
+        let done = { withAnimation(.snappy) { app.endSelection() } }
+        let allFavorite = all.allSatisfy(\.isFavorite)
+        let favorite = UIAction(title: allFavorite ? String(localized: "Kein Favorit") : String(localized: "Favorit"),
+                                image: img(allFavorite ? "heart.slash" : "heart")) { _ in
+            if !cloud.isEmpty { AssetActions.setFavorite(cloud, !allFavorite, timeline: timeline) }
+            if !phone.isEmpty { Task { await PhoneActions.setFavorite(phone, !allFavorite) } }
+        }
+        let hidePhone = { if !phone.isEmpty { Task { await PhoneActions.hide(phone) } } }
+        let hide = cloud.isEmpty
+            ? UIAction(title: String(localized: "Ausblenden"), image: img("eye.slash")) { _ in hidePhone(); done() }
+            : self.hide(cloud, app: app, timeline: timeline) { hidePhone(); done() }
+        var top: [UIMenuElement] = [hide]
+        if !cloud.isEmpty { top.insert(copy(cloud, app: app), at: 0) }
+        var menu: [UIMenuElement] = [
+            UIMenu(options: .displayInline, preferredElementSize: .medium, children: top),
+            UIMenu(options: .displayInline, children: [favorite]),
+        ]
+        if !cloud.isEmpty { menu.append(UIMenu(options: .displayInline, children: [addToAlbum(cloud.map(\.id), app: app)])) }
+        return menu
+    }
+
+    private static func img(_ n: String) -> UIImage? { UIImage(systemName: n) }
+
+    private static func copy(_ assets: [Asset], app: AppModel) -> UIAction {
+        UIAction(title: String(localized: "Kopieren"), image: img("doc.on.doc")) { _ in Task { await AssetActions.copy(assets, app: app) } }
+    }
+
+    private static func hide(_ assets: [Asset], app: AppModel, timeline: TimelineStore, done: @escaping () -> Void) -> UIAction {
+        assets.allSatisfy(\.isHidden)
+            ? UIAction(title: String(localized: "Einblenden"), image: img("eye")) { _ in AssetActions.unhide(assets.map(\.id), app: app, timeline: timeline); done() }
+            : UIAction(title: String(localized: "Ausblenden"), image: img("eye.slash")) { _ in app.sheet = .confirmHide(assets, done: done) }
+    }
+
+    private static func favorite(_ assets: [Asset], timeline: TimelineStore) -> UIAction {
+        let all = assets.allSatisfy(\.isFavorite)
+        return UIAction(title: all ? String(localized: "Kein Favorit") : String(localized: "Favorit"), image: img(all ? "heart.slash" : "heart")) { _ in
+            AssetActions.setFavorite(assets, !all, timeline: timeline)
+        }
+    }
+
+    private static func addToAlbum(_ ids: [String], app: AppModel) -> UIAction {
+        UIAction(title: String(localized: "Zum Album hinzufügen"), image: img("rectangle.stack.badge.plus")) { _ in app.sheet = .addToAlbum(ids) }
     }
 }
 

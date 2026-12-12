@@ -9,6 +9,9 @@ final class LibraryHeaderView: UIView {
     let backupButton = UIButton(configuration: .glass())
     let selectButton = UIButton(configuration: .glass())
     let menuButton = UIButton(configuration: .glass())
+    /// Select mode's "…": the selection's actions (D3).
+    let selectionMenuButton = UIButton(configuration: .glass())
+    private(set) var selecting = false
 
     /// Height below the safe area's top: the title and the dates, and the backup line when it shows.
     var contentHeight: CGFloat { backupButton.isHidden ? 64 : 102 }
@@ -19,18 +22,25 @@ final class LibraryHeaderView: UIView {
         titleLabel.font = .systemFont(ofSize: 34, weight: .bold)
         titleLabel.accessibilityTraits = .header
         subtitleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
-        subtitleLabel.textColor = .secondaryLabel
-        for b in [selectButton, menuButton, backupButton] {
+        subtitleLabel.textColor = .label   // as Photos (D10)
+        for b in [selectButton, menuButton, selectionMenuButton, backupButton] {
             b.configuration?.cornerStyle = .capsule
             b.configuration?.baseForegroundColor = .label
             b.preferredBehavioralStyle = .pad
         }
         selectButton.configuration?.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16)
-        menuButton.configuration?.image = UIImage(systemName: "ellipsis")
-        menuButton.configuration?.preferredSymbolConfigurationForImage = .init(pointSize: 17, weight: .semibold)
-        menuButton.configuration?.contentInsets = .zero
+        // Photos' header (D2): the view options behind a filter icon, left of Select
+        menuButton.configuration?.image = UIImage(systemName: "line.3.horizontal.decrease")
         menuButton.accessibilityLabel = String(localized: "View Options")
-        menuButton.showsMenuAsPrimaryAction = true
+        selectionMenuButton.configuration?.image = UIImage(systemName: "ellipsis")
+        selectionMenuButton.accessibilityLabel = String(localized: "More")
+        selectionMenuButton.isHidden = true
+        for b in [menuButton, selectionMenuButton] {
+            b.configuration?.preferredSymbolConfigurationForImage = .init(pointSize: 17, weight: .semibold)
+            b.configuration?.contentInsets = .zero
+            b.showsMenuAsPrimaryAction = true
+        }
+        selectButton.configuration?.preferredSymbolConfigurationForImage = .init(pointSize: 17, weight: .semibold)
         backupButton.configuration?.imagePadding = 7
         backupButton.configuration?.preferredSymbolConfigurationForImage = .init(pointSize: 13, weight: .semibold)
         backupButton.configuration?.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12)
@@ -38,16 +48,23 @@ final class LibraryHeaderView: UIView {
         backupButton.configuration?.titleLineBreakMode = .byTruncatingTail
         selectButton.configuration?.titleLineBreakMode = .byTruncatingTail
         backupButton.isHidden = true
-        [titleLabel, subtitleLabel, backupButton, selectButton, menuButton].forEach(addSubview)
+        [titleLabel, subtitleLabel, backupButton, selectButton, menuButton, selectionMenuButton].forEach(addSubview)
+        setSelecting(false)
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
-    func setSelectTitle(_ title: String) {
+    /// "Select", or in select mode a ✕ (Cancel) with the selection's "…" beside it, as Photos (D3).
+    func setSelecting(_ on: Bool) {
+        selecting = on
         var c = selectButton.configuration
-        c?.attributedTitle = AttributedString(title, attributes: AttributeContainer([.font: UIFont.systemFont(ofSize: 16, weight: .semibold)]))
+        c?.attributedTitle = on ? nil : AttributedString(String(localized: "Select"), attributes: AttributeContainer([.font: UIFont.systemFont(ofSize: 16, weight: .semibold)]))
+        c?.image = on ? UIImage(systemName: "xmark") : nil
+        c?.contentInsets = on ? .zero : NSDirectionalEdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16)
         selectButton.configuration = c
-        superview?.setNeedsLayout()   // "Cancel" is wider than "Select"
+        selectButton.accessibilityLabel = on ? String(localized: "Cancel") : nil
+        selectionMenuButton.isHidden = !on
+        superview?.setNeedsLayout()
     }
 
     /// nil hides the line.
@@ -64,14 +81,17 @@ final class LibraryHeaderView: UIView {
     /// `top`: the safe area's top (the status bar).
     func layout(top: CGFloat, width: CGFloat) {
         frame = CGRect(x: 0, y: 0, width: width, height: top + contentHeight)
-        titleLabel.frame = CGRect(x: 20, y: top + 2, width: width - 190, height: 41)
-        subtitleLabel.frame = CGRect(x: 20, y: top + 43, width: width - 40, height: 19)
-        let menu = CGRect(x: width - 20 - 44, y: top + 4, width: 44, height: 44)
-        menuButton.frame = menu
-        let selectWidth = max(80, selectButton.intrinsicContentSize.width)
-        selectButton.frame = CGRect(x: menu.minX - 10 - selectWidth, y: menu.minY, width: selectWidth, height: 44)
+        // Photos' margins (16) and order: [filter] [Select], or [filter] [… ] [✕] (measured on the Simulator, D2, D3)
+        let margin: CGFloat = 16
+        titleLabel.frame = CGRect(x: margin, y: top + 2, width: width - 2 * margin - 160, height: 41)
+        subtitleLabel.frame = CGRect(x: margin, y: top + 43, width: width - 2 * margin, height: 19)
+        let selectWidth = selecting ? 44 : max(80, selectButton.intrinsicContentSize.width)
+        selectButton.frame = CGRect(x: width - margin - selectWidth, y: top + 4, width: selectWidth, height: 44)
+        selectionMenuButton.frame = selectButton.frame.offsetBy(dx: -52, dy: 0)
+        let left = selecting ? selectionMenuButton.frame.minX : selectButton.frame.minX
+        menuButton.frame = CGRect(x: left - 8 - 44, y: top + 4, width: 44, height: 44)
         let backupSize = backupButton.intrinsicContentSize
-        backupButton.frame = CGRect(x: 20, y: top + 68, width: min(backupSize.width, width - 40), height: 30)
+        backupButton.frame = CGRect(x: margin, y: top + 68, width: min(backupSize.width, width - 2 * margin), height: 30)
     }
 
     /// Touches between the controls fall through to the grid.

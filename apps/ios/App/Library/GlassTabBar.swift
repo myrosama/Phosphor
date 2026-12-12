@@ -4,8 +4,14 @@ import SwiftUI
 /// own glass circle on the right. Tapping search morphs the circle into the search field and the capsule into one
 /// circle that leads back. (The system bar on iOS 27 keeps a search tab inside the capsule.)
 struct GlassTabBar: View {
+    /// Photos' place (measured against it on the Simulator, 2026-12-13, D1): the bar reaches 15 pt into the home
+    /// indicator's area. Without a home indicator it keeps 4 pt clear of the screen's edge.
+    static var bottomPadding: CGFloat {
+        let window = UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first
+        return (window?.safeAreaInsets.bottom ?? 34) > 0 ? -15 : 4
+    }
     /// What the bar takes above the home indicator: the search circle and its padding.
-    static let height: CGFloat = 68
+    static var height: CGFloat { 64 + bottomPadding }
     @Environment(AppModel.self) private var app
     @Namespace private var glass
     /// Where the finger is on the tabs while pressing (the lens follows it); nil when not pressed.

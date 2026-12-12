@@ -397,4 +397,36 @@ x,y w×h. The shots stay on the Mac.
 | D9 | Year level, the newest end | The grid runs down to the tab bar | A black band (the operator's screenshot) | Fixed in 2a (a block never drawn); to confirm on the phone |
 | D10 | Library subtitle | Semibold, the label colour ("5 Dec 2026") | Lighter, secondary colour | Photos' weight and colour |
 
-Proposed order: D1, D2, D3, D10, D4, D5, D7 (small, each a few lines), then D8, then D6 (R10).
+Proposed order: D1, D2, D3, D10, D4, D5, D7 (small, each a few lines), then D8, then D6 (R10). The operator:
+"Continue" (2026-12-13).
+
+**Correction (2026-12-13):** the "36 pt" sizes above for Photos' header and viewer buttons are XCUITest's frames
+of the icon or text inside the glass, not of the glass. Measured on the screenshots, Photos' buttons are 44 pt,
+like ours. D2, D3 and D5 are about order, icons and places, not sizes. D1 holds: both apps report the search
+circle's full 62 pt frame, and the operator's phone screenshots show the same offset.
+
+### Done (2026-12-13, Simulator; the frames from `CompareWithPhotosTests`)
+
+- **D1** The bar reaches 15 pt into the home indicator's area (`GlassTabBar.bottomPadding`; 4 pt above the edge
+  on an iPhone without one), and the tabs' content clearance follows it. Search circle: Photos 319,791, ours now
+  320,791 (was 320,772).
+- **D2** Header: `[filter icon]` `[Select]` at Photos' places (ours 254,66 and 306,66 against 250 and 307 on the
+  screenshot), 16 pt margins as Photos. The filter button still opens our view options (zoom, settings).
+- **D3** Select mode:
+  - The header is `[filter] [… ] [✕]` (ours 238, 290, 342; Photos 236, 288, 346), and the dates stay under the
+    title.
+  - **Found on the way:** K8 had no select-mode actions at all. The old `SelectionMenuButton` lived only in the
+    replaced `LibraryView`, and the "…" showed the zoom menu. It is back as Photos' "…": Copy · Hide, Favorite,
+    Add to Album.
+  - **Fixed on the way:** phone-only photos are in the grid's cells, so a selection's photos include them. This
+    corrects yesterday's "known limit", which said the "…" sees cloud photos only. The menu now gives phone
+    photos PhotoKit's Favorite and Hide. Copy and Add to Album take the cloud's photos only, so no phone id
+    reaches the server.
+  - Checked: with the phone-only test image selected, the menu shows Hide and Favorite only.
+  - Not yet: Photos' "Show Selected (N)" button (it shows only the selection). Ours keeps "N Photos Selected".
+- **D4** Hold menu in Photos' order: Copy · Hide; Share, Favorite; Add to Album; Delete. Phone-only photos: Hide;
+  Share, Favorite; Delete. Not yet: Duplicate (no copy action in the cloud), Adjust Info (no date or place sheets).
+- **D10** The subtitle in the label colour.
+- **Slip, Simulator only:** my capture of Photos' select menu tapped Photos' own "Hide" by accident. A tap meant
+  to close the menu did not close it, and the next tap landed on the menu. Photos asked, and the next tap
+  dismissed the question; nothing was hidden. Menus are now closed by tapping well away from them.

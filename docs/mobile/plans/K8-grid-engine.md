@@ -144,8 +144,9 @@ for phone-only photos (the selection's actions were cloud actions). Now:
 - **Security review, 2026-12-12:** sharing from the phone first used PhotoKit's file name as is. It now goes
   through `safeFilename`, as the cloud path does, so a name with `/` or `..` cannot write outside the share
   folder.
-- **Known limit:** the selection's "…" menu (albums, hide, favourite) acts only on the cloud photos in a mixed
-  selection, and is off when only phone photos are selected.
+- **Corrected 2026-12-13:** this note used to say the selection's "…" acts on cloud photos only. That was
+  wrong, because phone photos are in the grid's cells. It did no harm, since K8 showed no select-mode "…" until
+  D3 brought it back, and that menu now keeps phone ids away from cloud actions (K8-bugs.md, D3).
 - **Open question for the operator:** in our app a hold at the year or month level does nothing and then zooms
   in like a tap. Was that the "hold not working" of 2026-12-08, or was it on phone photos at 5 or 3 columns?
 
