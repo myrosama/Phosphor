@@ -7,7 +7,12 @@ local then show from local, implemennt a perfect iron still alghotrithm that ope
 without lags or trouble and build around that the same idea like optimized packs and etc and propose ur plan to
 me"*.
 
-Status: **proposal, for the operator's approval.** Step 1 is built and on the phone (below); nothing after it is.
+Status: **approved by the operator, 2026-12-12** (*"approved, delete from both, start with the mosaics"*). Step 1
+is built and on the phone; step 2, the mosaics, is next.
+
+**Decided with it (D50):** deleting a photo that is on both the phone and the cloud deletes it from both, with
+iOS's own confirmation for the phone copy, as Photos with iCloud does. Until the worker has its Trash (D30), the
+cloud copy goes for good behind the warning; the Linux machine is asked to bring the Trash forward.
 
 ## What is slow today, and why (measured)
 
@@ -98,7 +103,7 @@ Status: **proposal, for the operator's approval.** Step 1 is built and on the ph
 | # | Step | Size | State |
 |---|---|---|---|
 | 1 | The viewer's own PhotoKit lane; one PhotoKit fetch for the saved phone list at launch; one fast picture for small tiles; each photo opened timed in the log (`open: phone|cloud … ms`) | S | **built, on the phone 2026-12-12** |
-| 2 | Mosaics for the year and month levels (from the tiles already cached, before the micro store exists) | M | proposed |
+| 2 | Mosaics for the year and month levels (from the tiles already cached, before the micro store exists) | M | **built 2026-12-12**: at the overview levels `GridRenderer` draws blocks of rows (about 512 px: 12 rows at 33 columns, 6 at 15) into one bitmap each, off the main thread, from the pictures at hand, and redraws a block as the rest arrive (batched, every 60 ms at most). A screen is a handful of layers instead of ~2,300. The levels below keep their tiles. Simulator: `testMosaicLevels`, `testOverviewEnd` (crisp, cropped like tiles, the labels in place). On the operator's phone next, with the log's hang lines per level. |
 | 3 | The micro store (local packs, both sources), filled in the background; the mosaics drawn from it | L | proposed |
 | 4 | One scheduler with lanes and classes; prefetch in the scroll's direction; sharper tiles only when the scroll slows | M | proposed |
 | 5 | Touch-down prefetch of the preview | S | proposed |

@@ -343,6 +343,32 @@ final class LibraryK8Tests: XCTestCase {
         for _ in 0..<3 { app.buttons["View Options"].tap(); sleep(1); app.buttons["Zoom In"].firstMatch.tap(); sleep(1) }
     }
 
+    /// Grid engine step 2: the overview levels drawn as mosaics; zooming between them and to the tiles below; flings.
+    func testMosaicLevels() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(en)"]
+        app.launch()
+        XCTAssert(app.staticTexts["Library"].waitForExistence(timeout: 30))
+        sleep(4)
+        func menu(_ item: String) {
+            app.buttons["View Options"].tap(); sleep(1)
+            let button = app.buttons[item].firstMatch
+            if button.exists { button.tap() } else { app.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.5)).tap() }   // at the end of the levels
+            sleep(2)
+        }
+        for _ in 0..<4 { menu("Zoom Out") }   // to the years, wherever the last run left it
+        shot("mosaic-years")
+        app.swipeDown(velocity: .fast); usleep(300_000); shot("mosaic-years-fling")
+        sleep(2)
+        menu("Zoom In"); shot("mosaic-months")
+        app.swipeUp(velocity: .fast); usleep(300_000); shot("mosaic-months-fling")
+        sleep(2)
+        menu("Zoom In"); shot("tiles-5")
+        menu("Zoom In"); shot("tiles-3")
+        app.buttons["Library"].tap(); sleep(1)
+    }
+
     private func shot(_ name: String) {
         let a = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         a.name = name

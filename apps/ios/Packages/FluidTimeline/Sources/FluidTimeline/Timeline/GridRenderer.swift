@@ -97,6 +97,7 @@ final class GridRenderer {
         guard range != visible else { return }
         let previous = visible
         visible = range
+        if level.isOverview { return updateMosaics(rows: rows) }
 
         if let previous {
             for row in previous.rows {
@@ -119,6 +120,7 @@ final class GridRenderer {
     private func rebase(to row: Int) {
         baseRow = row
         for (cell, tile) in tiles { tile.layer.frame = frame(of: cell) }
+        for chunk in chunks.values { place(chunk) }
     }
 
     private func frame(of cell: Cell) -> CGRect {
@@ -196,8 +198,186 @@ final class GridRenderer {
         for tile in tiles.values { tile.reset() }
         tiles.removeAll()
         pool.removeAll()
+        for chunk in chunks.values { chunk.cancel() }
+        chunks.removeAll()
         visible = nil
         layer.removeFromSuperlayer()
+    }
+
+    // MARK: Mosaics (the overview levels)
+
+    // The year and month levels put about 2,300 and 500 photos on a screen. As tiles that is a layer and a picture
+    // request each, and the year level lagged (the operator, 2026-12-12). Here blocks of rows are drawn into one
+    // bitmap each, off the main thread: a screen is a handful of layers. Pinching moves the container as before.
+
+    private var chunks: [Int: Chunk] = [:]
+    /// Rows per block: about 512 px tall (12 rows at 33 columns, 6 at 15 on a phone).
+    private lazy var chunkRows = max(3, Int((512 / max(pitch * displayScale, 1)).rounded()))
+    private nonisolated static let drawQueue = DispatchQueue(label: "FluidTimeline.Mosaic", qos: .userInitiated, attributes: .concurrent)
+    private static let emptyCell = UIColor(white: 0.5, alpha: 0.18).cgColor   // a tile's own placeholder
+
+    private func updateMosaics(rows: Range<Int>) {
+        let wanted: Set<Int> = rows.isEmpty ? [] : Set((rows.lowerBound / chunkRows)...((rows.upperBound - 1) / chunkRows))
+        for (index, chunk) in chunks where !wanted.contains(index) {
+            chunk.cancel()
+            chunks[index] = nil
+        }
+        if let first = rows.first, abs(first - baseRow) > 400 { rebase(to: first) }
+        for index in wanted.sorted() where chunks[index] == nil { addChunk(index) }
+        for chunk in chunks.values { chunk.setWrapped(wraps, width: CGFloat(layout.columns) * pitch) }
+    }
+
+    private func chunkRowRange(_ index: Int) -> Range<Int> {
+        (index * chunkRows)..<((index + 1) * chunkRows)
+    }
+
+    private func place(_ chunk: Chunk) {
+        func snap(_ value: CGFloat) -> CGFloat { (value * displayScale).rounded() / displayScale }
+        let rows = chunkRowRange(chunk.index)
+        let y = snap(CGFloat(rows.lowerBound - baseRow) * pitch)
+        chunk.layer.frame = CGRect(x: 0, y: y, width: snap(CGFloat(layout.columns) * pitch),
+                                   height: snap(CGFloat(rows.upperBound - baseRow) * pitch) - y)
+        chunk.setWrapped(wraps, width: CGFloat(layout.columns) * pitch)
+    }
+
+    private func addChunk(_ index: Int) {
+        guard let delegate else { return }
+        let chunk = Chunk(index: index)
+        chunks[index] = chunk
+        layer.addSublayer(chunk.layer)
+        place(chunk)
+        // what is at hand first, the rest as it comes
+        for row in chunkRowRange(index) {
+            for column in 0..<layout.columns {
+                guard let item = layout.index(row: row, column: column) else { continue }
+                let id = delegate.rendererItem(at: item).id
+                if let have = delegate.rendererImage(for: id, tier: tier) {
+                    chunk.images[item] = have.image
+                    if have.isExact { continue }
+                }
+                chunk.requests.append(delegate.rendererLoad(at: item, id: id, tier: tier) { [weak self, weak chunk] image in
+                    guard let self, let chunk, chunks[chunk.index] === chunk else { return }
+                    chunk.images[item] = image
+                    scheduleDraw(chunk)
+                })
+            }
+        }
+        draw(chunk)
+    }
+
+    private func scheduleDraw(_ chunk: Chunk) {
+        guard !chunk.drawPending else { return }
+        chunk.drawPending = true
+        Task { @MainActor [weak self, weak chunk] in
+            try? await Task.sleep(for: .milliseconds(60))   // a burst of arrivals is drawn once
+            guard let self, let chunk, chunks[chunk.index] === chunk else { return }
+            chunk.drawPending = false
+            draw(chunk)
+        }
+    }
+
+    /// The block in device pixels, each photo cropped to its square, off the main thread.
+    private func draw(_ chunk: Chunk) {
+        let scale = displayScale, step = pitch * scale, gap = level.spacing * scale
+        let rows = chunkRowRange(chunk.index)
+        let size = CGSize(width: (chunk.layer.bounds.width * scale).rounded(), height: (chunk.layer.bounds.height * scale).rounded())
+        guard size.width >= 1, size.height >= 1 else { return }
+        var cells: [(CGRect, CGImage?)] = []
+        for row in rows {
+            for column in 0..<layout.columns {
+                guard let item = layout.index(row: row, column: column) else { continue }
+                let x = (CGFloat(column) * step).rounded(), top = (CGFloat(row - rows.lowerBound) * step).rounded()
+                let rect = CGRect(x: x, y: size.height - (CGFloat(row - rows.lowerBound + 1) * step - gap).rounded(),
+                                  width: (CGFloat(column + 1) * step - gap).rounded() - x,
+                                  height: (CGFloat(row - rows.lowerBound + 1) * step - gap).rounded() - top)
+                cells.append((rect, chunk.images[item]))
+            }
+        }
+        chunk.generation += 1
+        let generation = chunk.generation, work = SendableBox(cells), empty = Self.emptyCell
+        Self.drawQueue.async {
+            let image = SendableBox(Self.render(work.value, size: size, empty: empty))
+            DispatchQueue.main.async { [weak chunk] in
+                MainActor.assumeIsolated {
+                    guard let chunk, chunk.generation == generation else { return }
+                    chunk.setContents(image.value)
+                }
+            }
+        }
+    }
+
+    private nonisolated static func render(_ cells: [(CGRect, CGImage?)], size: CGSize, empty: CGColor) -> CGImage? {
+        guard let space = CGColorSpace(name: CGColorSpace.displayP3),
+              let context = CGContext(data: nil, width: Int(size.width), height: Int(size.height), bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: space, bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+        else { return nil }
+        context.interpolationQuality = .medium
+        context.setFillColor(empty)
+        for (rect, image) in cells {
+            guard let image, image.width > 0, image.height > 0 else { context.fill(rect); continue }
+            // the middle square, as a tile shows it
+            let side = min(image.width, image.height)
+            let square = image.cropping(to: CGRect(x: (image.width - side) / 2, y: (image.height - side) / 2, width: side, height: side)) ?? image
+            context.draw(square, in: rect)
+        }
+        return context.makeImage()
+    }
+}
+
+/// A block of rows of an overview level, drawn as one bitmap.
+@MainActor
+private final class Chunk {
+    let index: Int
+    let layer = CALayer()
+    /// Copies one width to either side while the grid wraps (an over-zoomed grid repeats its rows).
+    private var copies: [CALayer] = []
+    var images: [Int: CGImage] = [:]
+    var requests: [any MediaRequest] = []
+    var drawPending = false
+    var generation = 0
+
+    init(index: Int) {
+        self.index = index
+        layer.anchorPoint = .zero
+        layer.contentsGravity = .resize
+        layer.actions = ["contents": NSNull(), "position": NSNull(), "bounds": NSNull()]
+    }
+
+    func setContents(_ image: CGImage?) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.contents = image
+        for copy in copies { copy.contents = image }
+        CATransaction.commit()
+    }
+
+    func setWrapped(_ wraps: Bool, width: CGFloat) {
+        if !wraps {
+            copies.forEach { $0.removeFromSuperlayer() }
+            copies = []
+            return
+        }
+        if copies.isEmpty {
+            copies = [CALayer(), CALayer()]
+            for copy in copies {
+                copy.anchorPoint = .zero
+                copy.contentsGravity = .resize
+                copy.actions = layer.actions
+                copy.contents = layer.contents
+            }
+        }
+        for (copy, side) in zip(copies, [-1.0, 1.0]) {
+            if copy.superlayer == nil, let parent = layer.superlayer { parent.addSublayer(copy) }
+            copy.frame = layer.frame.offsetBy(dx: CGFloat(side) * width, dy: 0)
+        }
+    }
+
+    func cancel() {
+        requests.forEach { $0.cancel() }
+        requests = []
+        layer.removeFromSuperlayer()
+        copies.forEach { $0.removeFromSuperlayer() }
+        copies = []
     }
 }
 
