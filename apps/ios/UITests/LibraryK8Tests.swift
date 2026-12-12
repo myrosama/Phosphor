@@ -351,22 +351,67 @@ final class LibraryK8Tests: XCTestCase {
         app.launch()
         XCTAssert(app.staticTexts["Library"].waitForExistence(timeout: 30))
         sleep(4)
-        func menu(_ item: String) {
-            app.buttons["View Options"].tap(); sleep(1)
-            let button = app.buttons[item].firstMatch
-            if button.exists { button.tap() } else { app.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.5)).tap() }   // at the end of the levels
-            sleep(2)
-        }
-        for _ in 0..<4 { menu("Zoom Out") }   // to the years, wherever the last run left it
+        go(to: 33, app); XCTAssertEqual(columns(app), 33)
         shot("mosaic-years")
         app.swipeDown(velocity: .fast); usleep(300_000); shot("mosaic-years-fling")
         sleep(2)
-        menu("Zoom In"); shot("mosaic-months")
+        go(to: 15, app); XCTAssertEqual(columns(app), 15)
+        shot("mosaic-months")
         app.swipeUp(velocity: .fast); usleep(300_000); shot("mosaic-months-fling")
         sleep(2)
-        menu("Zoom In"); shot("tiles-5")
-        menu("Zoom In"); shot("tiles-3")
+        go(to: 5, app); shot("tiles-5")
+        go(to: 3, app); shot("tiles-3")
         app.buttons["Library"].tap(); sleep(1)
+    }
+
+    /// D50 on a phone-only photo: the newest, an image the check adds with `simctl addmedia` (the Simulator's backup
+    /// is off). The hold menu, Favourite through PhotoKit and back, Select. Nothing is deleted.
+    func testPhonePhotoActions() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(en)"]
+        app.launch()
+        XCTAssert(app.staticTexts["Library"].waitForExistence(timeout: 30))
+        sleep(4)
+        go(to: 5, app)   // the menu is off at the overview levels (a hold there ends as a tap: one level in)
+        app.buttons["Library"].tap(); sleep(2)   // the newest end
+        let bar = min(app.buttons["Library"].frame.minY, app.buttons["Collections"].frame.minY) - 8   // the floating tab bar
+        let tiles = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'Photo,'"))
+        XCTAssert(tiles.firstMatch.waitForExistence(timeout: 10))
+        let f = try XCTUnwrap(tiles.allElementsBoundByIndex.map { $0.frame }.filter { !$0.isEmpty && $0.minY < bar }
+            .max { ($0.minY, $0.minX) < ($1.minY, $1.minX) })
+        let newest = app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: f.midX, dy: (f.minY + min(f.maxY, bar)) / 2))
+        func favourite(_ step: String) {
+            newest.press(forDuration: 1.2); sleep(1); shot("phone-menu-\(step)")
+            XCTAssert(app.buttons["Share"].exists && app.buttons["Delete"].exists && app.buttons["Hide"].exists, "no phone menu")
+            (app.buttons["Favorite"].exists ? app.buttons["Favorite"] : app.buttons["Unfavorite"]).tap(); sleep(3)
+            XCTAssertEqual(app.state, .runningForeground, "PhotoKit's change block took the app down")
+        }
+        favourite("1")
+        favourite("2")   // and back
+        app.buttons["Select"].tap(); sleep(1)
+        newest.tap(); sleep(1); shot("phone-selected")
+        XCTAssert(app.staticTexts.matching(NSPredicate(format: "label ENDSWITH 'Selected'")).firstMatch.exists, "not selected")
+        app.buttons["Cancel"].tap(); sleep(1)
+    }
+
+    /// The grid's columns now, from a tile's width: the tiles are the grid's only accessibility elements (the pills
+    /// are not), and the run before may have left any level (the app restores it).
+    private func columns(_ app: XCUIApplication) -> Int {
+        let tile = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'Photo,' OR label BEGINSWITH 'Video,'")).firstMatch
+        guard tile.waitForExistence(timeout: 5), tile.frame.width > 0 else { return 0 }
+        let ratio = app.frame.width / tile.frame.width
+        return [33, 15, 5, 3, 1].min { abs(CGFloat($0) - ratio) < abs(CGFloat($1) - ratio) } ?? 0
+    }
+
+    /// To a level through the "…" menu, steered by the columns on screen (never a blind tap: on the grid it zooms).
+    private func go(to want: Int, _ app: XCUIApplication) {
+        for _ in 0..<5 {
+            let now = columns(app)
+            guard now != want, now != 0 else { return }
+            app.buttons["View Options"].tap(); sleep(1)
+            app.buttons[now > want ? "Zoom In" : "Zoom Out"].firstMatch.tap(); sleep(2)
+        }
     }
 
     private func shot(_ name: String) {

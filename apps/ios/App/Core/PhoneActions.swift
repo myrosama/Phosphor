@@ -18,19 +18,19 @@ enum PhoneActions {
         let found = assets(ids)
         guard !found.list.isEmpty else { return true }
         do {
-            try await PHPhotoLibrary.shared().performChanges { PHAssetChangeRequest.deleteAssets(found.list as NSArray) }
+            try await PHPhotoLibrary.shared().performChanges { @Sendable in PHAssetChangeRequest.deleteAssets(found.list as NSArray) }
             return true
         } catch { return false }
     }
 
     static func setFavorite(_ ids: [String], _ favorite: Bool) async {
         let found = assets(ids)
-        try? await PHPhotoLibrary.shared().performChanges { for a in found.list { PHAssetChangeRequest(for: a).isFavorite = favorite } }
+        try? await PHPhotoLibrary.shared().performChanges { @Sendable in for a in found.list { PHAssetChangeRequest(for: a).isFavorite = favorite } }
     }
 
     static func hide(_ ids: [String]) async {
         let found = assets(ids)
-        try? await PHPhotoLibrary.shared().performChanges { for a in found.list { PHAssetChangeRequest(for: a).isHidden = true } }
+        try? await PHPhotoLibrary.shared().performChanges { @Sendable in for a in found.list { PHAssetChangeRequest(for: a).isHidden = true } }
     }
 
     /// The photo as Photos would share it (the edited version where there is one) into `dir`; nil if it cannot be

@@ -103,7 +103,7 @@ cloud copy goes for good behind the warning; the Linux machine is asked to bring
 | # | Step | Size | State |
 |---|---|---|---|
 | 1 | The viewer's own PhotoKit lane; one PhotoKit fetch for the saved phone list at launch; one fast picture for small tiles; each photo opened timed in the log (`open: phone|cloud … ms`) | S | **built, on the phone 2026-12-12** |
-| 2 | Mosaics for the year and month levels (from the tiles already cached, before the micro store exists) | M | **built 2026-12-12**: at the overview levels `GridRenderer` draws blocks of rows (about 512 px: 12 rows at 33 columns, 6 at 15) into one bitmap each, off the main thread, from the pictures at hand, and redraws a block as the rest arrive (batched, every 60 ms at most). A screen is a handful of layers instead of ~2,300. The levels below keep their tiles. Simulator: `testMosaicLevels`, `testOverviewEnd` (crisp, cropped like tiles, the labels in place). On the operator's phone next, with the log's hang lines per level. |
+| 2 | Mosaics for the year and month levels (from the tiles already cached, before the micro store exists) | M | **built 2026-12-12**: at the overview levels `GridRenderer` draws blocks of rows (about 512 px: 12 rows at 33 columns, 6 at 15) into one bitmap each, off the main thread, from the pictures at hand, and redraws a block as the rest arrive (batched, every 60 ms at most). A screen is a handful of layers instead of ~2,300. The levels below keep their tiles. Simulator, 2026-12-13: `testMosaicLevels` at 33 (year pills) and 15 (month pills), then 5 and 3. The first version of that check (2026-12-12) was one level off at every shot: it closed the menu with a blind tap on the grid, and a tap at an overview level zooms in. It now steers by the column count (from a tile's width). On the operator's phone next, with the log's hang lines per level. |
 | 3 | The micro store (local packs, both sources), filled in the background; the mosaics drawn from it | L | proposed |
 | 4 | One scheduler with lanes and classes; prefetch in the scroll's direction; sharper tiles only when the scroll slows | M | proposed |
 | 5 | Touch-down prefetch of the preview | S | proposed |
@@ -127,13 +127,24 @@ for phone-only photos (the selection's actions were cloud actions). Now:
   - the grid drops the tiles once the photos are gone, not before.
 - **Sharing a photo that is on the phone** uses the phone's file (R12).
 - **Not yet:** "Add to Album" for a phone-only photo (it waits for its backup).
-- **Checked:** builds and 36 unit tests. A Simulator UI check (hold the newest tile, then Select and tap it)
-  failed: no menu appeared, and the tap opened the viewer. The cause was not found (most likely the test picked
-  the wrong tile); the check was dropped and is now on the operator's phone.
+- **Checked, Simulator, 2026-12-13 (`testPhonePhotoActions`):**
+  - The check uses a phone-only test image added with `simctl addmedia` (the Simulator's backup is off).
+  - The hold menu shows Share, Favorite, Delete and Hide.
+  - Favorite goes through PhotoKit, the app stays up, and the menu then reads "Unfavorite", so a phone photo's
+    heart follows PhotoKit. It was set back afterwards.
+  - Select shows "1 Photo Selected". Nothing was deleted.
+- **Why the first check failed (2026-12-12):** the grid was at 15 columns when the finger went down. The hold
+  menu is off at the overview levels; the hold then ends as a tap, and a tap there zooms in one level. The
+  screenshot showed 5 columns, which hid this. The record had called the cause unknown.
+- **Advisor finding, fixed before it reached the operator:** PhotoKit's change blocks (`dispatch_block_t`, not
+  Sendable) were written in `@MainActor` code. Swift 6 then ties them to the main actor, and PhotoKit runs them
+  on its own queue, which is the same crash as the backup's (`44c592e`). They are `@Sendable` now. The build
+  without this was on the phone for a few hours on 2026-12-12; the fixed one replaces it.
 - **Security review, 2026-12-12:** sharing from the phone first used PhotoKit's file name as is. It now goes
   through `safeFilename`, as the cloud path does, so a name with `/` or `..` cannot write outside the share
   folder.
-- **Known limits:** the selection's "…" menu (albums, hide, favourite) acts on the cloud photos in a mixed
-  selection only, and is off when only phone photos are selected. A phone-only photo's heart in the hold menu
-  reads the grid's item, which may not carry PhotoKit's favourite.
+- **Known limit:** the selection's "…" menu (albums, hide, favourite) acts only on the cloud photos in a mixed
+  selection, and is off when only phone photos are selected.
+- **Open question for the operator:** in our app a hold at the year or month level does nothing and then zooms
+  in like a tap. Was that the "hold not working" of 2026-12-08, or was it on phone photos at 5 or 3 columns?
 
