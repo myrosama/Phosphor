@@ -430,3 +430,28 @@ circle's full 62 pt frame, and the operator's phone screenshots show the same of
 - **Slip, Simulator only:** my capture of Photos' select menu tapped Photos' own "Hide" by accident. A tap meant
   to close the menu did not close it, and the next tap landed on the menu. Photos asked, and the next tap
   dismissed the question; nothing was hidden. Menus are now closed by tapping well away from them.
+- **D5** The viewer's back and "…" at Photos' places (16,62 and 342,62; were 20,66 and 338,66). The bottom row's
+  centres already matched (52, 822 in both).
+- **D7** Collections and Search put the large title on the buttons' line (`toolbarTitleDisplayMode(.inlineLarge)`),
+  as Photos. Not yet: Photos' search field has a mic and a ✕, and the placeholder "Search your library…".
+
+### D8, measured (2026-12-13): bigger than proposed, so it is planned here before it is built
+
+Captured on the Simulator with 300 plain test images dated 2019–2021 (added there only; its backup is off):
+- **At the newest end:** Photos' normal tabs.
+- **Scrolling toward older photos** folds the bar into `[Library ○]` `[Years · Months · All]` `[Search ○]`.
+  Each is 48 pt tall at y 798; the segments are 74 pt, the current one on a platter. Scrolling back toward newer
+  photos leaves it folded.
+- **Years and Months are not grid levels.** They are views of large cards, one per year or month: Months shows
+  the month's name above its card with a day count. The dense grid with year pills (the operator's screenshots)
+  belongs to All.
+- **What we have:**
+  - the old `YearsList`, `MonthsList` and `YearCard`, but only in the replaced `LibraryView`, and they read the
+    cloud's month buckets;
+  - on the operator's phone that would leave out the 5,771 phone-only photos.
+- **Proposal:**
+  1. The folding bar and picker, built on `GlassTabBar`, folded by the library's scroll position.
+  2. Years and Months card views built from the K8 library (both sources, the phone preferred), styled as Photos'
+     cards. Tapping a card goes to that place in All.
+  3. Then D6 (the info panel).
+

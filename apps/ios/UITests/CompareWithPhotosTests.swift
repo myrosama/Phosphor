@@ -62,6 +62,30 @@ final class CompareWithPhotosTests: XCTestCase {
         shot(app, "ours-select-done")
     }
 
+    /// Photos' bar while scrolling (D8): when it folds into the Years · Months · All picker and when it comes back.
+    func testPhotosScrollBar() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        barWalk(XCUIApplication(bundleIdentifier: "com.apple.mobileslideshow"), prefix: "apple")
+    }
+
+    private func barWalk(_ app: XCUIApplication, prefix: String) {
+        app.launch()
+        sleep(4)
+        if app.buttons["Library"].exists { app.buttons["Library"].tap(); sleep(1); app.buttons["Library"].tap(); sleep(2) }
+        frames(app, "\(prefix) bar at the end"); shot(app, "\(prefix)-bar-1-end")
+        app.swipeDown(velocity: .slow); sleep(1)
+        frames(app, "\(prefix) bar older"); shot(app, "\(prefix)-bar-2-older")
+        app.swipeDown(velocity: .slow); sleep(2)
+        frames(app, "\(prefix) bar older, still"); shot(app, "\(prefix)-bar-3-older-still")
+        app.swipeUp(velocity: .slow); sleep(1)
+        frames(app, "\(prefix) bar newer"); shot(app, "\(prefix)-bar-4-newer")
+        app.swipeDown(velocity: .slow); sleep(1)
+        for level in ["Years", "Months", "All"] where app.buttons[level].exists {
+            app.buttons[level].tap(); sleep(2)
+            frames(app, "\(prefix) bar \(level)"); shot(app, "\(prefix)-bar-5-\(level)")
+        }
+    }
+
     private func walk(_ app: XCUIApplication, prefix: String) {
         app.launch()
         sleep(5)
