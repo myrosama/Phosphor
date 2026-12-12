@@ -1,3 +1,4 @@
+import FluidTimeline
 import Photos
 import SwiftUI
 
@@ -11,6 +12,7 @@ struct FotosApp: App {
         BackupEngine.registerBackgroundTask()
         BackgroundUploader.shared.reconnect()   // Ergebnisse von Übertragungen aus früheren Sitzungen abholen
         PerfLog.start()
+        TimelineView.log = { PerfLog.mark($0) }   // slow mosaic blocks (the year level)
         _ = Connectivity.shared   // its first path update arrives before the first photo opens: D44 sees the Wi-Fi (R4)
         Diagnostics.shared.start()   // Hänger-/Absturzberichte von iOS (MetricKit)
         #if DEBUG

@@ -219,6 +219,7 @@ final class GridRenderer {
     private func updateMosaics(rows: Range<Int>) {
         let wanted: Set<Int> = rows.isEmpty ? [] : Set((rows.lowerBound / chunkRows)...((rows.upperBound - 1) / chunkRows))
         for (index, chunk) in chunks where !wanted.contains(index) {
+            chunk.report(left: true)
             chunk.cancel()
             chunks[index] = nil
         }
@@ -255,9 +256,11 @@ final class GridRenderer {
                     chunk.images[item] = have.image
                     if have.isExact { continue }
                 }
+                chunk.asked += 1
                 chunk.requests.append(delegate.rendererLoad(at: item, id: id, tier: tier) { [weak self, weak chunk] image in
                     guard let self, let chunk, chunks[chunk.index] === chunk else { return }
                     chunk.images[item] = image
+                    chunk.arrived.insert(item)
                     scheduleDraw(chunk)
                 })
             }
@@ -278,6 +281,9 @@ final class GridRenderer {
 
     /// The block in device pixels, each photo cropped to its square, off the main thread.
     private func draw(_ chunk: Chunk) {
+        // one drawing at a time per block, and a finished one is always shown: dropping finished drawings for newer
+        // ones kept a block black for as long as pictures kept arriving (the operator's year level, 2026-12-13)
+        guard !chunk.rendering else { chunk.dirty = true; return }
         let scale = displayScale, step = pitch * scale, gap = level.spacing * scale
         let rows = chunkRowRange(chunk.index)
         let size = CGSize(width: (chunk.layer.bounds.width * scale).rounded(), height: (chunk.layer.bounds.height * scale).rounded())
@@ -293,14 +299,17 @@ final class GridRenderer {
                 cells.append((rect, chunk.images[item]))
             }
         }
-        chunk.generation += 1
-        let generation = chunk.generation, work = SendableBox(cells), empty = Self.emptyCell
+        chunk.rendering = true
+        let work = SendableBox(cells), empty = Self.emptyCell, started = CACurrentMediaTime()
         Self.drawQueue.async {
             let image = SendableBox(Self.render(work.value, size: size, empty: empty))
-            DispatchQueue.main.async { [weak chunk] in
+            DispatchQueue.main.async { [weak self, weak chunk] in
                 MainActor.assumeIsolated {
-                    guard let chunk, chunk.generation == generation else { return }
+                    guard let self, let chunk, self.chunks[chunk.index] === chunk else { return }
+                    chunk.rendering = false
                     chunk.setContents(image.value)
+                    chunk.longestDrawing = max(chunk.longestDrawing, CACurrentMediaTime() - started)
+                    if chunk.dirty { chunk.dirty = false; self.draw(chunk) } else if chunk.arrived.count >= chunk.asked { chunk.report(left: false) }
                 }
             }
         }
@@ -334,7 +343,28 @@ private final class Chunk {
     var images: [Int: CGImage] = [:]
     var requests: [any MediaRequest] = []
     var drawPending = false
-    var generation = 0
+    var rendering = false
+    /// Pictures arrived while drawing: once more when it is done.
+    var dirty = false
+    // for the log: how long the block took to fill, and its slowest drawing
+    let born = CACurrentMediaTime()
+    var asked = 0
+    var arrived: Set<Int> = []
+    var longestDrawing: CFTimeInterval = 0
+    private var reported = false
+
+    /// A slow block in the app's log, once: filled after more than a second, a drawing over 50 ms, or scrolled away
+    /// unfilled after a second.
+    func report(left: Bool) {
+        guard !reported, asked > 0 else { return }
+        reported = true
+        let age = CACurrentMediaTime() - born, drawing = Int(longestDrawing * 1000)
+        if left, arrived.count < asked, age > 1 {
+            TimelineView.log?("mosaic block left unfilled: \(arrived.count) of \(asked) pictures after \(Int(age * 1000)) ms, slowest drawing \(drawing) ms")
+        } else if !left, age > 1 || longestDrawing > 0.05 {
+            TimelineView.log?("mosaic block: \(asked) pictures in \(Int(age * 1000)) ms, slowest drawing \(drawing) ms")
+        }
+    }
 
     init(index: Int) {
         self.index = index

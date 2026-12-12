@@ -43,6 +43,9 @@ public final class TimelineView: UIView {
     }
 
     /// Zoom stops for a given width, dense to sparse.
+    /// The app's log, for what the grid measures (slow mosaic blocks).
+    public static var log: ((String) -> Void)?
+
     public var levelsProvider: (CGFloat) -> [GridLevel] = GridLevel.standard(forWidth:) {
         didSet { needsConfiguration = true; setNeedsLayout() }
     }
