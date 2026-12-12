@@ -19,6 +19,7 @@ struct SearchScreen: View {
                 }
             }
             .navigationTitle("Search")
+            .toolbarTitleDisplayMode(.inlineLarge)   // the title on the buttons' line, as Photos (D7)
         }
         .onAppear { if found == nil { found = CoreMediaLibrary(timeline: timeline, assets: []) } }
         // again when the library changes: a photo hidden or deleted meanwhile leaves the results

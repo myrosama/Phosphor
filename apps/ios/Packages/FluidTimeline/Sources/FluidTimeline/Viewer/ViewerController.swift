@@ -253,12 +253,13 @@ public final class ViewerController: UIViewController {
 
         let top = max(safe.top, 12), bottom = max(safe.bottom - 6, 16)
         let wide = min(bounds.width, 700), x = (bounds.width - wide) / 2
-        topBar.frame = CGRect(x: x, y: top + 4, width: wide, height: 44)
-        backButton.frame = CGRect(x: 20, y: 0, width: 44, height: 44)
-        moreButton.frame = CGRect(x: wide - 20 - 44, y: 0, width: 44, height: 44)
+        // Photos' place (measured on the Simulator, D5): the buttons centred 22 pt below the safe area, 16 pt in
+        topBar.frame = CGRect(x: x, y: top, width: wide, height: 44)
+        backButton.frame = CGRect(x: 16, y: 0, width: 44, height: 44)
+        moreButton.frame = CGRect(x: wide - 16 - 44, y: 0, width: 44, height: 44)
         // beside the "…" menu, or in its place when the photo has none (a phone-only video)
-        muteButton.frame = CGRect(x: wide - 20 - 44 - (moreButton.isHidden ? 0 : 54), y: 0, width: 44, height: 44)
-        liveBadge.frame = CGRect(x: 20, y: 44 + 10, width: 64, height: 28)   // under the back button, as in Photos
+        muteButton.frame = CGRect(x: wide - 16 - 44 - (moreButton.isHidden ? 0 : 54), y: 0, width: 44, height: 44)
+        liveBadge.frame = CGRect(x: 16, y: 44 + 10, width: 64, height: 28)   // under the back button, as in Photos
         layoutTitle()
         bottomBar.frame = CGRect(x: x, y: bounds.height - bottom - 48, width: wide, height: 48)
         shareButton.frame = CGRect(x: 28, y: 0, width: 48, height: 48)

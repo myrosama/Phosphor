@@ -38,6 +38,7 @@ struct CollectionsScreen: View {
             }
             .scrollIndicators(.hidden)
             .navigationTitle("Sammlungen")
+            .toolbarTitleDisplayMode(.inlineLarge)   // the title on the buttons' line, as Photos (D7)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button { newAlbum = true } label: { Image(systemName: "plus") }.accessibilityLabel(Text("New Album"))
