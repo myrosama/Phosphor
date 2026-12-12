@@ -40,7 +40,7 @@ enum PhoneActions {
         let resources = PHAssetResource.assetResources(for: asset)
         let wanted: [PHAssetResourceType] = asset.mediaType == .video ? [.fullSizeVideo, .video] : [.fullSizePhoto, .photo]
         guard let resource = wanted.lazy.compactMap({ type in resources.first { $0.type == type } }).first else { return nil }
-        let name = resource.originalFilename.isEmpty ? "\(UUID().uuidString).jpg" : resource.originalFilename
+        let name = safeFilename(resource.originalFilename, fallback: "\(UUID().uuidString).jpg")   // one name inside `dir`, as the cloud path
         var file = dir.appendingPathComponent(name)
         if FileManager.default.fileExists(atPath: file.path) { file = dir.appendingPathComponent("\(UUID().uuidString.prefix(4))-\(name)") }
         let options = PHAssetResourceRequestOptions()

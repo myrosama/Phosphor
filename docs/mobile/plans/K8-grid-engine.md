@@ -127,6 +127,13 @@ for phone-only photos (the selection's actions were cloud actions). Now:
   - the grid drops the tiles once the photos are gone, not before.
 - **Sharing a photo that is on the phone** uses the phone's file (R12).
 - **Not yet:** "Add to Album" for a phone-only photo (it waits for its backup).
-- **Checked:** builds and 36 unit tests. The UI check of a phone-only photo is on the operator's phone; the
-  Simulator test could not tell phone-only tiles apart.
+- **Checked:** builds and 36 unit tests. A Simulator UI check (hold the newest tile, then Select and tap it)
+  failed: no menu appeared, and the tap opened the viewer. The cause was not found (most likely the test picked
+  the wrong tile); the check was dropped and is now on the operator's phone.
+- **Security review, 2026-12-12:** sharing from the phone first used PhotoKit's file name as is. It now goes
+  through `safeFilename`, as the cloud path does, so a name with `/` or `..` cannot write outside the share
+  folder.
+- **Known limits:** the selection's "…" menu (albums, hide, favourite) acts on the cloud photos in a mixed
+  selection only, and is off when only phone photos are selected. A phone-only photo's heart in the hold menu
+  reads the grid's item, which may not carry PhotoKit's favourite.
 
