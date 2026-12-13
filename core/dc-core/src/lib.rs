@@ -11,6 +11,7 @@ mod error;
 pub mod format;
 pub mod http;
 pub mod index;
+pub mod insights;
 pub mod keys;
 pub mod logging;
 pub mod media_server;

@@ -87,6 +87,8 @@ pub struct Core {
     fetching: Arc<tokio::sync::Mutex<()>>,
     /// Where opened master keys are kept between launches (set once by the app).
     key_store: std::sync::OnceLock<Arc<dyn KeyStore>>,
+    /// Anonymous usage data (D52), from launch on, signed in or not.
+    insights: Arc<crate::insights::Insights>,
 }
 
 /// One signed-in session and what is made for it on first use. All of it
@@ -253,6 +255,7 @@ impl Core {
             MEDIA_CACHE,
         )?);
         log::info!("core {} started", crate::version());
+        let insights = Arc::new(crate::insights::Insights::open(config.data_dir.clone()));
         Ok(Self {
             runtime: Some(runtime),
             handle,
@@ -266,11 +269,24 @@ impl Core {
             syncing: Arc::default(),
             fetching: Arc::default(),
             key_store: std::sync::OnceLock::new(),
+            insights,
         })
     }
 
     pub fn config(&self) -> &CoreConfig {
         &self.config
+    }
+
+    pub fn insights(&self) -> &crate::insights::Insights {
+        &self.insights
+    }
+
+    /// Sends one batch of insights, if one is due; returns how many events left the queue.
+    pub async fn flush_insights(&self) -> usize {
+        let (insights, http) = (Arc::clone(&self.insights), self.http.clone());
+        self.run(async move { insights.flush(&http).await })
+            .await
+            .unwrap_or(0)
     }
 
     /// Runs `future` on the core's runtime and waits for it.

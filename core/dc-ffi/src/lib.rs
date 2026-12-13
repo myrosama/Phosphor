@@ -250,6 +250,50 @@ impl Core {
         }))
     }
 
+    /// Anonymous usage data (D52, `docs/plan/INSIGHTS.md`): what the app is, said once at launch.
+    pub fn insights_start(&self, app: String, version: String, os: String, device: String) {
+        let insights = self.inner.insights();
+        insights.set_header(dc_core::insights::Header::new(&app, &version, &os, &device));
+    }
+
+    /// Queues an event if its name, screen and code are on the contract's lists; anything else is dropped.
+    pub fn insights_record(
+        &self,
+        name: String,
+        screen: Option<String>,
+        code: Option<String>,
+        value: Option<f64>,
+    ) {
+        self.inner
+            .insights()
+            .record(&name, screen.as_deref(), code.as_deref(), value);
+    }
+
+    /// The Settings switch: off drops the queue and records nothing more.
+    pub fn insights_set_enabled(&self, on: bool) {
+        self.inner.insights().set_enabled(on);
+    }
+
+    /// The central worker's https address; none: events are only queued.
+    pub fn insights_set_endpoint(&self, url: Option<String>) {
+        self.inner.insights().set_endpoint(url.as_deref());
+    }
+
+    /// At sign-out: a new install id.
+    pub fn insights_reset_install(&self) {
+        self.inner.insights().reset_install();
+    }
+
+    /// Writes the queue to disk (the app going to the background).
+    pub fn insights_persist(&self) {
+        self.inner.insights().persist();
+    }
+
+    /// Sends one batch if one is due; how many events left the queue.
+    pub async fn insights_flush(&self) -> u32 {
+        u32::try_from(self.inner.flush_insights().await).unwrap_or(u32::MAX)
+    }
+
     /// Signs in with the one form (SPEC D8): the hosted address, however
     /// typed, is the hosted service; any other address a self-hosted server.
     pub async fn sign_in(

@@ -37,6 +37,25 @@ pub enum CoreError {
     TelegramRejected(String),
 }
 
+impl CoreError {
+    /// Its name in the insights contract (`docs/plan/INSIGHTS.md`): the kind, never the words.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Network(_) => "network",
+            Self::Internal(_) => "internal",
+            Self::SignedOut => "signed_out",
+            Self::WrongCredentials => "wrong_credentials",
+            Self::NotProvisioned => "not_provisioned",
+            Self::BadAddress => "bad_address",
+            Self::NotFound => "not_found",
+            Self::Server(_) => "server",
+            Self::Corrupt(_) => "corrupt",
+            Self::RateLimited { .. } => "rate_limited",
+            Self::TelegramRejected(_) => "storage_refused",
+        }
+    }
+}
+
 impl From<crate::keys::KeyError> for CoreError {
     fn from(e: crate::keys::KeyError) -> Self {
         use crate::keys::KeyError::{
