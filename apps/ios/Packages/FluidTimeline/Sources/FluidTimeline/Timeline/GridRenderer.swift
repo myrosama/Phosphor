@@ -298,7 +298,9 @@ final class GridRenderer {
         layer.addSublayer(chunk.layer)
         place(chunk)
         chunk.key = blockKey(index)
-        if let key = chunk.key, let drawn = Self.blockCache[key] { chunk.setContents(drawn); cacheHits += 1 } else { cacheMisses += 1 }   // no empty first frame
+        if let key = chunk.key, let drawn = Self.blockCache[key] {   // no empty first frame
+            chunk.setContents(drawn); chunk.seed = drawn; cacheHits += 1
+        } else { cacheMisses += 1 }
         // what is at hand first, the rest as it comes
         for row in chunkRowRange(index) {
             for column in 0..<layout.columns {
@@ -340,26 +342,43 @@ final class GridRenderer {
         let rows = chunkRowRange(chunk.index)
         let size = CGSize(width: (chunk.layer.bounds.width * scale).rounded(), height: (chunk.layer.bounds.height * scale).rounded())
         guard size.width >= 1, size.height >= 1 else { return }
+        // Only what changed since the last drawing goes into the block's kept bitmap: redrawing all ~430 squares for
+        // every few pictures that arrived took 0.7-1.7 s a time on a hot phone (2026-12-13). A new block starts from
+        // its kept drawing when there is one, so squares without a picture yet keep theirs instead of turning grey.
+        let whole = chunk.canvas?.size != size
+        let seed = whole ? chunk.seed.flatMap { $0.width == Int(size.width) && $0.height == Int(size.height) ? $0 : nil } : nil
         var cells: [(CGRect, CGImage?)] = []
+        var drawing: [Int: ObjectIdentifier] = [:]
         for row in rows {
             for column in 0..<layout.columns {
                 guard let item = layout.index(row: row, column: column) else { continue }
+                let image = chunk.images[item], id = image.map(ObjectIdentifier.init)
+                if !whole, chunk.drawn[item] == id { continue }
                 let x = (CGFloat(column) * step).rounded(), top = (CGFloat(row - rows.lowerBound) * step).rounded()
                 let rect = CGRect(x: x, y: size.height - (CGFloat(row - rows.lowerBound + 1) * step - gap).rounded(),
                                   width: (CGFloat(column + 1) * step - gap).rounded() - x,
                                   height: (CGFloat(row - rows.lowerBound + 1) * step - gap).rounded() - top)
-                cells.append((rect, chunk.images[item]))
+                cells.append((rect, image))
+                if let id { drawing[item] = id }
             }
         }
+        guard whole || !cells.isEmpty else { return }   // nothing new since the last drawing
         chunk.rendering = true
         let work = SendableBox(cells), empty = Self.emptyCell, started = CACurrentMediaTime(), gone = chunk.gone
+        let canvas = whole ? nil : chunk.canvas, from = SendableBox(seed), drawnNow = drawing
         Self.drawQueue.async {
             guard !gone.value else { return }   // scrolled or zoomed away before its turn
-            let image = SendableBox(Self.render(work.value, size: size, empty: empty))
+            let result = Self.render(work.value, size: size, empty: empty, onto: canvas, seed: from.value)
+            let image = SendableBox(result?.image)
             DispatchQueue.main.async { [weak self, weak chunk] in
                 MainActor.assumeIsolated {
                     guard let self, let chunk, self.chunks[chunk.index] === chunk else { return }
                     chunk.rendering = false
+                    if let result {
+                        chunk.canvas = result.canvas
+                        if whole { chunk.drawn = drawnNow } else { chunk.drawn.merge(drawnNow) { $1 } }
+                        chunk.seed = nil
+                    }
                     chunk.setContents(image.value)
                     if let drawn = image.value, let key = chunk.key { Self.keep(drawn, for: key) }
                     self.delegate?.rendererDrew(self)
@@ -370,22 +389,43 @@ final class GridRenderer {
         }
     }
 
-    private nonisolated static func render(_ cells: [(CGRect, CGImage?)], size: CGSize, empty: CGColor) -> CGImage? {
-        guard let space = CGColorSpace(name: CGColorSpace.displayP3),
-              let context = CGContext(data: nil, width: Int(size.width), height: Int(size.height), bitsPerComponent: 8, bytesPerRow: 0,
-                                      space: space, bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
-        else { return nil }
-        context.interpolationQuality = .medium
+    /// Draws `cells` onto the block's kept bitmap (`onto`), or a new one (from `seed` when given, else empty squares
+    /// grey). Only on the drawing queue, one drawing per block at a time (`Chunk.rendering`).
+    private nonisolated static func render(_ cells: [(CGRect, CGImage?)], size: CGSize, empty: CGColor, onto kept: Canvas?,
+                                           seed: CGImage?) -> (canvas: Canvas, image: CGImage)? {
+        let canvas: Canvas
+        if let kept { canvas = kept } else {
+            guard let space = CGColorSpace(name: CGColorSpace.displayP3),
+                  let context = CGContext(data: nil, width: Int(size.width), height: Int(size.height), bitsPerComponent: 8, bytesPerRow: 0,
+                                          space: space, bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+            else { return nil }
+            context.interpolationQuality = .medium
+            if let seed { context.draw(seed, in: CGRect(origin: .zero, size: size)) }
+            canvas = Canvas(context: context, size: size)
+        }
+        let context = canvas.context
         context.setFillColor(empty)
         for (rect, image) in cells {
-            guard let image, image.width > 0, image.height > 0 else { context.fill(rect); continue }
-            // the middle square, as a tile shows it
+            guard let image, image.width > 0, image.height > 0 else {
+                if kept == nil, seed == nil { context.fill(rect) }
+                continue
+            }
+            // the middle square, as a tile shows it; what the square held before goes first
             let side = min(image.width, image.height)
             let square = image.cropping(to: CGRect(x: (image.width - side) / 2, y: (image.height - side) / 2, width: side, height: side)) ?? image
+            context.clear(rect)
             context.draw(square, in: rect)
         }
-        return context.makeImage()
+        guard let image = context.makeImage() else { return nil }
+        return (canvas, image)
     }
+}
+
+/// A block's kept bitmap. Drawn into only on the drawing queue, by one drawing at a time.
+private final class Canvas: @unchecked Sendable {
+    let context: CGContext
+    let size: CGSize
+    init(context: CGContext, size: CGSize) { self.context = context; self.size = size }
 }
 
 /// A flag set on the main thread and read on the drawing queue.
@@ -407,6 +447,11 @@ private final class Chunk {
     var requests: [any MediaRequest] = []
     var drawPending = false
     var rendering = false
+    /// The block's bitmap, kept between drawings, and which picture each square was drawn with.
+    var canvas: Canvas?
+    var drawn: [Int: ObjectIdentifier] = [:]
+    /// A kept drawing it starts from (the cache), until its own first drawing.
+    var seed: CGImage?
     /// Set when the block leaves: its drawing, not started yet, is skipped.
     let gone = Flag()
     /// Its place in the drawing cache (level, index, first and last photo).
