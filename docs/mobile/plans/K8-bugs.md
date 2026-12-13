@@ -564,3 +564,19 @@ Captured on the Simulator with 300 plain test images dated 2019–2021 (added th
   loading the grid while it recorded, and the words came ~0.8 s late with a 0.2 s delay set. The operator's phone
   decides.
 
+## The Phosphor look (D53, the operator 2026-12-13: "2") — proposal, waiting for the operator
+
+D53 keeps the App Store possible: Photos' feel, Phosphor's look. What is recognisably Photos' own becomes ours.
+
+| # | What | Proposal |
+|---|---|---|
+| P1 | The brand colour | **Phosphor green** from the logo: #00A87B in light mode (deepened for contrast where it is text), #4CD9AC in dark mode, instead of the system blue. It covers the selected tab, buttons, links, check marks, the selection ring and the backup line. The logo's blue wave stays the logo's. |
+| P2 | The wordmark | the logo mark beside "Library", small, and on the account button in Collections |
+| P3 | The level switcher | keep Years · Months · All (plain words), but in our design: the selected segment in Phosphor green, and our own folding (for example the switcher rising out of the search circle rather than the tabs). Options to show the operator before building. |
+| P4 | Collections | lead with a **Phosphor card**: the account, the encrypted storage used, and the backup state (Photos has nothing like it). Our names: "Pinned" → "Shortcuts"; our order. |
+| P5 | Standard parts | the tab bar, header buttons, menus and viewer stay as iOS 26 places them (D53: the system's components in the system's places) |
+| P6 | Before a submission | a check against D28 and Guidelines 4.1(a) and 5.2.5, with screenshots side by side |
+
+The logo's colours (sampled 2026-12-13): mint #4CD9AC, a deeper #00A87B, light layers #D7F9EC–#EAFDF6, and the blue
+wave.
+
