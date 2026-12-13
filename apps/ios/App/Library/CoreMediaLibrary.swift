@@ -180,7 +180,7 @@ final class CoreMediaLibrary: MediaLibrary {
                     logged = true
                     let ms = Int(Date().timeIntervalSince(start) * 1000)
                     PerfLog.mark("open: \(from) picture \(cg.width)×\(cg.height) after \(ms) ms")
-                    Insights.record("open", screen: "viewer", code: from, value: Double(ms))
+                    defer { Insights.record("open", screen: "viewer", code: from, value: Double(ms)) }   // after the picture
                 }
                 inner(cg, final)
             }

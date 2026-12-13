@@ -25,6 +25,11 @@ final class InfoPanelView: UIView {
         map.layer.cornerRadius = 12
         map.layer.cornerCurve = .continuous
         map.heightAnchor.constraint(equalToConstant: 150).isActive = true
+        // one element, as Photos' map card: a live map lists every street and place to accessibility, and reading
+        // them kept a UI test's snapshot on the main thread for 30 s (2026-12-13); for VoiceOver it is noise here
+        map.isAccessibilityElement = true
+        map.accessibilityTraits = .image
+        map.accessibilityLabel = localized("Map")
         return map
     }()
     private let placeLabel = UILabel()
@@ -60,6 +65,8 @@ final class InfoPanelView: UIView {
 
         stack.axis = .vertical
         stack.spacing = 12
+        stack.insetsLayoutMarginsFromSafeArea = false
+        scroll.contentInsetAdjustmentBehavior = .never   // the viewer places the panel; the safe area is not its business
         stack.addArrangedSubview(card([dateLabel, fileLabel]))
         stack.addArrangedSubview(card([cameraRow, line(), lensLabel, sizeLabel, line(), exposure]))
         mapCard = card([placeLabel])
@@ -91,6 +98,9 @@ final class InfoPanelView: UIView {
         content.spacing = 6
         content.isLayoutMarginsRelativeArrangement = true
         content.directionalLayoutMargins = .init(top: 12, leading: 16, bottom: 12, trailing: 16)
+        // margins without the safe area: a card reaching into the home indicator's area grew by its inset, which
+        // moved it further in, a pixel a pass, forever (UIKit's layout-loop detector, 2026-12-13)
+        content.insetsLayoutMarginsFromSafeArea = false
         content.backgroundColor = .secondarySystemBackground
         content.layer.cornerRadius = 20
         content.layer.cornerCurve = .continuous
@@ -138,11 +148,11 @@ final class InfoPanelView: UIView {
         for text in cells {
             let label = UILabel()
             label.text = text
+            // a fixed size: at ~74 pt a cell, "1/4000 s" fits at 12 pt
             label.font = .systemFont(ofSize: 12, weight: .medium)
             label.textColor = .secondaryLabel
             label.textAlignment = .center
-            label.adjustsFontSizeToFitWidth = true
-            label.minimumScaleFactor = 0.7
+            label.numberOfLines = 1
             exposure.addArrangedSubview(label)
         }
 
@@ -168,6 +178,7 @@ final class InfoPanelView: UIView {
                     guard let self, geocode === request, let name else { return }
                     placeLabel.text = name
                     placeLabel.isHidden = false
+                    map.accessibilityValue = name
                 }
             }
         } else {

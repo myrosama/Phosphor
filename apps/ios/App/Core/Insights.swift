@@ -31,9 +31,12 @@ enum Insights {
         set { UserDefaults.standard.set(newValue, forKey: enabledKey); CoreBridge.core?.insightsSetEnabled(on: newValue) }
     }
 
+    /// The core saves the queue on every event: never on the caller's thread (the main thread, the open path).
+    private static let queue = DispatchQueue(label: "insights", qos: .utility)
+
     /// An event, if its name, screen and code are on the contract's lists (the core drops anything else).
     static func record(_ name: String, screen: String? = nil, code: String? = nil, value: Double? = nil) {
-        CoreBridge.core?.insightsRecord(name: name, screen: screen, code: code, value: value)
+        queue.async { CoreBridge.core?.insightsRecord(name: name, screen: screen, code: code, value: value) }
     }
 
     static func feature(_ code: String, screen: String? = nil) { record("feature", screen: screen, code: code) }
@@ -41,7 +44,7 @@ enum Insights {
     /// The app going to the background: the queue to disk, and one batch out.
     static func background() {
         guard let core = CoreBridge.core else { return }
-        core.insightsPersist()
+        queue.async { core.insightsPersist() }
         Task.detached(priority: .background) { _ = await core.insightsFlush() }
     }
 

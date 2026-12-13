@@ -14,7 +14,7 @@ final class CompareWithPhotosTests: XCTestCase {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
         let app = XCUIApplication()
         app.launchArguments = ["-AppleLanguages", "(en)"]
-        walk(app, prefix: "ours")
+        walk(app, prefix: "ours", columns: 3)
     }
 
     /// Photos' select mode: what its "…" holds and what "Show Selected" does.
@@ -119,9 +119,47 @@ final class CompareWithPhotosTests: XCTestCase {
         }
     }
 
-    private func walk(_ app: XCUIApplication, prefix: String) {
+    /// `columns`: our grid steered there first. At the year level it lists ~2,300 tiles to accessibility, and reading
+    /// every button there timed out (2026-12-13).
+    /// The info panel of a camera photo (exposure values) settles: its card grew by a pixel on every layout pass,
+    /// forever, and the app never went idle (2026-12-13). With UIKit's layout-loop detector on; the screen must be
+    /// readable at once.
+    func testInfoPanelSettles() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(en)", "-UIViewLayoutFeedbackLoopDebuggingThreshold", "100"]
         app.launch()
         sleep(5)
+        app.swipeDown(velocity: .slow); sleep(1)
+        app.pinch(withScale: 4, velocity: 2); sleep(2)
+        app.pinch(withScale: 4, velocity: 2); sleep(2)
+        let middle = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45))
+        middle.press(forDuration: 1.3); sleep(1)   // the hold menu, as the walk
+        middle.tap(); sleep(3)                     // opens the photo from its preview
+        middle.tap(); sleep(1)
+        middle.tap(); sleep(1)
+        app.swipeUp(velocity: .slow); sleep(3)
+        let start = Date()
+        let tree = app.debugDescription
+        let a = XCTAttachment(string: tree); a.name = "info-tree"; a.lifetime = .keepAlways; add(a)
+        print("PROBE tree \(tree.count) chars in \(Int(Date().timeIntervalSince(start) * 1000)) ms")
+        XCTAssertLessThan(Date().timeIntervalSince(start), 5, "the screen did not settle")
+        XCTAssertGreaterThan(tree.count, 1000, "the screen could not be read")
+    }
+
+    private func walk(_ app: XCUIApplication, prefix: String, columns: Int? = nil) {
+        app.launch()
+        sleep(5)
+        if let columns {
+            for _ in 0..<5 {
+                let tile = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'Photo,' OR label BEGINSWITH 'Video,'")).firstMatch
+                guard tile.waitForExistence(timeout: 5), tile.frame.width > 0 else { break }
+                let now = Int((app.frame.width / tile.frame.width).rounded())
+                if abs(now - columns) <= 1 { break }
+                app.buttons["View Options"].tap(); sleep(1)
+                app.buttons[now > columns ? "Zoom In" : "Zoom Out"].firstMatch.tap(); sleep(2)
+            }
+        }
         for name in ["Continue", "Not Now", "OK"] where app.buttons[name].exists { app.buttons[name].tap(); sleep(1) }
         if app.buttons["Library"].exists { app.buttons["Library"].tap(); sleep(2) }
         frames(app, "\(prefix) library")

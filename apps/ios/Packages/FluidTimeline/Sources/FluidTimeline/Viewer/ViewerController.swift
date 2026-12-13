@@ -796,8 +796,15 @@ public final class ViewerController: UIViewController {
         if info.value > 0 { showInfo(item) }
     }
 
-    /// The panel at once from the item; the file, camera and place as the library finds them (D6).
+    /// The photo the panel was filled for. Layout calls `updatePages`, which calls this: filling it again on every
+    /// pass (placeholders, then the details) changed the panel's size, which laid the viewer out again, forever, and
+    /// the app never went idle (caught 2026-12-13 by a UI walk; UIKit's layout-loop detector named the card).
+    private var infoShownFor: String?
+
+    /// The panel at once from the item; the file, camera and place as the library finds them (D6). Once per photo.
     private func showInfo(_ item: MediaItem) {
+        guard infoShownFor != item.id else { return }
+        infoShownFor = item.id
         infoPanel.update(with: item)
         let index = currentIndex
         Task { [weak self] in

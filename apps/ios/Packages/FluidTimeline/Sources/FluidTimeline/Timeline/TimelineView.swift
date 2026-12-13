@@ -158,6 +158,8 @@ public final class TimelineView: UIView {
     }
 
     private var pendingReload = false
+    /// The tiles' accessibility elements, made once per redraw (see `accessibilityElements`).
+    private var accessibilityCache: [Any]?
 
     /// Leaving the screen (the app locking a private grid, say): an open long-press menu and its preview go too.
     public override func willMove(toWindow newWindow: UIWindow?) {
@@ -267,6 +269,7 @@ public final class TimelineView: UIView {
     // MARK: - Drawing
 
     private func refresh() {
+        accessibilityCache = nil   // the tiles moved: their elements are made again when next asked
         guard !engine.levels.isEmpty else { return }
         engine.contentOffsetY = scrollView.contentOffset.y
         let placements = engine.placements()
@@ -705,6 +708,19 @@ extension TimelineView: UIContextMenuInteractionDelegate {
 extension TimelineView {
     public override var accessibilityElements: [Any]? {
         get {
+            // Made once per redraw and kept: accessibility asks many times while it sorts, and making every tile's
+            // element (a formatted date each) on every ask kept a UI test's snapshot on the main thread for 30 s
+            // (sampled 2026-12-13). VoiceOver asks the same way.
+            if let accessibilityCache { return accessibilityCache }
+            let made = makeAccessibilityElements()
+            accessibilityCache = made
+            return made
+        }
+        set {}
+    }
+
+    private func makeAccessibilityElements() -> [Any] {
+        do {
             guard let placement = engine.dominantPlacement, let visible = visibleItems else { return [] }
             return visible.compactMap { index -> UIAccessibilityElement? in
                 guard let frame = engine.frame(ofItemAt: index) else { return nil }
@@ -730,7 +746,6 @@ extension TimelineView {
                 return element
             }
         }
-        set {}
     }
 
     public override func accessibilityScroll(_ direction: UIAccessibilityScrollDirection) -> Bool {
