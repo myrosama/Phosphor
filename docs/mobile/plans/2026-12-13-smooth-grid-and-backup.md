@@ -1,0 +1,82 @@
+# Smooth at 40,000 photos, and a backup that behaves like a professional app (Mac, 2026-12-13)
+
+The operator, 2026-12-13 evening, after the zoom fixes of the day (`K8-grid-engine.md` row 2b):
+*"scrolling zooming in and out became sloppy"*, *"we need optimization"*, *"our app should be optimized enough to even
+run 40k+ photos without any sloppy feel … develop 1 iron steel algorithm"*. And on the backup: it stops when the app is
+left or the screen locks, its information is confusing, the settings feel amateur (*"compare the settings menu of the
+real iPhone Photos app and build like that"*), "Zero" should read "0", "Backing up x" seems to count one video as 3,
+and in the Telegram channel messages get forwarded and deleted while the backup looks stuck.
+
+**Order (the operator: smoothness first):** part A, then part B. Small fixes ("0", the count) go in as their own commits.
+
+## A. Smooth grid
+
+### A1. What was measured (no guessing)
+
+| Evidence | Finding |
+|---|---|
+| The operator's three recordings, frames analysed (`gaps.swift`: a gap counts only when the screen changed across it) | time lost to late frames per second of movement: **12:02 21 ms**, 12:07 69 ms (block cache, phone hot), **19:26 60 ms** (today's last build, backup running). About 3× worse. Conditions differed (heat, the backup), so an A/B on equal terms comes next (A2). |
+| 19:26 recording, frames | black side bands while pinching 15 → 5 (the level underneath not drawn at the edges), a muddy double image mid-pinch, black undrawn blocks (dark mode), up to 17 late frames a second at 46–49 s (15 ↔ 5 ↔ 3). |
+| Phone log, 12:38–19:22 | a full backup running (5,797 photos): **main-thread freezes of 2,612 ms** when a run starts (the whole library enumerated on the main thread), **100–500 ms** for "phone photos applied" (5,781 phone photos merged into the grid on the main thread), repeated every few seconds while photos are processed (`LocalLibrary.reloadSoon` → `timeline.reload()` + `refresh()`), and 300–990 ms freezes between. |
+| The new grid compared with the old one (`PhotoGrid`) | the old grid told the background downloads to wait while the finger moves (`OfflineSync.userBusy`) and measured its own late frames per scroll and zoom (`PerfLog` "Ruckler ms/s"); **the new grid had lost both**. Restored 2026-12-13 (`TimelineView.motion`). |
+| Phone log, 12:07 (hot) | year-level blocks 1–2.2 s to fill, drawings 0.7–1.7 s; root cause: each photo's whole thumbnail per request (fixed in bd5acb61: small copies). |
+
+### A2. The stutter check (built 2026-12-13)
+
+- `-DCSampleLibrary 40000` (UI tests only) gives the grid a made-up library of 40,000 photos (`SampleLibrary`).
+- `LibraryK8Tests.testStutter40k`: the same flicks and zooms every run across 3, 5, 15 and 33 columns.
+- Its numbers are the app's own meter in the log: "Scrollen/Zoomen … Ruckler N ms/s · längstes Bild N ms". Apple's
+  scale: under 5 ms/s good, over 10 ms/s noticeable.
+- **Next:** run it on 76a1d8e8 (before the day's grid changes) and on the current build; whatever got worse is fixed
+  first. Every later change is judged by this check, on the Simulator, then once on the phone.
+
+### A3. The one algorithm (as Photos does it)
+
+1. **Never wait for a picture while the finger moves.** Every level draws from small pictures already on the phone,
+   decoded once. Photos keeps tiny thumbnails of every photo in a few big files ("thumbnail tables") and draws from
+   them. Ours: the 72 px copies today (one small file each, filled on Wi-Fi), then **packs** (K8 step 3: many
+   small squares in one file, read without decoding), filled for the whole library ahead of time.
+2. **The level a pinch goes to is already drawn.** At rest, the neighbouring levels (one denser, one sparser) are
+   drawn around the same place, invisible; a pinch only changes their scale and opacity. The denser level is always
+   underneath, opaque (the engine already does this); only the upper one fades.
+3. **The main thread only places layers.** Merging the library, enumerating PhotoKit, sorting, drawing and decoding
+   happen off it; results are swapped in between frames.
+4. **Background work yields while the finger moves**: thumbnail fill, backup preparation and library merges wait
+   until the scroll or zoom ends (`userBusy`).
+5. **Every frame inside its budget** (8 ms at 120 Hz), measured by A2 at 40,000 photos.
+
+## B. Backup like a professional app
+
+### B1. Found so far
+
+- **Forwarded-then-deleted messages, backup looks stuck.** When Telegram's answer to a send is lost (connection
+  dropped, app sent to the background, timeout), the core cannot know if the file landed. A bot cannot read its
+  channel's history, so `batch.rs::sweep` forwards each message in a window (64–512 ids above the batch, plus 16) to
+  read its file name, then deletes the forward (`telegram.rs::document_name`). Forwards are sends, paced one every
+  3.5 s (`SEND_EVERY`, Telegram's limit), so a sweep stalls the backup **5 to 30 minutes**. **Plan:** the backup never
+  waits for it. Stray copies cost nothing the person sees; the sweep becomes a low-priority tidy-up (at night on
+  power, small window), and the next batch starts at once.
+- **Leaving the app stops the upload.** Log 18:43: "backup: background time over, stopped (no continued task)": iOS
+  did not grant the continued-processing task, and in-app sends stop when the app is suspended. To study: the
+  continued task (when it is granted), handing prepared parts to the background `URLSession` (it keeps sending while
+  the app sleeps or the screen is locked), and the night task.
+- **Preparing is slow:** batches spend 12–130 s "preparing" 100–150 MB on the phone (log 18:46), during which
+  nothing is sent. To study: where the time goes (iCloud downloads of originals, export, sealing).
+- **"Zero KB"**: `ByteCountFormatter`'s default; use "0 KB" everywhere.
+- **"Backing up x" counts one video as 3**: find the exact line the operator saw first; then count photos and videos,
+  never their parts.
+- **Live progress** (optional): bytes as they are sent, not after each block.
+
+### B2. Settings and information like Photos
+
+Compare our backup screen and settings with the iPhone's Settings → Photos and Photos' own status (profile sheet):
+one state with one line, a few clear switches, the same words Apple uses where they fit (D53: Photos' feel,
+Phosphor's look). Research first, then the operator's go, then build.
+
+### B3. Later (the operator, 2026-12-13): "Optimize storage"
+
+Two forms: keep only small copies on the iPhone (with a notice, reversible), or delete photos from the iPhone once
+the backup is verified. Facts to plan with: PhotoKit cannot replace a photo's original with a smaller one (an edit
+keeps the original); deleting asks the person each time (system dialog) and goes to Recently Deleted for 30 days;
+the cloud copy must be checked byte for byte before any delete (lesson from the HomeRoll review: never trust the
+server's word alone).

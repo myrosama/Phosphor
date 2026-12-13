@@ -441,6 +441,26 @@ final class LibraryK8Tests: XCTestCase {
         go(to: 15, app); sleep(15)                         // back to 15 through the menu; its last pictures come after the screen's
     }
 
+    /// The stutter check (2026-12-13, the operator: "run 40k+ photos without any sloppy feel"): a made-up library of
+    /// 40,000 photos, the same scrolls and pinches every run; the app's log has each one's late frames ("Ruckler").
+    func testStutter40k() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(en)", "-DCSampleLibrary", "40000"]
+        app.launch()
+        XCTAssert(app.staticTexts["Library"].waitForExistence(timeout: 30))
+        sleep(3)
+        func flicks() { app.swipeUp(velocity: .fast); app.swipeUp(velocity: .fast); app.swipeDown(velocity: .fast) }
+        flicks()
+        // out through the menu (a test's closing pinch went the wrong way), in by pinching
+        for want in [5, 15, 33] { go(to: want, app); sleep(1); flicks() }
+        for _ in 0..<3 { app.pinch(withScale: 3, velocity: 4); sleep(1); flicks() }        // 33 -> 15 -> 5 -> 3
+        for _ in 0..<3 {                                                                   // the operator's 15 -> 5 -> 3
+            go(to: 15, app); app.pinch(withScale: 3, velocity: 4); app.pinch(withScale: 3, velocity: 4)
+        }
+        sleep(2)
+    }
+
     /// To the newest photos: with the bar folded (D8) the first tap only unfolds it.
     private func toNewest(_ app: XCUIApplication) {
         if !app.buttons["Collections"].exists { app.buttons["Library"].tap(); sleep(1) }

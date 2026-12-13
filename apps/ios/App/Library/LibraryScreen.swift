@@ -105,7 +105,9 @@ final class PhotoGridController: UIViewController {
         if let header { setUp(header) }
         library.onMarksChanged = { [weak self] in self?.timelineView.reloadItems($0) }
         if header != nil { restorePlace() }
-        timelineView.library = library
+        // the stutter check (UI tests, `-DCSampleLibrary 40000`): a made-up library of that many photos
+        let sample = UserDefaults.standard.integer(forKey: "DCSampleLibrary")
+        timelineView.library = sample > 0 ? SampleLibrary(count: sample) : library
         followSelection()
         if header != nil {
             NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in

@@ -45,6 +45,10 @@ public final class TimelineView: UIView {
     /// Zoom stops for a given width, dense to sparse.
     /// The app's log, for what the grid measures (slow mosaic blocks).
     public static var log: ((String) -> Void)?
+    /// A scroll or zoom starts ("Scrollen 15 Spalten") or ends (nil): the app's stutter meter, and its background
+    /// work waits meanwhile (the old grid did both; this one had lost them, 2026-12-13).
+    public static var motion: ((String?) -> Void)?
+    private var columnsNow: Int { engine.placements().last?.layout.columns ?? 0 }
 
     public var levelsProvider: (CGFloat) -> [GridLevel] = GridLevel.standard(forWidth:) {
         didSet { needsConfiguration = true; setNeedsLayout() }
@@ -413,6 +417,7 @@ public final class TimelineView: UIView {
         driver.stop()
         engine.contentOffsetY = scrollView.contentOffset.y
         engine.begin(at: focus)
+        Self.motion?("Zoomen ab \(columnsNow) Spalten")
         lastFocus = focus
         lastFocusTime = CACurrentMediaTime()
         focusVelocityY = 0
@@ -481,6 +486,7 @@ public final class TimelineView: UIView {
         refresh()
         if engine.phase == .resting {
             driver.stop()
+            if !scrollView.isDragging, !scrollView.isDecelerating { Self.motion?(nil) }
             if pendingReload { pendingReload = false; libraryDidChange() }
         }
     }
@@ -630,6 +636,18 @@ extension TimelineView: UIScrollViewDelegate {
         prepareNeighbours()
         // While settling, the display link is about to draw this offset anyway.
         if !driver.isRunning { refresh() }
+    }
+
+    public func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        Self.motion?("Scrollen \(columnsNow) Spalten")
+    }
+
+    public func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        if !decelerate, engine.phase == .resting { Self.motion?(nil) }
+    }
+
+    public func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        if engine.phase == .resting { Self.motion?(nil) }
     }
 }
 
