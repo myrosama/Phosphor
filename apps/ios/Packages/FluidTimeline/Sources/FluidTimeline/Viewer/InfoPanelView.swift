@@ -29,6 +29,8 @@ final class InfoPanelView: UIView {
     }()
     private let placeLabel = UILabel()
     private var mapCard: UIStackView!
+    /// The place's name from Apple's geocoder when the library has none (D51: the operator's choice, 2026-12-13).
+    private var geocode: MKReverseGeocodingRequest?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -66,6 +68,7 @@ final class InfoPanelView: UIView {
         stack.translatesAutoresizingMaskIntoConstraints = false
         scroll.translatesAutoresizingMaskIntoConstraints = false
         scroll.showsVerticalScrollIndicator = false
+        scroll.contentInset.bottom = 96   // the last card scrolls clear of the viewer's bottom bar
         scroll.addSubview(stack)
         addSubview(scroll)
         NSLayoutConstraint.activate([
@@ -143,6 +146,8 @@ final class InfoPanelView: UIView {
             exposure.addArrangedSubview(label)
         }
 
+        geocode?.cancel()
+        geocode = nil
         // only a real place: a file's coordinates can be anything, and MapKit traps on an invalid region
         if let lat = details?.latitude, let lon = details?.longitude, lat.isFinite, lon.isFinite,
            CLLocationCoordinate2DIsValid(CLLocationCoordinate2D(latitude: lat, longitude: lon)) {
@@ -156,6 +161,15 @@ final class InfoPanelView: UIView {
             placeLabel.text = details?.place
             placeLabel.isHidden = details?.place == nil
             mapCard.isHidden = false
+            if details?.place == nil, let request = MKReverseGeocodingRequest(location: CLLocation(latitude: lat, longitude: lon)) {
+                geocode = request
+                Task { [weak self] in
+                    let name = try? await request.mapItems.first?.addressRepresentations?.cityWithContext
+                    guard let self, geocode === request, let name else { return }
+                    placeLabel.text = name
+                    placeLabel.isHidden = false
+                }
+            }
         } else {
             mapCard.isHidden = true
         }

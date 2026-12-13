@@ -397,8 +397,8 @@ final class LibraryK8Tests: XCTestCase {
         app.buttons["Cancel"].tap(); sleep(1)
     }
 
-    /// D6 on a phone-only photo (the "D50 test" image, newest): the info panel reads PhotoKit and the file's header.
-    /// Nothing is changed.
+    /// D6 and D51 on a phone-only photo (the newest: a plain JPEG the check adds, located at the Eiffel Tower): the
+    /// info panel reads PhotoKit and the file's header, and names the place with Apple's geocoder. Nothing is changed.
     func testPhonePhotoInfo() throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
         let app = XCUIApplication()
@@ -417,7 +417,9 @@ final class LibraryK8Tests: XCTestCase {
         app.swipeUp(velocity: .slow); sleep(3)
         shot("phone-info")
         XCTAssertEqual(app.state, .runningForeground, "the panel took the app down")
-        XCTAssert(app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'PNG'")).firstMatch.exists, "not the phone-only test image's panel")
+        XCTAssert(app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'JPEG'")).firstMatch.exists, "not the place test image's panel")
+        XCTAssert(app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'Paris'")).firstMatch.waitForExistence(timeout: 10), "no place name")
+        app.swipeUp(velocity: .slow); sleep(1); shot("phone-info-scrolled")   // the place clear of the bottom bar
         app.swipeDown(velocity: .slow); sleep(1)
         app.swipeDown(velocity: .fast); sleep(2)
     }

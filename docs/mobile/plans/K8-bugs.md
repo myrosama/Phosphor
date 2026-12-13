@@ -528,4 +528,9 @@ Captured on the Simulator with 300 plain test images dated 2019–2021 (added th
 - **Fixed on the way:** the backup computed its shutter text the same way the panel had. An exposure time of
   1e-300 s in a file would have overflowed `Int` and trapped the backup; it now uses the panel's checked
   `shutter`.
+- **Place names built (D51, operator 2026-12-13: "1."):** when the panel opens on a photo with coordinates and no
+  place name, it asks Apple's reverse geocoder (`MKReverseGeocodingRequest`, "city, country") and cancels the
+  request when the photo changes. Checked: `testPhonePhotoInfo` with a phone-only test image located at the
+  Eiffel Tower (added on the Simulator only) shows "Paris, France". The panel also scrolls its last card clear of
+  the bottom bar now.
 
