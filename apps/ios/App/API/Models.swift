@@ -295,6 +295,12 @@ extension Calendar {
 }
 
 enum Fmt {
+    /// "0 KB", never "Zero KB" (`ByteCountFormatter`'s default; the operator, 2026-12-13).
+    static func bytes(_ n: Int64) -> String {
+        let f = ByteCountFormatter(); f.countStyle = .file; f.allowsNonnumericFormatting = false
+        return f.string(fromByteCount: n)
+    }
+
     private static func make(_ template: String) -> DateFormatter {
         let f = DateFormatter()
         f.locale = .autoupdatingCurrent

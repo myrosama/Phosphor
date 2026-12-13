@@ -6,6 +6,12 @@ import UIKit
 /// The date and file; the camera, format, lens, size and exposure; the place on a map.
 @MainActor
 final class InfoPanelView: UIView {
+    /// "0 KB", never "Zero KB".
+    private static func bytes(_ n: Int64) -> String {
+        let f = ByteCountFormatter(); f.countStyle = .file; f.allowsNonnumericFormatting = false
+        return f.string(fromByteCount: n)
+    }
+
     private let scroll = UIScrollView()
     private let stack = UIStackView()
     private let dateLabel = UILabel()
@@ -132,7 +138,7 @@ final class InfoPanelView: UIView {
         if let px = details?.pixelSize, px.width > 0, px.height > 0 {
             size = [String(format: "%.0f MP", px.width * px.height / 1_000_000), String(format: "%.0f × %.0f", px.width, px.height)]
         }
-        if let bytes = details?.fileSize { size.append(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)) }
+        if let bytes = details?.fileSize { size.append(Self.bytes(bytes)) }
         sizeLabel.text = size.joined(separator: " • ")
         sizeLabel.isHidden = size.isEmpty
 

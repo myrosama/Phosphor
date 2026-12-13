@@ -802,7 +802,7 @@ private struct InfoSheet: View {
         let format = ["HEIC": "HEIF", "JPG": "JPEG", "JPEG": "JPEG", "PNG": "PNG", "MOV": "MOV", "MP4": "MP4", "DNG": "RAW"][ext] ?? ext
         let w = e?.exifImageWidth ?? 0, h = e?.exifImageHeight ?? 0
         let mp = Int((w * h / 1_000_000).rounded())
-        let size = e?.fileSizeInByte.map { ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) } ?? ""
+        let size = e?.fileSizeInByte.map { Fmt.bytes(Int64($0)) } ?? ""
         let line = [mp > 0 ? "\(mp) MP" : nil, w > 0 ? "\(Int(w)) × \(Int(h))" : nil, size.isEmpty ? nil : size].compactMap { $0 }.joined(separator: " • ")
         return VStack(alignment: .leading, spacing: 0) {
             HStack {

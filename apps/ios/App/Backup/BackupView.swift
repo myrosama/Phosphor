@@ -170,7 +170,7 @@ private struct OfflineSection: View {
 
     private func row(_ title: String, _ n: Int, _ bytes: Int) -> some View {
         LabeledContent(title) {
-            Text(String(localized: "\(n.formatted()) von \(sync.total.formatted()) · \(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file))"))
+            Text(String(localized: "\(n.formatted()) von \(sync.total.formatted()) · \(Fmt.bytes(Int64(bytes)))"))
                 .monospacedDigit()
         }
     }
@@ -245,7 +245,7 @@ private struct BackupProgressCard: View {
 
     /// "Sending 120 MB of 450 MB · 2.1 MB/s"
     private func sendingLine(_ b: (sent: UInt64, total: UInt64)) -> String {
-        let f: (UInt64) -> String = { ByteCountFormatter.string(fromByteCount: Int64(clamping: $0), countStyle: .file) }
+        let f: (UInt64) -> String = { Fmt.bytes(Int64(clamping: $0)) }
         let line = String(localized: "Sending \(f(b.sent)) of \(f(b.total))")
         return engine.speed > 0 ? "\(line) · \(f(UInt64(engine.speed)))/s" : line
     }
