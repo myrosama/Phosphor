@@ -16,6 +16,7 @@ import { requireAuth, json, durationToMs, localTimeOf } from './helpers';
 import { PHOTO_COLUMNS } from './d1-adapter';
 import { ensureDeduplicationSchema } from './assets';
 import { ensureAlbumSortOrder } from './albums';
+import { toAssetManifest } from './asset-manifest';
 import { getLibrary, putLibrary, postAssets } from './v2-write';
 
 /** Columns no phone shows or stores: changing them logs nothing. Every other
@@ -26,21 +27,26 @@ export const BOOKKEEPING_PHOTO_COLUMNS: ReadonlySet<string> = new Set([
 export const VISIBLE_PHOTO_COLUMNS: readonly string[] = [...PHOTO_COLUMNS]
   .filter((c) => c !== 'id' && c !== 'ownerId' && !BOOKKEEPING_PHOTO_COLUMNS.has(c));
 
-/** What assetRow reads. Never `*`: a video's part lists are kilobytes a row,
- *  and the page's CPU budget goes on parsing what D1 sends, not on what we keep. */
+/** What assetRow reads, its storage manifest included (R11). Never `*`. A
+ *  video's part list is kilobytes a row, so photo rows are read at most
+ *  ROW_SLICE at a time: the page's CPU budget goes on what D1 sends. */
 const ASSET_READ_COLUMNS = [
   'id', 'ownerId', 'isTrashed', 'checksum', 'mimeType', 'fileName', 'fileSize', 'width', 'height',
   'duration', 'fileCreatedAt', 'uploadedAt', 'dateTimeOriginal', 'isFavorite', 'visibility',
   'livePhotoVideoId', 'thumbhash', 'telegramThumbId', 'thumbEncrypted', 'telegramPreviewId',
   'previewEncrypted', 'make', 'model', 'lensModel', 'fNumber', 'focalLength', 'iso', 'exposureTime',
   'orientation', 'latitude', 'longitude', 'description', 'city', 'country', 'encryptionVersion',
+  'telegramOriginalId', 'telegramChunks', 'telegramPlaybackChunks', 'encryptionMode', 'isHeic',
+  'keySource', 'objectKey', 'previewSize', 'moovOffset', 'moovLength',
 ];
+const ROW_SLICE = 100;
 
 const MAX_PAGE_ROWS = 500;
 // The free plan allows 10 ms of CPU a request; JSON size is what costs it (test 15).
 const MAX_PAGE_BYTES = 256 * 1024;
-// A page of only rows it can't send (another owner's) moves on this many times
-// before answering; such rows don't exist in a library with one owner.
+// Windows of the log a page reads before answering (8 × ROW_SLICE = 800 log
+// rows at most): enough to fill a page, and to move past rows it can't send
+// (another owner's, which a library with one owner doesn't have).
 const MAX_ROUNDS = 8;
 
 // `+ownerId`: without the plus, SQLite seeks the owner indexes and reads the
@@ -228,8 +234,11 @@ export function assetRow(p: any): Record<string, unknown> {
     description: p.description || null,
     city: p.city || null,
     country: p.country || null,
-    // 2: the v2 format (its storage fields come from dc-manifest); null: v1.
+    // 2: the v2 format; null: v1.
     encryptionVersion: p.encryptionVersion ?? null,
+    // Exactly what dc-manifest serves for this photo (R11), so the phone needs
+    // no call per photo to read it.
+    manifest: toAssetManifest(p),
   };
 }
 
@@ -305,29 +314,32 @@ async function changes(env: Env, uid: string, url: URL, setup: { epoch: string; 
     let [table, key1, key2] = c.a;
     let budget = limit;
     while (table < 4) {
+      // Photo rows carry their part lists: read them a slice at a time.
+      const n = table === 0 ? Math.min(budget, ROW_SLICE) : budget;
       const rows = (table === 0
-        ? await db.prepare(phaseAAssetsSql(cols)).bind(uid, key1, budget + 1).all()
+        ? await db.prepare(phaseAAssetsSql(cols)).bind(uid, key1, n + 1).all()
         : table === 1
-          ? await db.prepare(PHASE_A_ALBUMS_SQL).bind(key1, budget + 1).all()
+          ? await db.prepare(PHASE_A_ALBUMS_SQL).bind(key1, n + 1).all()
           : table === 2
-            ? await db.prepare(PHASE_A_MEMBERS_SQL).bind(key1, key2, budget + 1).all()
-            : await db.prepare(PHASE_A_PACKS_SQL).bind(key1, budget + 1).all()).results || [];
+            ? await db.prepare(PHASE_A_MEMBERS_SQL).bind(key1, key2, n + 1).all()
+            : await db.prepare(PHASE_A_PACKS_SQL).bind(key1, n + 1).all()).results || [];
       let taken = 0;
-      for (const row of rows.slice(0, budget)) {
+      let full = false;
+      for (const row of rows.slice(0, n)) {
         const ok = table === 0
           ? (row.isTrashed ? page.add(page.deleted, row.id) : page.add(page.assets, assetRow(row)))
           : table === 1 ? page.add(page.albums, albumRow(row))
             : table === 2 ? page.add(page.added, [row.albumId, row.assetId]) : page.add(page.packs, packRow(row));
-        if (!ok) break;
+        if (!ok) { full = true; break; }
         taken++;
         [key1, key2] = table === 2 ? [row.albumId, row.assetId] : [row.id, ''];
       }
-      if (taken < rows.length) {
-        // This table has more: stop here and carry on from the last row sent.
-        return json(page.body({ ...c, a: [table, key1, key2] }, true));
-      }
-      table++; key1 = ''; key2 = '';
       budget -= taken;
+      // The page is full, or this table has more and the page has no room left:
+      // stop here and carry on from the last row sent.
+      if (full || (rows.length > n && budget === 0)) return json(page.body({ ...c, a: [table, key1, key2] }, true));
+      if (rows.length > n) continue; // the next slice of the same table
+      table++; key1 = ''; key2 = '';
       if (budget === 0 && table < 4) return json(page.body({ ...c, a: [table, '', ''] }, true));
     }
     // Phase A is done: the library row rides on this page; phase B starts after R0.
@@ -342,9 +354,14 @@ async function changes(env: Env, uid: string, url: URL, setup: { epoch: string; 
     // Nothing sent yet: go straight on, so no page says "more" with nothing in it.
   }
 
+  // Each entity once per page, in its current state, in log order.
+  const sent = new Set<string>();
   for (let round = 0; round < MAX_ROUNDS; round++) {
-    const rows = (await db.prepare(LOG_SQL).bind(c.r, limit + 1).all()).results || [];
-    const window = rows.slice(0, limit);
+    // A window of at most ROW_SLICE log rows, so its photo rows (with their part
+    // lists) come a slice at a time; more windows fill the page.
+    const n = Math.min(limit - page.count, ROW_SLICE);
+    const rows = (await db.prepare(LOG_SQL).bind(c.r, n + 1).all()).results || [];
+    const window = rows.slice(0, n);
     if (window.length === 0) return json(page.body(c, false));
     const lo = c.r, hi = window[window.length - 1].rev;
     const kinds = new Set(window.map((r: any) => r.kind));
@@ -363,8 +380,6 @@ async function changes(env: Env, uid: string, url: URL, setup: { epoch: string; 
     const albumById = new Map<string, any>((albums.results || []).map((a: any) => [a.id, a]));
     const memberSet = new Set((members.results || []).map((m: any) => `${m.albumId}\n${m.assetId}`));
 
-    // Each entity once per page, in its current state, in log order.
-    const sent = new Set<string>();
     let full = false;
     for (const row of window) {
       const key = `${row.kind}\n${row.id}\n${row.id2}`;
@@ -394,8 +409,9 @@ async function changes(env: Env, uid: string, url: URL, setup: { epoch: string; 
       }
       c = { ...c, ...anchorOf(row) };
     }
-    const more = full || rows.length > limit;
-    if (page.count > 0 || !more) return json(page.body(c, more));
+    const more = full || rows.length > n;
+    if (!more) return json(page.body(c, false));
+    if (full || page.count >= limit) return json(page.body(c, true));
   }
   return json(page.body(c, true));
 }

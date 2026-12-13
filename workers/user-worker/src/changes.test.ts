@@ -358,7 +358,7 @@ describe('review findings (Gate 3)', () => {
     expect(next.assets.map((x: any) => x.id)).toEqual(['p1']);
   });
 
-  it('never asks D1 for whole photo rows (a video\'s part lists cost the page its CPU)', async () => {
+  it('names the photo columns it reads, never `*` (the part lists it reads are bounded in r11.test.ts)', async () => {
     const { DB, a } = await library(2);
     const seen: string[] = [];
     const spy = new Proxy(DB, { get: (t: any, k) => (k === 'prepare' ? (sql: string) => { seen.push(sql); return t.prepare(sql); } : t[k]) });
@@ -367,7 +367,7 @@ describe('review findings (Gate 3)', () => {
     await drain(spy, s.cursor);
     const photoReads = seen.filter((q) => /FROM photos/.test(q) && /^\s*SELECT/.test(q));
     expect(photoReads.length).toBeGreaterThan(0);
-    for (const q of photoReads) expect(q).not.toMatch(/SELECT \*|p\.\*|telegramChunks/);
+    for (const q of photoReads) expect(q).not.toMatch(/SELECT \*|p\.\*/);
   });
 });
 

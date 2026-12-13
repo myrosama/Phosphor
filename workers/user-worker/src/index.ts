@@ -13,7 +13,7 @@ import { handleV2 } from './changes';
 import { handleDrive } from './drive';
 import { handleWebDav } from './webdav';
 import { linkExistingLivePhotos } from './link-live-photos';
-import { requireAuth, json } from './helpers';
+import { requireAuth, json, d1DailyLimit, dailyLimitResponse } from './helpers';
 import { isSelfHost } from './selfhost-auth';
 import { getUpdateStatus } from './update-check';
 import { getCachedConfig } from './cached-config';
@@ -300,6 +300,13 @@ export default {
         response = await handleStubs(request, env, path);
       }
 
+      // A route that caught D1's daily limit itself answers 500 with its text:
+      // make it the same 503 every other route gives.
+      if (response.status === 500) {
+        const kind = d1DailyLimit(await response.clone().text().catch(() => ''));
+        if (kind) response = dailyLimitResponse(kind);
+      }
+
       // Add CORS and version to every response
       const newHeaders = new Headers(response.headers);
       for (const [k, v] of Object.entries(cors)) {
@@ -310,6 +317,14 @@ export default {
       return new Response(response.body, { status: response.status, headers: newHeaders });
     } catch (err: any) {
       const msg = err.message || 'Internal error';
+      const kind = d1DailyLimit(msg);
+      if (kind) {
+        const limited = dailyLimitResponse(kind);
+        const headers = new Headers(limited.headers);
+        for (const [k, v] of Object.entries(cors)) headers.set(k, v);
+        headers.set('x-request-id', requestId);
+        return new Response(limited.body, { status: 503, headers });
+      }
       const isAuth = msg === 'Not authenticated' || msg === 'Session expired';
       return new Response(JSON.stringify({ message: msg }), {
         status: isAuth ? 401 : 500,
