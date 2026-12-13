@@ -24,11 +24,13 @@ enum PhoneActions {
     }
 
     static func setFavorite(_ ids: [String], _ favorite: Bool) async {
+        Insights.feature("favorite")
         let found = assets(ids)
         try? await PHPhotoLibrary.shared().performChanges { @Sendable in for a in found.list { PHAssetChangeRequest(for: a).isFavorite = favorite } }
     }
 
     static func hide(_ ids: [String]) async {
+        Insights.feature("hide")
         let found = assets(ids)
         try? await PHPhotoLibrary.shared().performChanges { @Sendable in for a in found.list { PHAssetChangeRequest(for: a).isHidden = true } }
     }

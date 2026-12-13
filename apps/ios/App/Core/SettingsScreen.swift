@@ -9,6 +9,7 @@ struct SettingsScreen: View {
     @State private var confirmSignOut = false
     @State private var showBackup = false
     @AppStorage(CoreMediaLibrary.originalsOnMobileData) private var originalsOnMobile = true
+    @AppStorage(Insights.enabledKey) private var shareUsage = true
 
     var body: some View {
         @Bindable var app = app
@@ -62,6 +63,13 @@ struct SettingsScreen: View {
                     }
                 } footer: {
                     Text("Die App merkt sich, wann sie hängt oder beim Scrollen ruckelt – ohne Fotos oder Namen. Schick das Protokoll, wenn etwas langsam ist.")
+                }
+
+                Section {
+                    Toggle(isOn: $shareUsage) { Label("Share anonymous usage data", systemImage: "chart.bar.xaxis") }
+                        .onChange(of: shareUsage) { _, on in Insights.enabled = on }
+                } footer: {
+                    Text("Errors, hangs, speed and which features are used, to find problems. Never photos, names, places or your account.")
                 }
 
                 Section {

@@ -65,6 +65,7 @@ struct RootView: View {
             // erst nachladen, wenn das Konto feststeht (beim Start erledigt das .task)
             // a listener the phone closed while the app slept reopens on a new port
             if p == .active { Task { await CoreBridge.refreshMedia() } }
+            if p == .background { Insights.background() }
             if p == .active, !app.userID.isEmpty {
                 LibraryWatcher.shared.start(); LocalPending.shared.refresh()
                 BackupEngine.shared.runIfDue(); Task { await timeline.reload(); OfflineSync.shared.kick() }
@@ -233,6 +234,7 @@ struct ScaleSwitcher: View {
                     // wie Apple: „Alle“ erneut antippen springt zum Neuesten ganz unten
                     if s == .all && app.scale == .all { NotificationCenter.default.post(name: .scrollToNewest, object: nil) }
                     withAnimation(.snappy(duration: 0.25)) { app.scale = s }
+                    if s != .all { Insights.feature(s == .years ? "years" : "months") }
                 } label: {
                     Text(L(s.rawValue))
                         .font(.system(size: 17, weight: app.scale == s ? .semibold : .regular))

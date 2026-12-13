@@ -24,6 +24,7 @@ struct ShareOptions: Codable, Equatable {
 enum ShareService {
     static func share(_ ids: [String], app: AppModel) async {
         guard !ids.isEmpty else { return }
+        Insights.feature("share")
         // Hidden unlocked now: if it locks again (the app left the screen) before the files are ready, nothing opens
         let unlocked = app.privateUnlocked
         let api = ImmichClient.shared

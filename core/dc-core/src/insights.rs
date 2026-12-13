@@ -285,7 +285,7 @@ impl Insights {
         if !code_ok {
             return false;
         }
-        let save = {
+        {
             let mut s = self.lock();
             if !s.saved.enabled {
                 return false;
@@ -304,11 +304,10 @@ impl Insights {
             while s.saved.queue.len() > QUEUE_CAP {
                 s.saved.queue.pop_front();
             }
-            s.saved.queue.len().is_multiple_of(10)
-        };
-        if save {
-            self.persist();
         }
+        // every event: they are rare (screens, features, hangs; never per frame), and a crash or a killed app kept
+        // none of the last nine when it saved every tenth (seen on the Simulator, 2026-12-13)
+        self.persist();
         true
     }
 

@@ -70,6 +70,7 @@ enum AssetActions {
     }
 
     static func hide(_ ids: [String], app: AppModel, timeline: TimelineStore) {
+        Insights.feature("hide")
         timeline.markHidden(ids, true)   // its phone copy must not take its place in the library (D48)
         ids.forEach(timeline.remove)
         Task { try? await ImmichClient.shared.update(ids, ["visibility": "archive"]) }
@@ -88,6 +89,7 @@ enum AssetActions {
     /// D50: from the phone and from the cloud. The phone's copies go first (iOS asks); a "no" there keeps every copy.
     /// `done` runs once they are gone (the grid drops the tiles then, not before an answer).
     static func deleteEverywhere(_ ids: [String], app: AppModel, timeline: TimelineStore, done: (() -> Void)? = nil) {
+        Insights.feature("delete")
         let cloud = ids.filter { !$0.hasPrefix(LocalPending.prefix) }
         let phone = ids.compactMap { $0.hasPrefix(LocalPending.prefix) ? String($0.dropFirst(LocalPending.prefix.count)) : LocalPending.shared.phoneCopies[$0] }
         Task { @MainActor in
@@ -129,6 +131,7 @@ enum AssetActions {
     }
 
     static func setFavorite(_ assets: [Asset], _ on: Bool, timeline: TimelineStore) {
+        Insights.feature("favorite")
         for var a in assets { a.isFavorite = on; timeline.update(a) }
         Task { try? await ImmichClient.shared.update(assets.map(\.id), ["isFavorite": on]) }
     }

@@ -5461,6 +5461,38 @@
         }
       }
     },
+    "Share anonymous usage data" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Share anonymous usage data"
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Отправлять анонимные данные об использовании"
+          }
+        }
+      }
+    },
+    "Errors, hangs, speed and which features are used, to find problems. Never photos, names, places or your account." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Errors, hangs, speed and which features are used, to find problems. Never photos, names, places or your account."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ошибки, зависания, скорость и какие функции используются — чтобы находить проблемы. Никогда фото, имена, места или ваш аккаунт."
+          }
+        }
+      }
+    },
     "Endgültig gelöscht" : {
       "localizations" : {
         "en" : {

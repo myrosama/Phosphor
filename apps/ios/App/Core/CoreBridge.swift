@@ -56,6 +56,7 @@ enum CoreBridge {
     }
 
     static func signOut() {
+        core?.insightsResetInstall()   // the next account's use is not tied to this one's (D52)
         sessionInCore = false
         ImmichClient.shared.setMedia(grid: nil, viewer: nil)
         try? core?.signOut()

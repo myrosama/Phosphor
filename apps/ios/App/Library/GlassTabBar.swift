@@ -184,6 +184,7 @@ struct GlassTabBar: View {
     }
 
     private func enterSearch() {
+        Insights.feature("search")
         app.lastTab = app.tab
         withAnimation(.bouncy(duration: 0.4)) { app.tab = .search }
         typing = true

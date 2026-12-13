@@ -178,7 +178,9 @@ final class CoreMediaLibrary: MediaLibrary {
             handler = { cg, final in
                 if final, !logged {
                     logged = true
-                    PerfLog.mark("open: \(from) picture \(cg.width)×\(cg.height) after \(Int(Date().timeIntervalSince(start) * 1000)) ms")
+                    let ms = Int(Date().timeIntervalSince(start) * 1000)
+                    PerfLog.mark("open: \(from) picture \(cg.width)×\(cg.height) after \(ms) ms")
+                    Insights.record("open", screen: "viewer", code: from, value: Double(ms))
                 }
                 inner(cg, final)
             }

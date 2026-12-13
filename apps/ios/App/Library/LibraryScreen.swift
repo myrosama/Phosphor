@@ -161,7 +161,7 @@ final class PhotoGridController: UIViewController {
         timelineView.edgeEffectScrollView.topEdgeEffect.style = .soft
         header.selectButton.addAction(UIAction { [weak self] _ in
             guard let self else { return }
-            if app.selecting { app.endSelection() } else { app.selecting = true }
+            if app.selecting { app.endSelection() } else { app.selecting = true; Insights.feature("select") }
         }, for: .primaryActionTriggered)
         header.backupButton.addAction(UIAction { [weak self] _ in self?.app.showBackup = true }, for: .primaryActionTriggered)
         header.menuButton.menu = UIMenu(children: [UIDeferredMenuElement.uncached { [weak self] done in

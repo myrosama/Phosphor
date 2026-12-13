@@ -33,14 +33,20 @@ enum PerfLog {
                     sem.wait()
                     let ms = Date().timeIntervalSince(start) * 1000
                     // nicht im Hintergrund zählen (iOS friert die App dort ein)
-                    if ms < 30_000 { line(String(format: "HÄNGER %.0f ms", ms)) }
+                    if ms < 30_000 {
+                        line(String(format: "HÄNGER %.0f ms", ms))
+                        Insights.record("hang", screen: Insights.screen(screen), value: ms.rounded())
+                    }
                 }
                 Thread.sleep(forTimeInterval: 0.05)
             }
         }
     }
 
-    static func setScreen(_ s: String) { screen = s }
+    static func setScreen(_ s: String) {
+        if s != screen, let named = Insights.screen(s) { Insights.record("screen", screen: named) }
+        screen = s
+    }
     static func mark(_ s: String) { line(s) }
     /// A step on the main thread that took more than 30 ms (R1: what follows a backup batch).
     static func slow(_ what: String, since start: Date) {

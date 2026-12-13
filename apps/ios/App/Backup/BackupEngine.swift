@@ -362,6 +362,7 @@ final class BackupEngine {
             PerfLog.mark("backup run (v2): \(list.count) to go")
             await runV2(list)
             PerfLog.mark("backup run ended: \(finished) of \(total) done, \(failed) failed\(Task.isCancelled ? ", stopped" : "")\(paused ? ", paused" : "")")
+            Insights.record("backup_run", code: Task.isCancelled ? "stopped" : "done", value: Double(finished))
             current = ""
             lastRun = Date(); UserDefaults.standard.set(lastRun, forKey: "backup.lastRun")
             storedPending = max(0, total - uploaded - duplicates); UserDefaults.standard.set(storedPending, forKey: "backup.pending")
