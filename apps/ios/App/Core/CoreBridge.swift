@@ -113,6 +113,9 @@ enum CoreBridge {
         if let n = try? await core.backupTidy(), n > 0 { PerfLog.mark("backup tidy-up: \(n) batches searched") }
     }
 
+    /// Stops the tidy-up at its next message (iOS ending the night task: the call itself cannot be cancelled).
+    static func stopTidy() { core?.backupTidyStop() }
+
     /// Backs up 1 to 10 items in v2: the core seals, sends and creates them, and resumes its journal for the same items.
     /// `progress`: bytes sent of the batch's total, as its albums go (on the core's threads).
     static func backupBatch(_ items: [BackupItem], dailyCap: UInt32?,

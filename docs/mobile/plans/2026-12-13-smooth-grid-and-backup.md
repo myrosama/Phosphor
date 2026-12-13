@@ -55,12 +55,23 @@ and in the Telegram channel messages get forwarded and deleted while the backup 
 |---|---|---|
 | The tidy-up's Telegram calls ran on the caller's thread: from the app (no runtime) they never reached Telegram, so lost sends' copies were never deleted | MEDIUM (security) | `tidy_lost_sends` runs on the core's runtime (`self.run`); new test `the_tidy_up_called_from_outside_any_runtime_searches_and_cleans` (plain thread, asserts forwards happened) |
 | No account check before deleting by message id; kept going after sign-out | MEDIUM (security) | `signed_in_as` after `telegram()`; stops when `alive` drops |
-| "A new run stops the tidy-up" was false (a Swift cancel never reaches the core); two tidy-ups at once in the night task; one after every empty run; it competed with batches on the 3.5 s pacer | HIGH (spec) + LOW (security) | the core checks between messages and gives way to any batch that claims a folder; claims each folder it tidies; the app starts it only after a run that sent something, and the night task waits for that one |
+| "A new run stops the tidy-up" was false (a Swift cancel never reaches the core); two tidy-ups at once in the night task; one after every empty run; it competed with batches on the 3.5 s pacer | HIGH (spec) + LOW (security) | the core checks between messages and gives way to any batch that claims a folder; claims each folder it tidies; the app starts it only after a run that sent something, and the night task waits for that one (by reading and review; no test yet) |
 | The hold forced a level to full opacity mid-pinch (pops) and froze a held level under moving fingers | MEDIUM (spec) | no override; the hold only after the gesture; undrawn blocks show the tiles' grey (`Chunk` background), never the white or black behind |
 | "Finger moving" could stay set forever (thumbnail fill blocked) | MEDIUM (spec) | `userBusy` lasts at most 15 s per start |
 | Block drawings never cleared (another account's mosaics in memory) | LOW (security) | cleared on every library change and on a memory warning |
 | `-DCSampleLibrary` in release builds | LOW (security) | debug builds only, capped |
 | Tracked LOWs, not fixed yet | LOW | the 48 h window counts from the batch's end, not the lost send; copies found but whose delete failed are not retried; `miniRequest` lost the ThumbHash and just-backed-up stand-ins; a cache hit is redrawn at once even when the picture store is empty |
+
+**Round 2** (review of 6bbe99fd..8530de6b): no HIGH. MEDIUM: the night task could run past iOS's end (the tidy-up
+now really sweeps and a Swift cancel never reaches the core) → `Core::stop_tidy` (FFI `backup_tidy_stop`), set by the
+task's expiration, which also completes the task exactly once (`TaskCompletion`). MEDIUM: the block's grey showed
+in the gaps between squares and as a slab under the newest row → the grey only until the first drawing. LOWs
+fixed: the screen stays on battery only above 20 % and is re-checked on power changes and when the app opens; the
+tidy-up's folder claim uses `Claim` (released on any exit) and reads the journal only once claimed; the night task's
+own tidy-up is tracked; drawings cleared on a library swap only (not on every content change); a held level is
+dropped when a new pinch starts; `reloadDelay` reset at sign-out. Still tracked: no test for "gives way to a
+batch" or "two at once" (checked by reading and review only); a stopped search starts over; unused strings of the
+removed continued task.
 
 Checks after the fixes: 324 core tests, the dc-sim batch simulation (7, incl. the new one), 38 app tests, the Simulator zoom checks (`testMosaicLevels`, `testZoomFlash`, `testOverviewEnd`). Found while checking, older than these changes (same on 52579ebe): the 15 → 5 zoom stutters on the Simulator, 104–197 ms/s with frames of 164–236 ms: next under P2.
 

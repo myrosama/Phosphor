@@ -446,6 +446,8 @@ private final class Chunk {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         layer.contents = image
+        // the grey stands in only until the first drawing (it showed in the gaps between squares, Gate 3)
+        layer.backgroundColor = image == nil ? UIColor(white: 0.5, alpha: 0.18).cgColor : nil
         for copy in copies { copy.contents = image }
         CATransaction.commit()
     }

@@ -90,7 +90,10 @@ final class BackupEngine {
     /// While a backup runs with the app open the screen does not lock (the operator, 2026-12-13: it went dark and the
     /// upload stopped). On battery the low-battery pause (D54) ends the run, and with it this.
     private func keepAwake() {
-        let on = running && UIApplication.shared.applicationState == .active
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        let d = UIDevice.current, plugged = d.batteryState == .charging || d.batteryState == .full
+        // on battery only above 20 %: "Back up now" passes the low-battery pause (Gate 3)
+        let on = running && UIApplication.shared.applicationState == .active && (plugged || d.batteryLevel < 0 || d.batteryLevel >= 0.2)
         if UIApplication.shared.isIdleTimerDisabled != on { UIApplication.shared.isIdleTimerDisabled = on }
     }
     var total = 0
@@ -172,6 +175,7 @@ final class BackupEngine {
 
     /// Power, heat, battery or network changed: a reason starting stops the run; one ending resumes by itself.
     func reconsider() {
+        keepAwake()
         let was = hold
         hold = currentHold()
         guard hold != was else { return }
@@ -190,7 +194,8 @@ final class BackupEngine {
     /// Listens for what can make the backup wait; once, at launch.
     func watchDevice() {
         let names: [Notification.Name] = [.NSProcessInfoPowerStateDidChange, ProcessInfo.thermalStateDidChangeNotification,
-                                          UIDevice.batteryLevelDidChangeNotification, UIDevice.batteryStateDidChangeNotification]
+                                          UIDevice.batteryLevelDidChangeNotification, UIDevice.batteryStateDidChangeNotification,
+                                          UIApplication.didBecomeActiveNotification]
         for name in names {
             NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { _ in
                 MainActor.assumeIsolated { BackupEngine.shared.reconsider() }
@@ -260,16 +265,19 @@ final class BackupEngine {
     }
 
     private func handle(_ t: BGTask) {
+        let once = TaskCompletion(t)
         t.expirationHandler = { Task { @MainActor in
+            CoreBridge.stopTidy()   // a running tidy-up stops at its next message (Gate 3: it ran past iOS's end)
             if UIApplication.shared.applicationState != .active { BackupEngine.shared.cancel(); OfflineSync.shared.stop() }
+            once.complete(false)
         } }
         Task {
             if !paused { await run() }
             // the nightly tidy-up: the one the run started, else one now (never two at once)
-            if let t = tidying { await t.value } else if !paused { await CoreBridge.backupTidy() }
+            if tidying == nil, !paused { tidying = Task { await CoreBridge.backupTidy(); BackupEngine.shared.tidying = nil } }
+            await tidying?.value
             await OfflineSync.shared.runAndWait()      // danach Vorschauen fürs Offline-Blättern nachladen
-            t.setTaskCompleted(success: phase == .done)
-            schedule()
+            once.complete(phase == .done)
         }
     }
 
@@ -943,5 +951,18 @@ final class BackupEngine {
             case .onlyInICloud: String(localized: "Liegt nur in iCloud (nicht auf dem iPhone)")
             }
         }
+    }
+}
+
+/// A background task ended once: by its work or by iOS's deadline, whichever comes first.
+@MainActor private final class TaskCompletion {
+    private let task: BGTask
+    private var done = false
+    init(_ task: BGTask) { self.task = task }
+    func complete(_ success: Bool) {
+        guard !done else { return }
+        done = true
+        task.setTaskCompleted(success: success)
+        BackupEngine.shared.schedule()
     }
 }

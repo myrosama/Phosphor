@@ -63,6 +63,7 @@ final class LocalPending {
     func clear() {
         task?.cancel(); reloadTask?.cancel(); reloadTask = nil
         badges = [:]; phoneCopies = [:]; phoneAssets = [:]; marks = MarkState(); restoredList = false
+        reloadDelay = 6; lastProcessing = []
         try? FileManager.default.removeItem(at: Self.listDir)   // every account's saved list
     }
 

@@ -290,7 +290,16 @@ impl Core {
     }
 }
 
+/// Set by `Core::stop_tidy` (iOS ending the night task): the tidy-up stops at
+/// its next message. A call into the core cannot be cancelled from the app.
+static TIDY_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 impl Core {
+    /// Stops a tidy-up under way between two messages; the next one starts afresh.
+    pub fn stop_tidy(&self) {
+        TIDY_STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// The tidy-up a backup never waits for: in each finished batch of the last
     /// 48 h (Telegram's delete window) with a lost send, the copies that send
     /// may have left are searched for and deleted. At night, on power, or with
@@ -304,6 +313,7 @@ impl Core {
         // one account's journals never with another account's bot (a switch between the two reads)
         self.signed_in_as(&worker)?;
         let root = uploads_dir(self.data_dir(), &worker);
+        TIDY_STOP.store(false, std::sync::atomic::Ordering::SeqCst);
         // on the core's runtime: the app's calls are not on one (Gate 3, 2026-12-13)
         self.run(tidy_lost(telegram, root, self.uploading().clone(), alive))
             .await?
@@ -322,7 +332,9 @@ async fn tidy_lost(
     };
     // a batch that starts (any folder claimed but the one being tidied) or a sign-out: stop
     let keep_going = |mine: usize| {
-        alive.load(std::sync::atomic::Ordering::SeqCst) && crate::upload::lock(&uploading).len() <= mine
+        alive.load(std::sync::atomic::Ordering::SeqCst)
+            && !TIDY_STOP.load(std::sync::atomic::Ordering::SeqCst)
+            && crate::upload::lock(&uploading).len() <= mine
     };
     let mut tidied = 0;
     for entry in entries.flatten() {
@@ -339,20 +351,26 @@ async fn tidy_lost(
             .ok()
             .and_then(|t| t.elapsed().ok())
             .is_some_and(|age| age <= DELETE_WINDOW);
-        let Ok(Some(mut journal)) = read_journal(&path) else {
-            continue;
-        };
-        if !young || journal.created.is_none() || journal.lost.is_empty() || journal.swept.is_some() {
+        if !young {
             continue;
         }
-        // claimed like a batch, so a batch's own clean-up never rewrites this journal meanwhile
+        // claimed like a batch, so a batch's own clean-up never rewrites this journal meanwhile; released however
+        // this ends; read only once claimed (a batch's `tidy()` may have just written it)
         if !crate::upload::lock(&uploading).insert(dir.clone()) {
             continue;
         }
+        let _claim = Claim {
+            set: uploading.clone(),
+            dir: dir.clone(),
+        };
+        let Ok(Some(mut journal)) = read_journal(&path) else {
+            continue;
+        };
+        if journal.created.is_none() || journal.lost.is_empty() || journal.swept.is_some() {
+            continue;
+        }
         let outcome = outcome(&journal);
-        let done = clean_up(&telegram, &mut journal, &path, &outcome, Some(&|| keep_going(1))).await;
-        crate::upload::lock(&uploading).remove(&dir);
-        match done {
+        match clean_up(&telegram, &mut journal, &path, &outcome, Some(&|| keep_going(1))).await {
             Ok(true) => tidied += 1,
             Ok(false) => break, // gave way
             Err(e) => return Err(e),

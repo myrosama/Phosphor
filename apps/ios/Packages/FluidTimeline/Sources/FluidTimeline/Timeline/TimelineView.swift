@@ -152,6 +152,7 @@ public final class TimelineView: UIView {
     private var displayScale: CGFloat { traitCollection.displayScale > 0 ? traitCollection.displayScale : 2 }
 
     private func libraryChanged(from old: (any MediaLibrary)?) {
+        GridRenderer.forgetDrawings()   // another account or a sign-out: its drawings go
         old?.onChange = nil
         library?.onChange = { [weak self] in
             guard let self else { return }
@@ -176,7 +177,6 @@ public final class TimelineView: UIView {
     }
 
     private func libraryDidChange() {
-        GridRenderer.forgetDrawings()
         reloadData()
         layoutIfNeeded()
         delegate?.timelineViewDidReload(self)
@@ -416,6 +416,7 @@ public final class TimelineView: UIView {
         scrollView.setContentOffset(scrollView.contentOffset, animated: false)
         driver.stop()
         engine.contentOffsetY = scrollView.contentOffset.y
+        if let held = holding { holding = nil; held.renderer.tearDown() }   // never frozen under the fingers
         engine.begin(at: focus)
         Self.motion?("Zoomen ab \(columnsNow) Spalten")
         lastFocus = focus

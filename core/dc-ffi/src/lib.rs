@@ -294,6 +294,11 @@ impl Core {
         Ok(u32::try_from(self.inner.tidy_lost_sends().await?).unwrap_or(u32::MAX))
     }
 
+    /// Stops a tidy-up under way at its next message (iOS ending the night task).
+    pub fn backup_tidy_stop(&self) {
+        self.inner.stop_tidy();
+    }
+
     /// Sends one batch if one is due; how many events left the queue.
     pub async fn insights_flush(&self) -> u32 {
         u32::try_from(self.inner.flush_insights().await).unwrap_or(u32::MAX)
