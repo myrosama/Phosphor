@@ -170,6 +170,14 @@ fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
+/// A new install id starts with an empty queue: events from the old id's time sent under the new one would tie the
+/// two together, which is what renewing it is for (sign-out, every 90 days).
+fn renew(s: &mut State, now: u64) {
+    s.saved.install = new_install();
+    s.saved.born = now;
+    s.saved.queue.clear();
+}
+
 fn new_install() -> String {
     let mut bytes = [0u8; 16];
     if crate::env::fill_random(&mut bytes).is_err() {
@@ -240,8 +248,7 @@ impl Insights {
     pub fn reset_install(&self) {
         {
             let mut s = self.lock();
-            s.saved.install = new_install();
-            s.saved.born = now_ms();
+            renew(&mut s, now_ms());
         }
         self.persist();
     }
@@ -283,6 +290,9 @@ impl Insights {
             if !s.saved.enabled {
                 return false;
             }
+            if t.saturating_sub(s.saved.born) > ROTATE_MS {
+                renew(&mut s, t);
+            }
             s.saved.queue.push_back(Event {
                 t,
                 kind: kind.to_owned(),
@@ -323,8 +333,8 @@ impl Insights {
         }
         let header = s.header.clone()?;
         if now.saturating_sub(s.saved.born) > ROTATE_MS {
-            s.saved.install = new_install();
-            s.saved.born = now;
+            renew(&mut s, now);
+            return None;
         }
         let n = s.saved.queue.len().min(BATCH);
         let events: Vec<&Event> = s.saved.queue.iter().take(n).collect();
@@ -548,16 +558,26 @@ mod tests {
     }
 
     #[test]
-    fn the_install_id_turns_over_after_90_days_and_at_sign_out() {
+    fn the_install_id_turns_over_after_90_days_and_at_sign_out_without_carrying_events_over() {
         let (i, _d) = insights();
         i.record("screen", Some("viewer"), None, None);
         let first = i.lock().saved.install.clone();
         let later = i.lock().saved.born + ROTATE_MS + 1;
-        let b: serde_json::Value = serde_json::from_slice(&i.batch_at(later).unwrap().0).unwrap();
-        assert_ne!(b["install"], first.as_str());
+        // what was queued under the old id is never sent under the new one
+        assert!(i.batch_at(later).is_none());
+        assert_ne!(i.lock().saved.install, first);
+        assert!(i.lock().saved.queue.is_empty());
+        // recorded after the 90 days: the new id, with only the new event
         let second = i.lock().saved.install.clone();
-        i.reset_install();
+        let much_later = i.lock().saved.born + ROTATE_MS + 1;
+        i.record_at(much_later, "screen", Some("viewer"), None, None);
         assert_ne!(i.lock().saved.install, second);
+        assert_eq!(i.lock().saved.queue.len(), 1);
+        // sign-out: a new id and an empty queue
+        let third = i.lock().saved.install.clone();
+        i.reset_install();
+        assert_ne!(i.lock().saved.install, third);
+        assert!(i.lock().saved.queue.is_empty());
     }
 
     #[tokio::test]

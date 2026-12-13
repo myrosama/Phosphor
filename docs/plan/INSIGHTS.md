@@ -16,7 +16,8 @@ build to; a change to it is a new version (`v`).**
 - **On by default** with a Settings switch (D52, Q1). Turned off, the queue is dropped and nothing more is
   recorded.
 - **The install id:** 128 random bits, kept by the core, made anew every 90 days and at sign-out. It is not tied to
-  the account.
+  the account. **A new id starts with an empty queue.** Events queued under the old id are dropped, never sent
+  under the new one, which would tie the two together (security review, 2026-12-13).
 
 ## The request
 
