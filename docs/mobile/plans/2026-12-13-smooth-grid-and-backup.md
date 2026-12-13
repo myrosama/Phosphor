@@ -75,6 +75,19 @@ removed continued task.
 
 Checks after the fixes: 324 core tests, the dc-sim batch simulation (7, incl. the new one), 38 app tests, the Simulator zoom checks (`testMosaicLevels`, `testZoomFlash`, `testOverviewEnd`). Found while checking, older than these changes (same on 52579ebe): the 15 → 5 zoom stutters on the Simulator, 104–197 ms/s with frames of 164–236 ms: next under P2.
 
+### P2 step 1, 2026-12-13: the 15 → 5 zoom (profiled, fixed)
+
+- **Measured:** the 15 → 5 zoom stuttered 104–287 ms/s on the Simulator, frames up to 352 ms (older than the day's
+  changes: the same on 52579ebe). A CPU profile with hangs (`xctrace`: Time Profiler + Hangs + System Call Trace,
+  attached to the Simulator app's host process) caught one 330 ms main-thread hang in it: **284 of 386 samples
+  were `ThumbHash.decode`** via `ImageCache.placeholder`, one blur placeholder per new 5-column tile, decoded on the
+  main thread in `CoreMediaLibrary.cloudRequest`; 44 more were Core Animation converting those placeholders at
+  commit (`CA::Render::copy_image`: built as RGBA from a buffer).
+- **Fixed:** a tile's small copy in memory stands in first (it was also swapped for the blur: a visible step back);
+  otherwise the ThumbHash is decoded off the main thread and made display-ready once (`preparingForDisplay`).
+- **Result:** 24–25 ms/s, longest frame 33–35 ms (two runs); the 40,000-photo check: zooms 0–13 ms/s. Still over
+  Apple's 5 ms/s on the Simulator's debug build; the phone (release build) to be measured.
+
 ## B. Backup like a professional app
 
 ### B1. Found so far

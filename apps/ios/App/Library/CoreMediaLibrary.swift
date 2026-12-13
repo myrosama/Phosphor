@@ -297,8 +297,13 @@ final class CoreMediaLibrary: MediaLibrary {
         let task = Task { @MainActor in
             await Task.yield()   // the handler never runs before this method returns
             if let img = cache.get("\(id)-\(size.rawValue)")?.cgImage { return handler(img, true) }
-            // what is on hand first: the phone's own copy of a photo just backed up, else the ThumbHash
-            let stand = twin[id].flatMap { cache.get("\($0)-\(ImmichClient.Size.thumbnail.rawValue)") } ?? cache.placeholder(id)
+            // what is on hand first: the phone's own copy of a photo just backed up, a tile's small copy in memory,
+            // else the ThumbHash, decoded off the main thread: a 15 -> 5 zoom spent 280 of 330 ms decoding one per new
+            // tile here (profiled on the Simulator, 2026-12-13), and swapped a sharp small copy for the blur
+            var stand = twin[id].flatMap { cache.get("\($0)-\(ImmichClient.Size.thumbnail.rawValue)") }
+            if stand == nil, case .thumbnail = kind { stand = cache.mini(id) }
+            if stand == nil { stand = await Task.detached(priority: .userInitiated) { cache.placeholder(id) }.value }
+            guard !Task.isCancelled else { return }
             if let stand = stand?.cgImage { handler(stand, false) }
             guard let img = await cache.load(id, size, next: next), !Task.isCancelled, let cg = img.cgImage else { return }
             handler(cg, true)

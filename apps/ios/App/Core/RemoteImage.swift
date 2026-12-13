@@ -78,7 +78,10 @@ final class ImageCache: @unchecked Sendable {
         if let i = cache.object(forKey: key) { return i }
         guard var h = hash(id) else { return nil }
         while h.count % 4 != 0 { h += "=" }          // Immich liefert base64 ohne Auffüllung
-        guard let img = ThumbHash.image(base64: h) else { return nil }
+        // in the display's own format once: as built (RGBA from a buffer) Core Animation converted it on the main
+        // thread at every commit that showed it
+        guard let raw = ThumbHash.image(base64: h) else { return nil }
+        let img = raw.preparingForDisplay() ?? raw
         cache.setObject(img, forKey: key, cost: 32 * 32 * 4)
         return img
     }
