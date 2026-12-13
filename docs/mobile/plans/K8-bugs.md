@@ -510,3 +510,22 @@ Captured on the Simulator with 300 plain test images dated 2019–2021 (added th
   - The map view is made the first time a photo has a place, not with every viewer.
   - Checked: `testPhonePhotoInfo` opens the phone-only test image's panel (PNG badge, 2400 × 1800, 104 KB).
 
+### R10: what the cloud holds (checked 2026-12-13)
+
+- **Method:** one count on the Simulator, which signs in to the same account as the phone (460 cloud photos
+  against the phone's 458). For the 40 newest cloud photos it fetched each record and counted which facts it
+  holds, never a value: about 40 requests and ~100 database rows, once (the live-account rule).
+- **Result:** camera 19, lens 16, ISO 16, location 20, file size 40, **place name 0**.
+  - About half have camera and location data. The library is full of screenshots and saved images, which have
+    none, so this does not point to the upload losing data.
+  - The v2 backup sends the camera, lens and exposure (`ImageEngine.capture`) and PhotoKit's coordinates
+    (`BackupEngine`, into the core's `latitude` and `longitude`).
+  - Corrected: I first told the operator that the location was not sent. My search had stopped before the line
+    that sends it.
+- **Gap: no place names.** The cloud keeps coordinates but never turns them into a city. The panel shows the
+  map and pin without a name. Either the worker does it at upload (Linux's lane), or the app asks Apple's
+  reverse geocoder when the panel opens, as Photos does. This is for the operator to choose.
+- **Fixed on the way:** the backup computed its shutter text the same way the panel had. An exposure time of
+  1e-300 s in a file would have overflowed `Int` and trapped the backup; it now uses the panel's checked
+  `shutter`.
+

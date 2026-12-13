@@ -116,9 +116,8 @@ enum ImageEngine {
         out["fNumber"] = exif[kCGImagePropertyExifFNumber] as? Double
         out["focalLength"] = exif[kCGImagePropertyExifFocalLength] as? Double
         out["iso"] = (exif[kCGImagePropertyExifISOSpeedRatings] as? [Int])?.first
-        if let t = exif[kCGImagePropertyExifExposureTime] as? Double, t > 0 {
-            out["exposureTime"] = t < 1 ? "1/\(Int((1 / t).rounded()))" : String(format: "%g", t)
-        }
+        // a file can say anything: 1e-300 s overflowed Int and trapped the backup (the panel's check, D6)
+        out["exposureTime"] = (exif[kCGImagePropertyExifExposureTime] as? Double).flatMap(CoreMediaLibrary.shutter)
         if let o = p[kCGImagePropertyOrientation] as? Int { out["orientation"] = String(o) }
         let json = (try? JSONSerialization.data(withJSONObject: out.compactMapValues { $0 })).flatMap { String(data: $0, encoding: .utf8) }
         let wall = (exif[kCGImagePropertyExifDateTimeOriginal] as? String).flatMap(isoWall)
