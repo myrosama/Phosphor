@@ -133,16 +133,21 @@ final class Connectivity {
     private let monitor = NWPathMonitor()
     /// Failed requests in a row; any answer resets it
     @ObservationIgnored private var failures = 0
-    @ObservationIgnored private var pathUp = true
+    @ObservationIgnored private(set) var pathUp = true
+    /// Low Data Mode, or a network that asks apps to send less (the backup waits, D54).
+    @ObservationIgnored private(set) var constrained = false
     @ObservationIgnored private var probing: Task<Void, Never>?
 
     init() {
         monitor.pathUpdateHandler = { p in
             let wifi = p.status == .satisfied && !p.isExpensive && !p.isConstrained
+            let constrained = p.isConstrained
             Task { @MainActor in
                 let c = Connectivity.shared
                 c.onWiFi = wifi
+                c.constrained = constrained
                 c.pathUp = p.status == .satisfied
+                BackupEngine.shared.reconsider()
                 if !c.pathUp { c.set(offline: true) } else if c.serverOffline { c.probe() }
                 OfflineSync.shared.kick()
             }

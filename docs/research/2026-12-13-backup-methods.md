@@ -130,7 +130,7 @@ screen and the log all show that same state, so they can never disagree (E1).
 3. Download-only jobs for iCloud-only photos (D4), on the operator's phone first, since the Simulator has no iCloud
    library.
 
-## 4. For the operator
+## 4. For the operator — answered 2026-12-13 (D54): the device pauses on by default; "Up to date" hides after a few seconds. Built the same day (A, B, C).
 
 - **Q1.** Do the device pauses (Low Power Mode, battery under 20 %, Low Data Mode) apply by default, as on the
   iPhone? Recommended: yes, each with "Back up now".

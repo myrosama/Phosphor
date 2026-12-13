@@ -10,6 +10,7 @@ struct FotosApp: App {
 
     init() {
         BackupEngine.registerBackgroundTask()
+        BackupEngine.shared.watchDevice()   // D54: power, heat, battery and network can make the backup wait
         BackgroundUploader.shared.reconnect()   // Ergebnisse von Übertragungen aus früheren Sitzungen abholen
         PerfLog.start()
         TimelineView.log = { PerfLog.mark($0) }   // slow mosaic blocks (the year level)

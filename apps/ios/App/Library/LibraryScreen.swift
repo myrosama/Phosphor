@@ -204,7 +204,22 @@ final class PhotoGridController: UIViewController {
                     : counts
                 header.setBackup(text, symbol: "arrow.up.circle")
             case .failed(let m): header.setBackup(m, symbol: "exclamationmark.icloud")
-            case .idle, .done: header.setBackup(nil, symbol: "")
+            case .idle, .done:
+                // D54: why it waits, as Photos says it; "Backed up" for a few seconds after a run, then nothing
+                if let hold = engine.hold {
+                    header.setBackup(hold.line, symbol: hold.symbol)
+                } else if engine.paused, let until = engine.pausedUntil {
+                    header.setBackup(String(localized: "Backup paused until \(until.formatted(date: .omitted, time: .shortened))"), symbol: "pause.circle")
+                } else if engine.phase == .done, let last = engine.lastRun, Date().timeIntervalSince(last) < 4 {
+                    header.setBackup(String(localized: "Backed up · Updated just now"), symbol: "checkmark.icloud")
+                    Task { @MainActor [weak self, weak header] in
+                        try? await Task.sleep(for: .seconds(4))
+                        guard let header, engine.phase == .done, engine.hold == nil, !engine.paused else { return }
+                        header.setBackup(nil, symbol: ""); self?.view.setNeedsLayout()
+                    }
+                } else {
+                    header.setBackup(nil, symbol: "")
+                }
             }
             if wasHidden != header.backupButton.isHidden { view.setNeedsLayout() }
         } onChange: { [weak self] in

@@ -114,6 +114,96 @@ final class BackupEngine {
     /// Objekte, die (noch) nicht gesichert werden konnten – mit Grund.
     var problems: [String] = []
     var running: Bool { phase == .scanning || phase == .uploading }
+
+    /// Why the backup waits on the phone or the network, as Apple's Photos names it (research 2026-12-13; D54), in
+    /// its order: heat first and never overridden; then no connection; the rest yield to "Back up now".
+    enum Hold: Equatable {
+        case tooWarm, offline, lowPower, lowBattery, lowData, wifi, charger
+
+        static func pick(warm: Bool, online: Bool, overriding: Bool, lowPower: Bool, battery: Float, plugged: Bool,
+                         lowData: Bool, wifiOnly: Bool, onWiFi: Bool, chargingOnly: Bool) -> Hold? {
+            if warm { return .tooWarm }
+            if !online { return .offline }
+            if overriding { return nil }
+            if lowPower { return .lowPower }
+            if !plugged, battery >= 0, battery < 0.2 { return .lowBattery }   // battery -1: unknown (Simulator)
+            if lowData { return .lowData }
+            if wifiOnly, !onWiFi { return .wifi }
+            if chargingOnly, !plugged { return .charger }
+            return nil
+        }
+
+        /// Whether "Back up now" can go ahead anyway.
+        var yields: Bool { self != .tooWarm && self != .offline }
+
+        /// The notice, in Apple's words where Photos has them.
+        var line: String {
+            switch self {
+            case .tooWarm: String(localized: "Paused: iPhone needs to cool down")
+            case .offline: String(localized: "Waiting for a connection")
+            case .lowPower: String(localized: "Paused: Low Power Mode")
+            case .lowBattery: String(localized: "Paused: battery low")
+            case .lowData: String(localized: "Paused: Low Data Mode")
+            case .wifi: String(localized: "Waiting for Wi-Fi")
+            case .charger: String(localized: "Waiting for the charger")
+            }
+        }
+
+        var symbol: String {
+            switch self {
+            case .tooWarm: "thermometer.high"
+            case .offline: "wifi.slash"
+            case .lowPower: "battery.25percent"
+            case .lowBattery: "battery.0percent"
+            case .lowData: "antenna.radiowaves.left.and.right.slash"
+            case .wifi: "wifi"
+            case .charger: "powerplug"
+            }
+        }
+    }
+
+    /// The reason now, or nil. Re-checked when power, heat, the battery or the network change (`reconsider`).
+    private(set) var hold: Hold?
+    /// "Back up now": this run goes ahead in all but heat and no connection, as Apple's "Sync Now".
+    @ObservationIgnored private(set) var overriding = false
+
+    private func currentHold() -> Hold? {
+        let p = ProcessInfo.processInfo, c = Connectivity.shared, d = UIDevice.current
+        d.isBatteryMonitoringEnabled = true
+        return Hold.pick(warm: p.thermalState == .serious || p.thermalState == .critical, online: c.pathUp,
+                         overriding: overriding, lowPower: p.isLowPowerModeEnabled, battery: d.batteryLevel,
+                         plugged: d.batteryState == .charging || d.batteryState == .full, lowData: c.constrained,
+                         wifiOnly: wifiOnly, onWiFi: c.onWiFi, chargingOnly: chargingOnly)
+    }
+
+    /// Power, heat, battery or network changed: a reason starting stops the run; one ending resumes by itself.
+    func reconsider() {
+        let was = hold
+        hold = currentHold()
+        guard hold != was else { return }
+        if let hold { PerfLog.mark("backup holds: \(hold)"); if running { cancel() } }
+        else { runIfDue() }
+    }
+
+    /// "Back up now" from the notice: one run despite Low Power Mode, a low battery, Low Data Mode, mobile data or no
+    /// charger.
+    func backUpNow() {
+        overriding = true
+        hold = currentHold()
+        start()
+    }
+
+    /// Listens for what can make the backup wait; once, at launch.
+    func watchDevice() {
+        let names: [Notification.Name] = [.NSProcessInfoPowerStateDidChange, ProcessInfo.thermalStateDidChangeNotification,
+                                          UIDevice.batteryLevelDidChangeNotification, UIDevice.batteryStateDidChangeNotification]
+        for name in names {
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated { BackupEngine.shared.reconsider() }
+            }
+        }
+        hold = currentHold()
+    }
     /// Übertragungen aus einer früheren Sitzung, die iOS noch im Hintergrund erledigt
     var background = 0
 
@@ -245,7 +335,9 @@ final class BackupEngine {
     /// Beim Öffnen der App: jedes Mal abgleichen (nur Neues kostet Zeit), höchstens alle 30 s.
     func runIfDue() {
         // E2: why no run began, once per reason (the log showed no run for a day and no reason)
+        hold = currentHold()
         let why = !enabled ? "backup off" : paused ? "paused" : running ? "already running (\(phase))" : needsConsent ? "waiting for consent"
+            : hold != nil ? "holds: \(hold!)"
             : Date().timeIntervalSince(lastRun ?? .distantPast) <= 30 ? nil : ""
         if let why, !why.isEmpty, why != lastSkip { lastSkip = why; PerfLog.mark("backup not started: \(why)") }
         guard why == "" else { return }
@@ -256,12 +348,14 @@ final class BackupEngine {
 
     /// Neues Foto oder Bildschirmfoto, während die App offen ist (LibraryWatcher) → gleich sichern.
     func libraryChanged() {
-        guard enabled, !paused, !needsConsent, !hardOff else { return }
+        guard enabled, !paused, !needsConsent, !hardOff, hold == nil else { return }
         if running { rerun = true } else { start() }
     }
 
     func start() {
         guard !running, !paused else { return }
+        hold = currentHold()
+        guard hold == nil else { overriding = false; return }
         task = Task {
             // Weiterlaufen, wenn die App in den Hintergrund geht (iOS gibt dafür begrenzt Zeit; was nicht fertig wird,
             // gilt als nicht gesichert und kommt beim nächsten Lauf dran)
@@ -275,6 +369,7 @@ final class BackupEngine {
             }
             await run()
             while rerun, !Task.isCancelled { rerun = false; await run() }
+            overriding = false   // "Back up now" was for this run
             endContinued()
             UIApplication.shared.endBackgroundTask(bg)
         }
@@ -295,6 +390,9 @@ final class BackupEngine {
         switch s {
         case "uploading": phase = .uploading
         case "paused": pausedUntil = Date(timeIntervalSinceNow: 3600)
+        case "lowpower": hold = .lowPower
+        case "warm": hold = .tooWarm
+        case "wifi": hold = .wifi
         case "failed": phase = .failed(String(localized: "Server nicht erreichbar"))
         default: total = 0; finished = 0; phase = .done
         }
@@ -567,9 +665,9 @@ final class BackupEngine {
             for g in groups { uploading[g.lid] = nil; for f in g.files { try? FileManager.default.removeItem(at: f) } }
             LocalPending.shared.refresh()
         }
-        // "Nur im WLAN": the core's own connections can't be held to it, so a batch never starts on mobile data
-        if wifiOnly, !Connectivity.shared.onWiFi {
-            phase = .failed(String(localized: "Wartet auf WLAN"))
+        // a reason to wait (D54) stops before the next batch: the core's own connections can't be held to Wi-Fi
+        if let h = currentHold() {
+            hold = h
             return false
         }
         let bytes = items.reduce(0) { $0 + ((try? FileManager.default.attributesOfItem(atPath: $1.path)[.size] as? Int) ?? 0) }
@@ -724,7 +822,7 @@ final class BackupEngine {
         let req: URLRequest
         do {
             req = try api.prepareUpload(file: file, filename: name ?? res.originalFilename, uti: res.uniformTypeIdentifier,
-                                        fields: fields, checksum: sha1, expensive: !wifiOnly, body: body)
+                                        fields: fields, checksum: sha1, expensive: !wifiOnly || overriding, body: body)
         } catch { try? FileManager.default.removeItem(at: body); throw error }
         try? FileManager.default.removeItem(at: file)   // Platz sparen: ab hier zählt nur noch der Rumpf
         let meta = BackgroundUploader.Meta(user: stateUser, localID: a.localIdentifier, kind: kind, body: body.path,

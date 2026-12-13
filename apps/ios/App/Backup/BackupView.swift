@@ -27,7 +27,13 @@ struct BackupView: View {
                         ProgressView(value: Double(engine.finished), total: Double(engine.total))
                         if !engine.current.isEmpty { Text(engine.current).font(.footnote).foregroundStyle(.secondary).lineLimit(1) }
                     }
-                    if engine.paused, let until = engine.pausedUntil {
+                    if let hold = engine.hold, !engine.running {
+                        // D54: the phone's reason to wait; "Back up now" goes ahead anyway, but never in heat or offline
+                        Label(hold.line, systemImage: hold.symbol).font(.footnote).foregroundStyle(.secondary)
+                        if hold.yields {
+                            Button(String(localized: "Back up now")) { engine.backUpNow() }.disabled(!engine.enabled)
+                        }
+                    } else if engine.paused, let until = engine.pausedUntil {
                         // wie iCloud-Fotos: Pausieren gilt einen Tag, auch für das Backup in der Nacht
                         Text(String(localized: "Pausiert bis \(until.formatted(date: .omitted, time: .shortened)) morgen"))
                             .font(.footnote).foregroundStyle(.secondary)
