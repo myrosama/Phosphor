@@ -187,6 +187,14 @@ async fn every_photo_is_created_once_and_nothing_is_left_in_the_chat() {
             }
             batches.push(items);
         }
+        // a batch never searches for a lost send's copies (each search forwards message after message, one every
+        // 3.5 s, and held a backup 5-30 minutes, 2026-12-13); the tidy-up does, and then nothing is left
+        assert_eq!(fake.snapshot().stats.forwards, 0, "seed {seed}: a batch searched");
+        for _ in 0..20 {
+            if core.tidy_lost_sends().await.is_ok() {
+                break;
+            }
+        }
         let snap = fake.snapshot();
         let assets: Vec<BTreeMap<String, String>> = snap
             .assets

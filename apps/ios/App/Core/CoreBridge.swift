@@ -106,6 +106,13 @@ enum CoreBridge {
         return await core.v2Uploads()
     }
 
+    /// The backup's tidy-up: copies a lost send may have left in the chat are searched for and deleted. After a run
+    /// that finished, and at night; never during a run (each search held a backup 5-30 minutes, 2026-12-13).
+    static func backupTidy() async {
+        guard let core, sessionInCore else { return }
+        if let n = try? await core.backupTidy(), n > 0 { PerfLog.mark("backup tidy-up: \(n) batches searched") }
+    }
+
     /// Backs up 1 to 10 items in v2: the core seals, sends and creates them, and resumes its journal for the same items.
     /// `progress`: bytes sent of the batch's total, as its albums go (on the core's threads).
     static func backupBatch(_ items: [BackupItem], dailyCap: UInt32?,

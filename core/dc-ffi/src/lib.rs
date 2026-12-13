@@ -290,6 +290,11 @@ impl Core {
     }
 
     /// Sends one batch if one is due; how many events left the queue.
+    /// The backup's tidy-up (`Core::tidy_lost_sends`): at night, on power, or with no backup running.
+    pub async fn backup_tidy(&self) -> Result<u32, CoreError> {
+        Ok(u32::try_from(self.inner.tidy_lost_sends().await?).unwrap_or(u32::MAX))
+    }
+
     pub async fn insights_flush(&self) -> u32 {
         u32::try_from(self.inner.flush_insights().await).unwrap_or(u32::MAX)
     }

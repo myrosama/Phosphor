@@ -313,6 +313,7 @@ final class BackupEngine {
         } }
         Task {
             if !paused { await run() }
+            await CoreBridge.backupTidy()
             await OfflineSync.shared.runAndWait()      // danach Vorschauen fürs Offline-Blättern nachladen
             t.setTaskCompleted(success: phase == .done)
             schedule()
@@ -352,7 +353,11 @@ final class BackupEngine {
         if running { rerun = true } else { start() }
     }
 
+    /// The tidy-up after a finished run (`CoreBridge.backupTidy`); a new run stops it.
+    @ObservationIgnored private var tidying: Task<Void, Never>?
+
     func start() {
+        tidying?.cancel(); tidying = nil
         guard !running, !paused else { return }
         hold = currentHold()
         guard hold == nil else { overriding = false; return }
@@ -465,6 +470,7 @@ final class BackupEngine {
             lastRun = Date(); UserDefaults.standard.set(lastRun, forKey: "backup.lastRun")
             storedPending = max(0, total - uploaded - duplicates); UserDefaults.standard.set(storedPending, forKey: "backup.pending")
             if phase == .uploading { phase = Task.isCancelled ? .idle : .done }
+            if !Task.isCancelled, finished == total { tidying = Task { await CoreBridge.backupTidy() } }
             return
         }
         var next = 0

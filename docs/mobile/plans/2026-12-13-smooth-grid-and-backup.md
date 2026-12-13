@@ -25,6 +25,10 @@ and in the Telegram channel messages get forwarded and deleted while the backup 
 
 - `-DCSampleLibrary 40000` (UI tests only) gives the grid a made-up library of 40,000 photos (`SampleLibrary`).
 - `LibraryK8Tests.testStutter40k`: the same flicks and zooms every run across 3, 5, 15 and 33 columns.
+- **A/B run 2026-12-13 (Simulator, 40,000 photos):** 76a1d8e8 (before the day's grid changes) and 49ce1a86 gave the
+  same numbers (scrolls 0–40 ms/s, zooms 12–22 ms/s, the same ~300 ms hangs at 33 columns in both, likely the
+  test's own accessibility queries of ~2,300 elements). So the day's grid changes did not slow the grid; the
+  phone's sloppiness came from the backup running beside it (A1). Next: the backup's main-thread work.
 - Its numbers are the app's own meter in the log: "Scrollen/Zoomen … Ruckler N ms/s · längstes Bild N ms". Apple's
   scale: under 5 ms/s good, over 10 ms/s noticeable.
 - **Next:** run it on 76a1d8e8 (before the day's grid changes) and on the current build; whatever got worse is fixed
@@ -53,16 +57,19 @@ and in the Telegram channel messages get forwarded and deleted while the backup 
   dropped, app sent to the background, timeout), the core cannot know if the file landed. A bot cannot read its
   channel's history, so `batch.rs::sweep` forwards each message in a window (64–512 ids above the batch, plus 16) to
   read its file name, then deletes the forward (`telegram.rs::document_name`). Forwards are sends, paced one every
-  3.5 s (`SEND_EVERY`, Telegram's limit), so a sweep stalls the backup **5 to 30 minutes**. **Plan:** the backup never
-  waits for it. Stray copies cost nothing the person sees; the sweep becomes a low-priority tidy-up (at night on
-  power, small window), and the next batch starts at once.
+  3.5 s (`SEND_EVERY`, Telegram's limit), so a sweep stalls the backup **5 to 30 minutes**; it also ran at the start of every batch for up to 3 earlier batches.
+  **Done 2026-12-13:** a batch never searches (it deletes only the copies it knows of); `Core::tidy_lost_sends`
+  (FFI `backup_tidy`) searches finished batches of the last 48 h (Telegram's delete window), called after a run that
+  finished (stopped by a new run) and in the night task. A stray copy left is encrypted, never shown and costs
+  nothing. Checked: `dc-sim` batch simulation (every seed: no forward during the batches, nothing left after the
+  tidy-up), 324 core tests.
 - **Leaving the app stops the upload.** Log 18:43: "backup: background time over, stopped (no continued task)": iOS
   did not grant the continued-processing task, and in-app sends stop when the app is suspended. To study: the
   continued task (when it is granted), handing prepared parts to the background `URLSession` (it keeps sending while
   the app sleeps or the screen is locked), and the night task.
 - **Preparing is slow:** batches spend 12–130 s "preparing" 100–150 MB on the phone (log 18:46), during which
   nothing is sent. To study: where the time goes (iCloud downloads of originals, export, sealing).
-- **"Zero KB"**: `ByteCountFormatter`'s default; use "0 KB" everywhere.
+- **"Zero KB"**: `ByteCountFormatter`'s default. **Done 2026-12-13:** every size goes through `Fmt.bytes` ("0 KB").
 - **"Backing up x" counts one video as 3**: find the exact line the operator saw first; then count photos and videos,
   never their parts.
 - **Live progress** (optional): bytes as they are sent, not after each block.
