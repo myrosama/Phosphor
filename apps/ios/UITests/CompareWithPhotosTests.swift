@@ -68,6 +68,13 @@ final class CompareWithPhotosTests: XCTestCase {
         barWalk(XCUIApplication(bundleIdentifier: "com.apple.mobileslideshow"), prefix: "apple")
     }
 
+    func testOurScrollBar() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(en)"]
+        barWalk(app, prefix: "ours")
+    }
+
     private func barWalk(_ app: XCUIApplication, prefix: String) {
         app.launch()
         sleep(4)

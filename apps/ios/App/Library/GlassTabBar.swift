@@ -45,6 +45,21 @@ struct GlassTabBar: View {
                     .padding(.horizontal, 16).frame(height: 52)
                     .glassEffect(.regular.interactive(), in: .capsule)
                     .glassEffectID("search", in: glass)
+                } else if folded {
+                    // Photos, scrolled back in time (D8): the tabs fold into a circle beside Years · Months · All
+                    Button { withAnimation(.snappy) { app.tabsExpanded = true } } label: {
+                        Image(systemName: icon(.library)).font(.system(size: 19, weight: .semibold)).foregroundStyle(.blue)
+                            .frame(width: 48, height: 48)
+                    }
+                    .buttonStyle(.plain)
+                    .glassEffect(.regular.interactive(), in: .circle)
+                    .glassEffectID("tabs", in: glass)
+                    .accessibilityLabel(Text(title(.library)))
+
+                    ScaleSwitcher(height: 48)
+                        .glassEffect(.regular.interactive(), in: .capsule)
+
+                    searchButton(48)
                 } else {
                     tabs
                         .glassEffect(.regular.interactive(), in: .capsule)
@@ -52,18 +67,26 @@ struct GlassTabBar: View {
 
                     Spacer(minLength: 0)
 
+                    searchButton(62)
+                }
+            }
+        }
+        .padding(.horizontal, folded ? 28 : 20)
+        .padding(.bottom, folded ? 9 : 2)   // folded, it keeps the bar's centre (Photos: 48 pt, centred where the 62 pt circle is)
+    }
+
+    private var folded: Bool {
+        app.tab == .library && !app.tabsExpanded && !app.selecting && (app.scale != .all || app.libraryAway)
+    }
+
+    private func searchButton(_ side: CGFloat) -> some View {
                     Button { enterSearch() } label: {
-                        Image(systemName: "magnifyingglass").font(.system(size: 21, weight: .semibold)).frame(width: 62, height: 62)
+                        Image(systemName: "magnifyingglass").font(.system(size: side > 50 ? 21 : 19, weight: .semibold)).frame(width: side, height: side)
                     }
                     .buttonStyle(.plain)
                     .glassEffect(.regular.interactive(), in: .circle)
                     .glassEffectID("search", in: glass)
                     .accessibilityLabel(Text("Search"))
-                }
-            }
-        }
-        .padding(.horizontal, 20)
-        .padding(.bottom, 2)
     }
 
     private static let tabs: [Tab] = [.library, .collections]

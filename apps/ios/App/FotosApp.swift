@@ -113,6 +113,8 @@ final class AppModel {
     /// Backup-Fenster (aus der Mediathek-Fußzeile)
     var showBackup = false
     var scale: LibraryScale = .all
+    /// The grid is away from its newest end: the bar folds into Years · Months · All, as Photos (D8).
+    var libraryAway = false
     var viewer: ViewerRequest?
     /// Ziel für „springe zu“ zwischen Jahre → Monate → Alle (timeBucket-ID).
     var scrollTarget: String?

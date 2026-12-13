@@ -374,7 +374,7 @@ final class LibraryK8Tests: XCTestCase {
         XCTAssert(app.staticTexts["Library"].waitForExistence(timeout: 30))
         sleep(4)
         go(to: 5, app)   // the menu is off at the overview levels (a hold there ends as a tap: one level in)
-        app.buttons["Library"].tap(); sleep(2)   // the newest end
+        toNewest(app)
         let bar = min(app.buttons["Library"].frame.minY, app.buttons["Collections"].frame.minY) - 8   // the floating tab bar
         let tiles = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'Photo,'"))
         XCTAssert(tiles.firstMatch.waitForExistence(timeout: 10))
@@ -384,6 +384,8 @@ final class LibraryK8Tests: XCTestCase {
         func favourite(_ step: String) {
             newest.press(forDuration: 1.2); sleep(1); shot("phone-menu-\(step)")
             XCTAssert(app.buttons["Share"].exists && app.buttons["Delete"].exists && app.buttons["Hide"].exists, "no phone menu")
+            // a cloud photo's menu has Copy: never favourite the live account's photo by mistake
+            guard !app.buttons["Copy"].exists else { return XCTFail("not the phone-only test image") }
             (app.buttons["Favorite"].exists ? app.buttons["Favorite"] : app.buttons["Unfavorite"]).tap(); sleep(3)
             XCTAssertEqual(app.state, .runningForeground, "PhotoKit's change block took the app down")
         }
@@ -393,6 +395,12 @@ final class LibraryK8Tests: XCTestCase {
         newest.tap(); sleep(1); shot("phone-selected")
         XCTAssert(app.staticTexts.matching(NSPredicate(format: "label ENDSWITH 'Selected'")).firstMatch.exists, "not selected")
         app.buttons["Cancel"].tap(); sleep(1)
+    }
+
+    /// To the newest photos: with the bar folded (D8) the first tap only unfolds it.
+    private func toNewest(_ app: XCUIApplication) {
+        if !app.buttons["Collections"].exists { app.buttons["Library"].tap(); sleep(1) }
+        app.buttons["Library"].tap(); sleep(2)
     }
 
     /// The grid's columns now, from a tile's width: the tiles are the grid's only accessibility elements (the pills

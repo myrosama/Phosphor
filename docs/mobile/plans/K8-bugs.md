@@ -455,3 +455,26 @@ Captured on the Simulator with 300 plain test images dated 2019–2021 (added th
      cards. Tapping a card goes to that place in All.
   3. Then D6 (the info panel).
 
+### D8 built (2026-12-13, the operator: "Continue")
+
+- **The bar** (`GlassTabBar`):
+  - Away from the grid's newest end, and always on Years and Months, it folds into `[Library ○]`
+    `[Years · Months · All]` `[Search ○]`. Measured: 28,798 48×48; segments 72×48 from x 92; Search 326,798.
+    Photos: 28,798; 74×48 from 90; 326,798.
+  - It stays folded when scrolling toward newer photos, and unfolds at the newest end, as Photos does.
+  - The circle unfolds the tabs, which fold again after 6 s (the old `tabsExpanded`).
+  - The picker is the old `ScaleSwitcher`, reused.
+- **Years and Months** (`ScalePage`):
+  - A card per year or month, the newest at the bottom, built from the grid's own list (cloud and phone-only
+    photos). Each card shows the group's newest picture.
+  - A year opens Months at that year; a month opens All at its first photo (`app.reveal`). The grid keeps its
+    place underneath.
+- **Checked on the Simulator:** `testOurScrollBar` against `testPhotosScrollBar`, `testPhonePhotoActions`, and 36
+  unit tests.
+- **Made safe on the way:** the D50 check taps "Library" to reach the newest photo. With the bar folded, that
+  first tap only unfolds it, so the check could have favourited an older photo, possibly a cloud photo on the
+  live account. It now reaches the newest end in two taps, and stops if the menu is a cloud photo's (Copy is
+  shown).
+- **Not yet:** the number on Photos' month cards (its meaning is unclear); a card's picture comes from the cloud
+  when the photo is on both (the grid prefers the phone).
+

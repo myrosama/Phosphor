@@ -10,7 +10,10 @@ struct RootView: View {
         @Bindable var app = app
         // K8: the tabs keep their state in a TabView; its bar is hidden for ours (tabs left, search apart on the right)
         TabView(selection: $app.tab) {
-            SwiftUI.Tab(value: Tab.library) { LibraryScreen().tabContent() }
+            SwiftUI.Tab(value: Tab.library) {
+                // Years and Months over the grid, which keeps its place underneath (D8)
+                ZStack { LibraryScreen(); if app.scale != .all { ScalePage() } }.tabContent()
+            }
             SwiftUI.Tab(value: Tab.collections) { CollectionsScreen().tabContent() }
             SwiftUI.Tab(value: Tab.search) { SearchScreen().tabContent() }
         }
@@ -220,7 +223,7 @@ struct BottomBar: View {
     }
 }
 
-private struct ScaleSwitcher: View {
+struct ScaleSwitcher: View {
     @Environment(AppModel.self) private var app
     @Namespace private var sel
     var body: some View {
@@ -239,7 +242,7 @@ private struct ScaleSwitcher: View {
                         // (vorher füllte der Text die ganze Zelle, die Markierung war 4 pt schmaler – GitHub #44)
                         .padding(.horizontal, 10)
                         // minWidth 0: alle drei gleich breit (GitHub #37)
-                        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 50)
+                        .frame(minWidth: 0, maxWidth: .infinity, minHeight: min(50, height))
                         .background {
                             if app.scale == s {
                                 Capsule().fill(Color.primary.opacity(0.16))
@@ -253,8 +256,9 @@ private struct ScaleSwitcher: View {
             }
         }
         .padding(.horizontal, 4)
-        .frame(height: 58)
+        .frame(height: height)
     }
+    var height: CGFloat = 58
 }
 
 private struct TabSwitcher: View {
