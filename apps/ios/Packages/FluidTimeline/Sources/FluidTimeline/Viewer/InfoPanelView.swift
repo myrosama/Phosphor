@@ -1,64 +1,157 @@
 #if canImport(UIKit)
+import MapKit
 import UIKit
 
-/// Details about the current photo, shown by swiping up.
+/// Details about the current photo, shown by swiping up: Photos' cards (D6, measured on the Simulator 2026-12-13).
+/// The date and file; the camera, format, lens, size and exposure; the place on a map.
 @MainActor
 final class InfoPanelView: UIView {
+    private let scroll = UIScrollView()
+    private let stack = UIStackView()
     private let dateLabel = UILabel()
     private let fileLabel = UILabel()
-    private let kindLabel = UILabel()
+    private let cameraLabel = UILabel()
+    private let formatBadge = UILabel()
+    private let lensLabel = UILabel()
     private let sizeLabel = UILabel()
-    private let stack = UIStackView()
+    private let exposure = UIStackView()
+    private let map = MKMapView()
+    private let placeLabel = UILabel()
+    private var mapCard: UIView!
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        dateLabel.font = .preferredFont(forTextStyle: .headline)
-        fileLabel.font = .preferredFont(forTextStyle: .subheadline)
-        fileLabel.textColor = .secondaryLabel
-        kindLabel.font = .preferredFont(forTextStyle: .headline)
-        sizeLabel.font = .preferredFont(forTextStyle: .subheadline)
-        sizeLabel.textColor = .secondaryLabel
-        for label in [dateLabel, fileLabel, kindLabel, sizeLabel] {
+        dateLabel.font = .preferredFont(forTextStyle: .subheadline)
+        for label in [fileLabel, lensLabel, sizeLabel, placeLabel] {
+            label.font = .preferredFont(forTextStyle: .subheadline)
+            label.textColor = .secondaryLabel
+        }
+        cameraLabel.font = .preferredFont(forTextStyle: .subheadline)
+        for label in [dateLabel, fileLabel, cameraLabel, lensLabel, sizeLabel, placeLabel] {
             label.adjustsFontForContentSizeCategory = true
             label.numberOfLines = 0
         }
+        formatBadge.font = .systemFont(ofSize: 11, weight: .semibold)
+        formatBadge.textColor = .secondaryLabel
+        formatBadge.backgroundColor = .tertiarySystemFill
+        formatBadge.layer.cornerRadius = 6
+        formatBadge.layer.masksToBounds = true
+        formatBadge.textAlignment = .center
+        formatBadge.setContentHuggingPriority(.required, for: .horizontal)
+        formatBadge.widthAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+
+        let cameraRow = UIStackView(arrangedSubviews: [cameraLabel, formatBadge])
+        cameraRow.alignment = .center
+        cameraRow.spacing = 8
+        exposure.distribution = .fillEqually
+
+        map.isScrollEnabled = false
+        map.isZoomEnabled = false
+        map.isRotateEnabled = false
+        map.isPitchEnabled = false
+        map.layer.cornerRadius = 12
+        map.layer.cornerCurve = .continuous
+        map.heightAnchor.constraint(equalToConstant: 150).isActive = true
 
         stack.axis = .vertical
         stack.spacing = 12
         stack.addArrangedSubview(card([dateLabel, fileLabel]))
-        stack.addArrangedSubview(card([kindLabel, sizeLabel]))
+        stack.addArrangedSubview(card([cameraRow, line(), lensLabel, sizeLabel, line(), exposure]))
+        mapCard = card([map, placeLabel])
+        stack.addArrangedSubview(mapCard)
         stack.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(stack)
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scroll.showsVerticalScrollIndicator = false
+        scroll.addSubview(stack)
+        addSubview(scroll)
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: topAnchor, constant: 16),
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            scroll.topAnchor.constraint(equalTo: topAnchor),
+            scroll.bottomAnchor.constraint(equalTo: bottomAnchor),
+            scroll.leadingAnchor.constraint(equalTo: leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: trailingAnchor),
+            stack.topAnchor.constraint(equalTo: scroll.contentLayoutGuide.topAnchor, constant: 16),
+            stack.bottomAnchor.constraint(equalTo: scroll.contentLayoutGuide.bottomAnchor, constant: -16),
+            stack.leadingAnchor.constraint(equalTo: scroll.frameLayoutGuide.leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(equalTo: scroll.frameLayoutGuide.trailingAnchor, constant: -16),
         ])
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
-    private func card(_ labels: [UILabel]) -> UIView {
-        let content = UIStackView(arrangedSubviews: labels)
+    private func card(_ views: [UIView]) -> UIView {
+        let content = UIStackView(arrangedSubviews: views)
         content.axis = .vertical
-        content.spacing = 4
+        content.spacing = 6
         content.isLayoutMarginsRelativeArrangement = true
-        content.directionalLayoutMargins = .init(top: 14, leading: 16, bottom: 14, trailing: 16)
+        content.directionalLayoutMargins = .init(top: 12, leading: 16, bottom: 12, trailing: 16)
         content.backgroundColor = .secondarySystemBackground
         content.layer.cornerRadius = 20
         content.layer.cornerCurve = .continuous
         return content
     }
 
-    func update(with item: MediaItem) {
+    private func line() -> UIView {
+        let v = UIView()
+        v.backgroundColor = .separator
+        v.heightAnchor.constraint(equalToConstant: 1 / max(traitCollection.displayScale, 1)).isActive = true
+        return v
+    }
+
+    /// What the item itself knows, at once; `details` when the library has found them.
+    func update(with item: MediaItem, details: MediaDetails? = nil) {
+        // Photos: "Saturday • 5 Dec 2026 • 12:02"
         dateLabel.text = item.creationDate.map {
-            "\($0.formatted(.dateTime.weekday(.wide))) • \($0.formatted(date: .abbreviated, time: .shortened))"
+            "\($0.formatted(.dateTime.weekday(.wide))) • \($0.formatted(.dateTime.day().month(.abbreviated).year())) • \($0.formatted(date: .omitted, time: .shortened))"
         } ?? localized("No date")
-        fileLabel.text = item.filename
-        fileLabel.isHidden = item.filename == nil
-        kindLabel.text = item.isVideo ? localized("Video") : localized("Photo")
-        let megapixels = item.pixelSize.width * item.pixelSize.height / 1_000_000
-        sizeLabel.text = String(format: "%.0f MP • %.0f × %.0f", megapixels, item.pixelSize.width, item.pixelSize.height)
+        fileLabel.text = details?.fileName ?? item.filename
+        fileLabel.isHidden = fileLabel.text == nil
+
+        cameraLabel.text = details?.camera ?? localized("No camera information")
+        formatBadge.text = details?.format.map { " \($0) " }
+        formatBadge.isHidden = details?.format == nil
+        lensLabel.text = details?.lens ?? localized("No lens information")
+        // the real pixels come with the details (the item may only carry the proportions): nothing rather than wrong
+        var size: [String] = []
+        if let px = details?.pixelSize, px.width > 0, px.height > 0 {
+            size = [String(format: "%.0f MP", px.width * px.height / 1_000_000), String(format: "%.0f × %.0f", px.width, px.height)]
+        }
+        if let bytes = details?.fileSize { size.append(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)) }
+        sizeLabel.text = size.joined(separator: " • ")
+        sizeLabel.isHidden = size.isEmpty
+
+        func value(_ v: Double?, _ text: (Double) -> String) -> String { v.map(text) ?? "—" }
+        let cells = [
+            value(details?.iso) { "ISO \(Int($0))" },
+            value(details?.focalLength) { "\(Int($0.rounded())) mm" },
+            value(details?.exposureBias) { String(format: "%g ev", $0) },
+            value(details?.aperture) { String(format: "ƒ%.1f", $0) },
+            details?.shutter.map { "\($0) s" } ?? "—",
+        ]
+        exposure.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        for text in cells {
+            let label = UILabel()
+            label.text = text
+            label.font = .systemFont(ofSize: 12, weight: .medium)
+            label.textColor = .secondaryLabel
+            label.textAlignment = .center
+            label.adjustsFontSizeToFitWidth = true
+            label.minimumScaleFactor = 0.7
+            exposure.addArrangedSubview(label)
+        }
+
+        if let lat = details?.latitude, let lon = details?.longitude {
+            let point = CLLocationCoordinate2D(latitude: lat, longitude: lon)
+            map.removeAnnotations(map.annotations)
+            let pin = MKPointAnnotation()
+            pin.coordinate = point
+            map.addAnnotation(pin)
+            map.setRegion(MKCoordinateRegion(center: point, latitudinalMeters: 3000, longitudinalMeters: 3000), animated: false)
+            placeLabel.text = details?.place
+            placeLabel.isHidden = details?.place == nil
+            mapCard.isHidden = false
+        } else {
+            mapCard.isHidden = true
+        }
     }
 }
 #endif

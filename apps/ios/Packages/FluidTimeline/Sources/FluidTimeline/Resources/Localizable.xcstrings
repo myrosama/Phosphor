@@ -1,6 +1,38 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "No camera information": {
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Нет данных о камере"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No camera information"
+          }
+        }
+      }
+    },
+    "No lens information": {
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Нет данных об объективе"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No lens information"
+          }
+        }
+      }
+    },
     "Back": {
       "localizations": {
         "ru": {

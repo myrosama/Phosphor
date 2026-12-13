@@ -1,6 +1,8 @@
 import AVKit
 import FluidTimeline
+import ImageIO
 import Photos
+import UniformTypeIdentifiers
 import SwiftUI
 
 /// Photos as FluidTimeline sees them (K8): the whole library (the store's grid, oldest first, phone photos merged in
@@ -210,6 +212,66 @@ final class CoreMediaLibrary: MediaLibrary {
             return request
         }
         return cloudRequest(id, kind: kind, size: size, handler: handler)
+    }
+
+    // MARK: Details (the info panel, D6)
+
+    func details(at i: Int) async -> MediaDetails? {
+        guard let a = asset(at: i) else { return nil }
+        if a.id.hasPrefix(LocalPending.prefix) { return await Self.phoneDetails(String(a.id.dropFirst(LocalPending.prefix.count))) }
+        guard let dto = try? await ImmichClient.shared.asset(a.id) else { return nil }
+        let e = dto.exifInfo
+        let format = dto.originalMimeType.flatMap { UTType(mimeType: $0)?.preferredFilenameExtension }
+            ?? dto.originalFileName.map { ($0 as NSString).pathExtension }
+        let place = [e?.city, e?.country].compactMap { $0 }.joined(separator: ", ")
+        let w = dto.width ?? e?.exifImageWidth, h = dto.height ?? e?.exifImageHeight
+        return MediaDetails(fileName: dto.originalFileName, format: format?.uppercased(), camera: Self.camera(e?.make, e?.model),
+                            lens: e?.lensModel, fileSize: e?.fileSizeInByte.map(Int64.init),
+                            pixelSize: w.flatMap { w in h.map { CGSize(width: w, height: $0) } }, iso: e?.iso, focalLength: e?.focalLength,
+                            aperture: e?.fNumber, shutter: e?.exposureTime, latitude: e?.latitude, longitude: e?.longitude,
+                            place: place.isEmpty ? nil : place)
+    }
+
+    /// As Photos names it: an iPhone by its model alone, else the make and the model.
+    nonisolated static func camera(_ make: String?, _ model: String?) -> String? {
+        guard let model, !model.isEmpty else { return make }
+        guard let make, !make.isEmpty, make != "Apple", !model.lowercased().hasPrefix(make.lowercased()) else { return model }
+        return "\(make) \(model)"
+    }
+
+    /// "1/120" for an exposure in seconds.
+    nonisolated static func shutter(_ seconds: Double) -> String {
+        seconds < 1 ? "1/\(Int((1 / seconds).rounded()))" : String(format: "%g", seconds)
+    }
+
+    /// A phone-only photo: PhotoKit's facts, and the camera and exposure from the file's header when the file is on
+    /// the phone (no iCloud download for a panel).
+    private static func phoneDetails(_ lid: String) async -> MediaDetails? {
+        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [lid], options: nil).firstObject else { return nil }
+        let resource = PHAssetResource.assetResources(for: asset).first { [.photo, .video, .fullSizePhoto].contains($0.type) }
+        var d = MediaDetails(fileName: resource?.originalFilename,
+                             format: resource.flatMap { UTType($0.uniformTypeIdentifier)?.preferredFilenameExtension?.uppercased() },
+                             fileSize: (resource?.value(forKey: "fileSize") as? NSNumber)?.int64Value,
+                             pixelSize: CGSize(width: asset.pixelWidth, height: asset.pixelHeight),
+                             latitude: asset.location?.coordinate.latitude, longitude: asset.location?.coordinate.longitude)
+        guard asset.mediaType == .image else { return d }
+        let options = PHContentEditingInputRequestOptions()
+        options.isNetworkAccessAllowed = false
+        let url: URL? = await withCheckedContinuation { c in
+            asset.requestContentEditingInput(with: options) { input, _ in c.resume(returning: input?.fullSizeImageURL) }
+        }
+        guard let url, let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let p = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else { return d }
+        let exif = p[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
+        let tiff = p[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
+        d.camera = camera(tiff[kCGImagePropertyTIFFMake] as? String, tiff[kCGImagePropertyTIFFModel] as? String)
+        d.lens = exif[kCGImagePropertyExifLensModel] as? String
+        d.iso = (exif[kCGImagePropertyExifISOSpeedRatings] as? [Double])?.first
+        d.focalLength = exif[kCGImagePropertyExifFocalLength] as? Double
+        d.exposureBias = exif[kCGImagePropertyExifExposureBiasValue] as? Double
+        d.aperture = exif[kCGImagePropertyExifFNumber] as? Double
+        d.shutter = (exif[kCGImagePropertyExifExposureTime] as? Double).map(shutter)
+        return d
     }
 
     /// The phone's picture first; the cloud's when the phone has it in iCloud only. Main thread only.

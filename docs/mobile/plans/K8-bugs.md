@@ -478,3 +478,25 @@ Captured on the Simulator with 300 plain test images dated 2019–2021 (added th
 - **Not yet:** the number on Photos' month cards (its meaning is unclear); a card's picture comes from the cloud
   when the photo is on both (the grid prefers the phone).
 
+### D6 built (2026-12-13): the info panel as Photos' (R10)
+
+- **The cards:**
+  - the date as Photos writes it ("Monday • 7 Dec 2026 • 18:22") and the file name;
+  - the camera with a format badge (JPEG, HEIC, MOV); the lens; "10 MP • 2748 × 3664 • 2.2 MB"; the
+    ISO · mm · ev · ƒ · s row, with dashes where a value is missing;
+  - a map with a pin and the place, when the photo has coordinates.
+  The panel scrolls when its cards are taller than it.
+- **Where the facts come from:**
+  - cloud photos: the cloud's own record of the photo (`GET /assets/{id}`: file name, mime type, size, width and
+    height, make, model, lens, ƒ, focal length, ISO, exposure time, coordinates, city and country);
+  - phone-only photos: PhotoKit (file name, format, size, pixels, coordinates) and, when the file is on the
+    phone, its header (camera, lens, exposure). Nothing is downloaded from iCloud for the panel.
+- **Fixed on the way:** the panel showed the grid item's made-up size ("1 MP • 750 × 1000"; the grid keeps only
+  a photo's proportions). It now waits for the real pixels and shows nothing until they come.
+- **Checked:** the panel on the Simulator (a cloud photo); `DetailsTests` (camera naming, shutter text); 37 unit
+  tests. On the operator's phone.
+- **Not yet:**
+  - the caption, keywords and "Adjust", which need editing;
+  - the place name for a phone-only photo (it would need Apple's reverse geocoder; the map shows the place);
+  - video details (frame rate, codec).
+

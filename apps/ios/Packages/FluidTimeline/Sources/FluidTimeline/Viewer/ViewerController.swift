@@ -659,7 +659,7 @@ public final class ViewerController: UIViewController {
 
     private func updateInfoChrome(open: Bool) {
         infoButton.configuration?.image = UIImage(systemName: open ? "info.circle.fill" : "info.circle")
-        if open { infoPanel.update(with: library.item(at: currentIndex)) }
+        if open { showInfo(library.item(at: currentIndex)) }
         UIView.animate(withDuration: 0.25) { self.setNeedsStatusBarAppearanceUpdate() }
     }
 
@@ -793,7 +793,17 @@ public final class ViewerController: UIViewController {
         }
         layoutTitle()
         updateFavorite(item.isFavorite, animated: false)
-        if info.value > 0 { infoPanel.update(with: item) }
+        if info.value > 0 { showInfo(item) }
+    }
+
+    /// The panel at once from the item; the file, camera and place as the library finds them (D6).
+    private func showInfo(_ item: MediaItem) {
+        infoPanel.update(with: item)
+        let index = currentIndex
+        Task { [weak self] in
+            guard let self, let details = await library.details(at: index), library.item(at: currentIndex).id == item.id else { return }
+            infoPanel.update(with: item, details: details)
+        }
     }
 
     // MARK: - Actions

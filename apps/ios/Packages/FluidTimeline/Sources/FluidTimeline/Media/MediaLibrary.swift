@@ -108,6 +108,39 @@ public protocol MediaLibrary: AnyObject {
     /// The photo the viewer shows now, told before its page and its neighbours ask for pictures: a library may serve
     /// the neighbours after it.
     func viewerFocusChanged(to index: Int)
+
+    /// What the info panel shows beyond the item (D6): file, camera, exposure, place. Asked when the panel opens.
+    func details(at index: Int) async -> MediaDetails?
+}
+
+/// The info panel's facts about a photo, as Photos shows them. Nil fields are shown as missing.
+public struct MediaDetails: Sendable {
+    public var fileName: String?
+    /// "JPEG", "HEIC", "MOV"…
+    public var format: String?
+    public var camera: String?
+    public var lens: String?
+    public var fileSize: Int64?
+    /// The original's pixels (the item's `pixelSize` may only carry the proportions).
+    public var pixelSize: CGSize?
+    public var iso: Double?
+    public var focalLength: Double?
+    public var exposureBias: Double?
+    public var aperture: Double?
+    /// "1/120"
+    public var shutter: String?
+    public var latitude: Double?
+    public var longitude: Double?
+    public var place: String?
+
+    public init(fileName: String? = nil, format: String? = nil, camera: String? = nil, lens: String? = nil,
+                fileSize: Int64? = nil, pixelSize: CGSize? = nil, iso: Double? = nil, focalLength: Double? = nil, exposureBias: Double? = nil,
+                aperture: Double? = nil, shutter: String? = nil, latitude: Double? = nil, longitude: Double? = nil,
+                place: String? = nil) {
+        self.fileName = fileName; self.format = format; self.camera = camera; self.lens = lens; self.fileSize = fileSize; self.pixelSize = pixelSize
+        self.iso = iso; self.focalLength = focalLength; self.exposureBias = exposureBias; self.aperture = aperture
+        self.shutter = shutter; self.latitude = latitude; self.longitude = longitude; self.place = place
+    }
 }
 
 public extension MediaLibrary {
@@ -118,6 +151,7 @@ public extension MediaLibrary {
     func videoPlaybackChanged(_ playing: Bool) {}
     func livePhotoMotion(at index: Int) async -> AVPlayerItem? { nil }
     func viewerFocusChanged(to index: Int) {}
+    func details(at index: Int) async -> MediaDetails? { nil }
 }
 
 /// Groups dates into months. Expects dates in ascending order.
