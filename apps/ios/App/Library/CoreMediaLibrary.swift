@@ -239,9 +239,10 @@ final class CoreMediaLibrary: MediaLibrary {
         return "\(make) \(model)"
     }
 
-    /// "1/120" for an exposure in seconds.
-    nonisolated static func shutter(_ seconds: Double) -> String {
-        seconds < 1 ? "1/\(Int((1 / seconds).rounded()))" : String(format: "%g", seconds)
+    /// "1/120" for an exposure in seconds; nil for a value no camera writes (0, negative, infinite: the file's say).
+    nonisolated static func shutter(_ seconds: Double) -> String? {
+        guard seconds.isFinite, seconds > 0, seconds < 100_000, 1 / seconds < 1_000_000 else { return nil }
+        return seconds < 1 ? "1/\(Int((1 / seconds).rounded()))" : String(format: "%g", seconds)
     }
 
     /// A phone-only photo: PhotoKit's facts, and the camera and exposure from the file's header when the file is on
@@ -251,14 +252,16 @@ final class CoreMediaLibrary: MediaLibrary {
         let resource = PHAssetResource.assetResources(for: asset).first { [.photo, .video, .fullSizePhoto].contains($0.type) }
         var d = MediaDetails(fileName: resource?.originalFilename,
                              format: resource.flatMap { UTType($0.uniformTypeIdentifier)?.preferredFilenameExtension?.uppercased() },
-                             fileSize: (resource?.value(forKey: "fileSize") as? NSNumber)?.int64Value,
+                             // shortcut: PhotoKit has no public file size; the private key is asked for only where it exists
+                             fileSize: resource.flatMap { $0.responds(to: NSSelectorFromString("fileSize")) ? ($0.value(forKey: "fileSize") as? NSNumber)?.int64Value : nil },
                              pixelSize: CGSize(width: asset.pixelWidth, height: asset.pixelHeight),
                              latitude: asset.location?.coordinate.latitude, longitude: asset.location?.coordinate.longitude)
         guard asset.mediaType == .image else { return d }
         let options = PHContentEditingInputRequestOptions()
         options.isNetworkAccessAllowed = false
         let url: URL? = await withCheckedContinuation { c in
-            asset.requestContentEditingInput(with: options) { input, _ in c.resume(returning: input?.fullSizeImageURL) }
+            // PhotoKit calls this on its own serial queue: @Sendable, or Swift ties it to the main actor and traps (44c592e)
+            asset.requestContentEditingInput(with: options) { @Sendable input, _ in c.resume(returning: input?.fullSizeImageURL) }
         }
         guard let url, let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let p = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else { return d }
@@ -270,7 +273,7 @@ final class CoreMediaLibrary: MediaLibrary {
         d.focalLength = exif[kCGImagePropertyExifFocalLength] as? Double
         d.exposureBias = exif[kCGImagePropertyExifExposureBiasValue] as? Double
         d.aperture = exif[kCGImagePropertyExifFNumber] as? Double
-        d.shutter = (exif[kCGImagePropertyExifExposureTime] as? Double).map(shutter)
+        d.shutter = (exif[kCGImagePropertyExifExposureTime] as? Double).flatMap(shutter)
         return d
     }
 

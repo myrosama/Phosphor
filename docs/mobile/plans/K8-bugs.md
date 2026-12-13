@@ -429,7 +429,8 @@ circle's full 62 pt frame, and the operator's phone screenshots show the same of
 - **D10** The subtitle in the label colour.
 - **Slip, Simulator only:** my capture of Photos' select menu tapped Photos' own "Hide" by accident. A tap meant
   to close the menu did not close it, and the next tap landed on the menu. Photos asked, and the next tap
-  dismissed the question; nothing was hidden. Menus are now closed by tapping well away from them.
+  dismissed the question; nothing was hidden. Since then the checks close menus low on the screen, away from
+them, and the walk on our app (live account) opens the held photo from its preview instead of closing the menu.
 - **D5** The viewer's back and "…" at Photos' places (16,62 and 342,62; were 20,66 and 338,66). The bottom row's
   centres already matched (52, 822 in both).
 - **D7** Collections and Search put the large title on the buttons' line (`toolbarTitleDisplayMode(.inlineLarge)`),
@@ -478,7 +479,7 @@ Captured on the Simulator with 300 plain test images dated 2019–2021 (added th
 - **Not yet:** the number on Photos' month cards (its meaning is unclear); a card's picture comes from the cloud
   when the photo is on both (the grid prefers the phone).
 
-### D6 built (2026-12-13): the info panel as Photos' (R10)
+### D6 built (2026-12-13): the info panel as Photos' (R10: the panel only; the cloud's metadata is checked below)
 
 - **The cards:**
   - the date as Photos writes it ("Monday • 7 Dec 2026 • 18:22") and the file name;
@@ -499,4 +500,13 @@ Captured on the Simulator with 300 plain test images dated 2019–2021 (added th
   - the caption, keywords and "Adjust", which need editing;
   - the place name for a phone-only photo (it would need Apple's reverse geocoder; the map shows the place);
   - video details (frame rate, codec).
+- **Fixed before the operator used it (advisor and security review, 2026-12-13):**
+  - PhotoKit calls the content-editing handler "on an arbitrary serial queue" (its header). Written in
+    main-actor code, it would have trapped like the backup (`44c592e`); it is `@Sendable` now.
+  - The private file-size key is read only where it exists.
+  - A shutter value of 0, a negative one, infinity or NaN (a file can say anything) divided by zero. It shows a
+    dash now, with `DetailsTests` cases.
+  - Invalid coordinates made MapKit trap; such a place now hides the map.
+  - The map view is made the first time a photo has a place, not with every viewer.
+  - Checked: `testPhonePhotoInfo` opens the phone-only test image's panel (PNG badge, 2400 × 1800, 104 KB).
 

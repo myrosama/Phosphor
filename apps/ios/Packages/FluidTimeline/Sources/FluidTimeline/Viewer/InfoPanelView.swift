@@ -15,9 +15,20 @@ final class InfoPanelView: UIView {
     private let lensLabel = UILabel()
     private let sizeLabel = UILabel()
     private let exposure = UIStackView()
-    private let map = MKMapView()
+    /// Made the first time a photo has a place: a map view is costly, and the viewer is built on every open.
+    private lazy var map: MKMapView = {
+        let map = MKMapView()
+        map.isScrollEnabled = false
+        map.isZoomEnabled = false
+        map.isRotateEnabled = false
+        map.isPitchEnabled = false
+        map.layer.cornerRadius = 12
+        map.layer.cornerCurve = .continuous
+        map.heightAnchor.constraint(equalToConstant: 150).isActive = true
+        return map
+    }()
     private let placeLabel = UILabel()
-    private var mapCard: UIView!
+    private var mapCard: UIStackView!
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -45,19 +56,12 @@ final class InfoPanelView: UIView {
         cameraRow.spacing = 8
         exposure.distribution = .fillEqually
 
-        map.isScrollEnabled = false
-        map.isZoomEnabled = false
-        map.isRotateEnabled = false
-        map.isPitchEnabled = false
-        map.layer.cornerRadius = 12
-        map.layer.cornerCurve = .continuous
-        map.heightAnchor.constraint(equalToConstant: 150).isActive = true
-
         stack.axis = .vertical
         stack.spacing = 12
         stack.addArrangedSubview(card([dateLabel, fileLabel]))
         stack.addArrangedSubview(card([cameraRow, line(), lensLabel, sizeLabel, line(), exposure]))
-        mapCard = card([map, placeLabel])
+        mapCard = card([placeLabel])
+        mapCard.isHidden = true
         stack.addArrangedSubview(mapCard)
         stack.translatesAutoresizingMaskIntoConstraints = false
         scroll.translatesAutoresizingMaskIntoConstraints = false
@@ -78,7 +82,7 @@ final class InfoPanelView: UIView {
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
-    private func card(_ views: [UIView]) -> UIView {
+    private func card(_ views: [UIView]) -> UIStackView {
         let content = UIStackView(arrangedSubviews: views)
         content.axis = .vertical
         content.spacing = 6
@@ -139,8 +143,11 @@ final class InfoPanelView: UIView {
             exposure.addArrangedSubview(label)
         }
 
-        if let lat = details?.latitude, let lon = details?.longitude {
+        // only a real place: a file's coordinates can be anything, and MapKit traps on an invalid region
+        if let lat = details?.latitude, let lon = details?.longitude, lat.isFinite, lon.isFinite,
+           CLLocationCoordinate2DIsValid(CLLocationCoordinate2D(latitude: lat, longitude: lon)) {
             let point = CLLocationCoordinate2D(latitude: lat, longitude: lon)
+            if map.superview == nil { mapCard.insertArrangedSubview(map, at: 0) }
             map.removeAnnotations(map.annotations)
             let pin = MKPointAnnotation()
             pin.coordinate = point

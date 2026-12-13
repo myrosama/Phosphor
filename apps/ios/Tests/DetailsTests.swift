@@ -11,5 +11,11 @@ final class DetailsTests: XCTestCase {
         XCTAssertNil(CoreMediaLibrary.camera(nil, nil))
         XCTAssertEqual(CoreMediaLibrary.shutter(1.0 / 120), "1/120")
         XCTAssertEqual(CoreMediaLibrary.shutter(2), "2")
+        // what a damaged or hostile file can say: shown as missing, never a crash
+        XCTAssertNil(CoreMediaLibrary.shutter(0))
+        XCTAssertNil(CoreMediaLibrary.shutter(-1))
+        XCTAssertNil(CoreMediaLibrary.shutter(.infinity))
+        XCTAssertNil(CoreMediaLibrary.shutter(.nan))
+        XCTAssertNil(CoreMediaLibrary.shutter(1e-300))
     }
 }

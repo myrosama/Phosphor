@@ -30,11 +30,11 @@ final class CompareWithPhotosTests: XCTestCase {
         app.buttons["More"].firstMatch.tap(); sleep(1)
         frames(app, "apple select menu")
         shot(app, "apple-select-menu")
-        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.04)).tap(); sleep(1)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8)).tap(); sleep(1)   // low, away from the menu
         app.buttons["Sort and Filter"].firstMatch.tap(); sleep(1)
         frames(app, "apple filter menu")
         shot(app, "apple-filter-menu")
-        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.04)).tap(); sleep(1)
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8)).tap(); sleep(1)   // low, away from the menu
         app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Show Selected'")).firstMatch.tap(); sleep(2)
         frames(app, "apple show selected")
         shot(app, "apple-show-selected")
@@ -110,8 +110,7 @@ final class CompareWithPhotosTests: XCTestCase {
         middle.press(forDuration: 1.3); sleep(1)
         frames(app, "\(prefix) hold")
         shot(app, "\(prefix)-4-hold")
-        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.04)).tap(); sleep(1)   // the status bar closes the menu
-        middle.tap(); sleep(2)
+        middle.tap(); sleep(2)   // on the held photo's preview: it opens the photo (no blind tap to close the menu)
         frames(app, "\(prefix) viewer")
         shot(app, "\(prefix)-5-viewer")
         middle.tap(); sleep(1)

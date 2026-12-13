@@ -397,6 +397,31 @@ final class LibraryK8Tests: XCTestCase {
         app.buttons["Cancel"].tap(); sleep(1)
     }
 
+    /// D6 on a phone-only photo (the "D50 test" image, newest): the info panel reads PhotoKit and the file's header.
+    /// Nothing is changed.
+    func testPhonePhotoInfo() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(en)"]
+        app.launch()
+        XCTAssert(app.staticTexts["Library"].waitForExistence(timeout: 30))
+        sleep(4)
+        go(to: 5, app)
+        toNewest(app)
+        let bar = min(app.buttons["Library"].frame.minY, app.buttons["Collections"].frame.minY) - 8
+        let tiles = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'Photo,'"))
+        let f = try XCTUnwrap(tiles.allElementsBoundByIndex.map { $0.frame }.filter { !$0.isEmpty && $0.minY < bar }
+            .max { ($0.minY, $0.minX) < ($1.minY, $1.minX) })
+        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: f.midX, dy: (f.minY + min(f.maxY, bar)) / 2)).tap()
+        sleep(2)
+        app.swipeUp(velocity: .slow); sleep(3)
+        shot("phone-info")
+        XCTAssertEqual(app.state, .runningForeground, "the panel took the app down")
+        XCTAssert(app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'PNG'")).firstMatch.exists, "not the phone-only test image's panel")
+        app.swipeDown(velocity: .slow); sleep(1)
+        app.swipeDown(velocity: .fast); sleep(2)
+    }
+
     /// To the newest photos: with the bar folded (D8) the first tap only unfolds it.
     private func toNewest(_ app: XCUIApplication) {
         if !app.buttons["Collections"].exists { app.buttons["Library"].tap(); sleep(1) }
