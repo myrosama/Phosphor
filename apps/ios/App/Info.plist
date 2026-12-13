@@ -6,7 +6,6 @@
 	<array>
 		<string>uz.daemonclient.photos.backup</string>
 		<string>uz.daemonclient.photos.refresh</string>
-		<string>uz.daemonclient.photos.backup.continued.*</string>
 	</array>
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>

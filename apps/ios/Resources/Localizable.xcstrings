@@ -5637,6 +5637,22 @@
         }
       }
     },
+    "The screen stays on while backing up. Leaving the app pauses the backup." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The screen stays on while backing up. Leaving the app pauses the backup."
+          }
+        },
+        "ru" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Во время резервного копирования экран не гаснет. Если выйти из приложения, копирование приостановится."
+          }
+        }
+      }
+    },
     "Back up now" : {
       "localizations" : {
         "en" : {

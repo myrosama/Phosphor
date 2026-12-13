@@ -87,12 +87,10 @@ final class BackupEngine {
 
     var phase: Phase = .idle { didSet { keepAwake() } }
 
-    /// Wie beim Erst-Import in Fotos: Solange gesichert wird, die App offen ist und das iPhone am Strom hängt, sperrt
-    /// sich der Bildschirm nicht – sonst stoppt iOS das Hochladen bei offener App nach der Auto-Sperre.
+    /// While a backup runs with the app open the screen does not lock (the operator, 2026-12-13: it went dark and the
+    /// upload stopped). On battery the low-battery pause (D54) ends the run, and with it this.
     private func keepAwake() {
-        UIDevice.current.isBatteryMonitoringEnabled = true
-        let plugged = UIDevice.current.batteryState == .charging || UIDevice.current.batteryState == .full
-        let on = running && plugged && UIApplication.shared.applicationState == .active
+        let on = running && UIApplication.shared.applicationState == .active
         if UIApplication.shared.isIdleTimerDisabled != on { UIApplication.shared.isIdleTimerDisabled = on }
     }
     var total = 0
@@ -107,10 +105,6 @@ final class BackupEngine {
     var speed: Double = 0
     @ObservationIgnored private var speedSamples: [(at: Date, bytes: UInt64)] = []
     @ObservationIgnored private var sentBefore: UInt64 = 0
-    /// A backup started here, kept going by iOS after the app leaves the screen (iOS 26), its progress on show.
-    @ObservationIgnored private var continued: BGContinuedProcessingTask? { didSet { goesOnInBackground = continued != nil } }
-    /// Whether this run goes on when the app leaves the screen (iOS took the continued task).
-    private(set) var goesOnInBackground = false
     /// Objekte, die (noch) nicht gesichert werden konnten – mit Grund.
     var problems: [String] = []
     var running: Bool { phase == .scanning || phase == .uploading }
@@ -242,51 +236,9 @@ final class BackupEngine {
         }
     }
 
-    /// iOS 26: a backup the person started goes on after the app leaves the screen, with the system's progress.
-    nonisolated static let continuedID = "uz.daemonclient.photos.backup.continued"
 
-    /// Asked for when a run starts with the app on screen (only then does iOS take it).
-    private func requestContinued() {
-        guard continued == nil, UIApplication.shared.applicationState == .active else { return }
-        // registered with its own identifier just before it is asked for (Info.plist allows the `continued.*` family);
-        // submitting one with no handler registered is an assertion in BackgroundTasks, not an error
-        let id = "\(Self.continuedID).\(UUID().uuidString.prefix(8))"
-        let registered = BGTaskScheduler.shared.register(forTaskWithIdentifier: id, using: .main) { t in
-            nonisolated(unsafe) let task = t   // on .main, used only there
-            MainActor.assumeIsolated { BackupEngine.shared.adoptContinued(task) }
-        }
-        guard registered else { return PerfLog.mark("continued backup: not registered") }
-        let r = BGContinuedProcessingTaskRequest(identifier: id, title: String(localized: "Backing up photos"),
-                                                 subtitle: String(localized: "Getting ready…"))
-        r.strategy = .fail
-        do { try BGTaskScheduler.shared.submit(r) } catch { PerfLog.mark("continued backup not taken: \(error.localizedDescription)") }
-    }
-
-    private func adoptContinued(_ t: BGTask) {
-        guard let task = t as? BGContinuedProcessingTask, running else { return t.setTaskCompleted(success: false) }
-        continued = task
-        task.expirationHandler = { Task { @MainActor in
-            // iOS ends it (the person stopped it in the system's view, or it ran out): this run stops too
-            BackupEngine.shared.continued = nil
-            if UIApplication.shared.applicationState != .active { BackupEngine.shared.cancel() }
-        } }
-        updateContinued()
-    }
-
-    /// The system's progress view: photos done of the run, moving with the bytes of the batch on its way.
-    private func updateContinued() {
-        guard let task = continued else { return }
-        let share = sendingBytes.map { $0.total > 0 ? Double($0.sent) / Double($0.total) : 0 } ?? 0
-        task.progress.totalUnitCount = Int64(max(total, 1)) * 100
-        task.progress.completedUnitCount = Int64(finished) * 100 + Int64(share * 100)
-        task.updateTitle(String(localized: "Backing up photos"),
-                         subtitle: String(localized: "\(finished.formatted()) of \(total.formatted())"))
-    }
-
-    private func endContinued() {
-        continued?.setTaskCompleted(success: !Task.isCancelled)
-        continued = nil
-    }
+    /// PhotoKit's objects are immutable snapshots, safe between threads (not marked `Sendable`).
+    private struct Assets: @unchecked Sendable { let list: [PHAsset] }
 
     /// Kurzer Auftrag (iOS gibt ~30 s): neue Fotos prüfen und an die Hintergrund-Übertragung übergeben – die läuft
     /// nach dem Ende des Auftrags im System weiter, `adopt` trägt das Ergebnis später ein.
@@ -365,17 +317,15 @@ final class BackupEngine {
             // Weiterlaufen, wenn die App in den Hintergrund geht (iOS gibt dafür begrenzt Zeit; was nicht fertig wird,
             // gilt als nicht gesichert und kommt beim nächsten Lauf dran)
             let bg = UIApplication.shared.beginBackgroundTask(withName: "backup") {
-                // the short background time is over: stop, unless iOS keeps the backup going (continued task)
+                // the short background time is over: stop (what is prepared goes on in the system's transfers, P4)
                 MainActor.assumeIsolated {
-                    guard BackupEngine.shared.continued == nil else { return }
-                    PerfLog.mark("backup: background time over, stopped (no continued task)")
+                    PerfLog.mark("backup: background time over, stopped")
                     BackupEngine.shared.cancel()
                 }
             }
             await run()
             while rerun, !Task.isCancelled { rerun = false; await run() }
             overriding = false   // "Back up now" was for this run
-            endContinued()
             UIApplication.shared.endBackgroundTask(bg)
         }
     }
@@ -431,24 +381,27 @@ final class BackupEngine {
         }
         loadState(user: me.id)
 
-        let opts = PHFetchOptions()
-        opts.includeHiddenAssets = true
-        opts.includeAllBurstAssets = true
-        // newest first (operator, 2026-12-07): the photos just taken are safe first, an old video waits its turn
-        opts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
-        if !fullLibrary, let cutoff = importCutoff { opts.predicate = NSPredicate(format: "creationDate >= %@", cutoff as NSDate) }
-        let result = PHAsset.fetchAssets(with: opts)
-        var todo: [PHAsset] = []
-        result.enumerateObjects { a, _, _ in
-            if a.mediaType == .image || a.mediaType == .video, self.state[a.localIdentifier] == nil { todo.append(a) }
-        }
+        // the whole library is read off the main thread: ~6,000 photos froze the screen 2.6 s (phone log 2026-12-13)
+        let known = Set(state.keys), cutoff = fullLibrary ? nil : importCutoff
+        let todo = await Task.detached(priority: .utility) { () -> Assets in
+            let opts = PHFetchOptions()
+            opts.includeHiddenAssets = true
+            opts.includeAllBurstAssets = true
+            // newest first (operator, 2026-12-07): the photos just taken are safe first, an old video waits its turn
+            opts.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+            if let cutoff { opts.predicate = NSPredicate(format: "creationDate >= %@", cutoff as NSDate) }
+            var list: [PHAsset] = []
+            PHAsset.fetchAssets(with: opts).enumerateObjects { a, _, _ in
+                if a.mediaType == .image || a.mediaType == .video, !known.contains(a.localIdentifier) { list.append(a) }
+            }
+            return Assets(list: list)
+        }.value.list
         total = todo.count
         PerfLog.mark("backup run: \(todo.count) not backed up\(fullLibrary || importCutoff == nil ? "" : " (after the import cutoff)")")
         let inFlight = await BackgroundUploader.shared.activeLocalIDs()
         background = inFlight.count
         await Self.sweepLeftovers()
         phase = .uploading
-        if total > 0 { requestContinued() }
 
         // Mehrere gleichzeitig: auf langen Strecken mit Paketverlust bringt eine einzelne Verbindung nur einen
         // Bruchteil der Leitung (siehe `parallelUploads`). Reihenfolge bleibt grob nach Aufnahmedatum.
@@ -681,7 +634,7 @@ final class BackupEngine {
         var outcome: BackupOutcome?
         var lastError = ""
         sendingBytes = (0, UInt64(bytes)); sentBefore = 0
-        defer { sendingBytes = nil; updateContinued() }
+        defer { sendingBytes = nil }
         for attempt in 0..<3 where !Task.isCancelled {
             do {
                 outcome = try await CoreBridge.backupBatch(items, dailyCap: dailyCap) { sent, total in
@@ -721,7 +674,6 @@ final class BackupEngine {
         } }
         finished += groups.count
         saveState()
-        updateContinued()
         return true
     }
 
@@ -748,7 +700,6 @@ final class BackupEngine {
         if let first = speedSamples.first, let last = speedSamples.last, last.at.timeIntervalSince(first.at) > 2, last.bytes > first.bytes {
             speed = Double(last.bytes - first.bytes) / last.at.timeIntervalSince(first.at)
         }
-        updateContinued()
     }
 
     /// Ein Objekt des Laufs sichern und zählen. true = Lauf anhalten (pausiert/abgebrochen).

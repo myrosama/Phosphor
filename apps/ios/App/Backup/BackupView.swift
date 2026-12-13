@@ -212,12 +212,8 @@ private struct BackupProgressCard: View {
                         Text("Getting the next photos ready (from iCloud when they are not on this iPhone)…")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
-                    if engine.goesOnInBackground {
-                        Label("Goes on when you leave the app: iOS shows its progress.", systemImage: "checkmark.circle")
-                            .font(.footnote).foregroundStyle(.green)
-                    } else {
-                        Text("Keep the app open: the backup pauses when you leave it.").font(.footnote).foregroundStyle(.orange)
-                    }
+                    Text("The screen stays on while backing up. Leaving the app pauses the backup.")
+                        .font(.footnote).foregroundStyle(.secondary)
                 }
             }
         }

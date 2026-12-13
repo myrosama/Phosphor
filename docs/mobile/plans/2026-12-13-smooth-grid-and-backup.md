@@ -74,6 +74,16 @@ and in the Telegram channel messages get forwarded and deleted while the backup 
   never their parts.
 - **Live progress** (optional): bytes as they are sent, not after each block.
 
+### B1b. Done 2026-12-13 (operator's asks during P1)
+
+- **The screen stays on while a backup uploads with the app open** (it locked and the upload stopped). Before, only
+  while charging; on battery the low-battery pause (D54) ends the run and with it the rule.
+- **The Dynamic Island progress is gone** (the operator: "0 use and so sloppy"): the `BGContinuedProcessingTask`
+  code is removed (iOS rarely granted it: log "no continued task"). Leaving the app pauses the backup until P4.
+- **P1 step 1:** the run's walk over the whole library (PhotoKit enumeration, ~6,000 photos) moved off the main thread
+  (froze the screen 2.6 s at each run start).
+- **Research started for P4** (the operator: "we need a big research"): `docs/research/2026-12-13-background-backup-ios.md`.
+
 ### B2. Settings and information like Photos
 
 Compare our backup screen and settings with the iPhone's Settings → Photos and Photos' own status (profile sheet):
