@@ -39,8 +39,9 @@ final class SignInTests: XCTestCase {
         app.launchEnvironment = ["FOTOS_BACKUP_OFF": "1"]
         app.launch()
         XCTAssert(app.staticTexts["Library"].waitForExistence(timeout: 30), app.debugDescription)
-        // The worker accepts the core's session: the grid fills.
-        XCTAssert(app.collectionViews.cells.firstMatch.waitForExistence(timeout: 30), app.debugDescription)
+        // The worker accepts the core's session: the grid fills (K8's tiles are the grid's accessibility elements).
+        let tiles = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'Photo,' OR label BEGINSWITH 'Video,'"))
+        XCTAssert(tiles.firstMatch.waitForExistence(timeout: 30), app.debugDescription)
 
         // Sign out: the form again, and a new launch stays signed out.
         signOutIfSignedIn(app)
@@ -87,17 +88,18 @@ final class SignInTests: XCTestCase {
         guard app.staticTexts["Library"].waitForExistence(timeout: 8) else { return }
         // the first-run backup question covers the library until it is answered
         if app.buttons["Not Now"].waitForExistence(timeout: 3) { app.buttons["Not Now"].tap(); sleep(1) }
-        // menu entries are buttons or menu items depending on the iOS version: match any element
-        let entry = app.descendants(matching: .any).matching(identifier: "Sign Out").firstMatch
-        for _ in 0..<3 where !entry.exists {
-            app.buttons["More"].firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-            _ = entry.waitForExistence(timeout: 3)
-        }
-        XCTAssert(entry.exists, app.debugDescription)
+        // K8: Sign Out is at the end of Settings, which opens from the library's view options (the filter button)
+        app.buttons["View Options"].tap()
+        let settings = app.descendants(matching: .any).matching(identifier: "Settings").firstMatch
+        XCTAssert(settings.waitForExistence(timeout: 5), app.debugDescription)
+        settings.tap()
+        let entry = app.buttons["Sign Out"].firstMatch
+        for _ in 0..<6 where !(entry.exists && entry.isHittable) { app.swipeUp(velocity: .fast) }
+        XCTAssert(entry.isHittable, app.debugDescription)
         entry.tap()
-        // then the confirmation (an action sheet or a popover)
-        let confirm = app.descendants(matching: .button).matching(identifier: "Sign Out").firstMatch
-        XCTAssert(confirm.waitForExistence(timeout: 5), app.debugDescription)
-        confirm.tap()
+        // then iOS's own question, whose button has the same name: the last one
+        let both = app.buttons.matching(identifier: "Sign Out")
+        XCTAssert(both.element(boundBy: 1).waitForExistence(timeout: 5), app.debugDescription)
+        both.element(boundBy: both.count - 1).tap()
     }
 }
