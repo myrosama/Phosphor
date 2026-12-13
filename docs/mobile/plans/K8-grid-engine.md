@@ -108,6 +108,7 @@ cloud copy goes for good behind the warning; the Linux machine is asked to bring
 drawings of 67–107 ms. Those drawings are longer than the 60 ms window, so the old code would have dropped every
 one while pictures arrived. No hangs at 33 columns in that session; the 00:25 session before the fix had
 290–1,064 ms. Other evidence from the phone's log (2026-12-13 00:25): the cloud index holds 458 photos and the phone 5,771 not backed up, so the year level is nearly all phone photos; hangs of ~300 ms remain at 33 columns. |
+| 2b | **Fix 2026-12-13: the white or black flash between zoom levels** | S | **built, on the phone.** The operator: *"there is still a flashing white or dark between sharp zoom"*. Recorded on the Simulator (`testZoomFlash`, frames analysed for blank grid area): every zoom drew the new level's mosaic blocks from scratch, and each showed the background (white, or black in dark mode) until its first drawing finished, filling in over ~0.4 s. Now finished drawings are kept (24 blocks, ~2 MB each at 3×) by level, place and their first and last photo, and a block shown again uses its drawing in the first frame. A level's first visit after launch still fills in; step 3 (micros and mosaics on disk) removes that. |
 | 3 | The micro store (local packs, both sources), filled in the background; the mosaics drawn from it | L | proposed |
 | 4 | One scheduler with lanes and classes; prefetch in the scroll's direction; sharper tiles only when the scroll slows | M | proposed |
 | 5 | Touch-down prefetch of the preview | S | proposed |

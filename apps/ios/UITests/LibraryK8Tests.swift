@@ -424,6 +424,23 @@ final class LibraryK8Tests: XCTestCase {
         app.swipeDown(velocity: .fast); sleep(2)
     }
 
+    /// The operator, 2026-12-13: "flashing white or dark between sharp zoom". Zooms through the levels with pinches
+    /// and the menu, for a screen recording of the frames in between.
+    func testZoomFlash() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(en)"]
+        app.launch()
+        XCTAssert(app.staticTexts["Library"].waitForExistence(timeout: 30))
+        sleep(4)
+        go(to: 33, app); sleep(3)
+        app.pinch(withScale: 3, velocity: 4); sleep(3)    // 33 -> 15, first visit
+        go(to: 33, app); sleep(3)                          // back out
+        app.pinch(withScale: 3, velocity: 4); sleep(3)    // 33 -> 15 again: its blocks come from the cache
+        app.pinch(withScale: 3, velocity: 4); sleep(3)    // 15 -> 5
+        go(to: 15, app); sleep(3)                          // back to 15 through the menu
+    }
+
     /// To the newest photos: with the bar folded (D8) the first tap only unfolds it.
     private func toNewest(_ app: XCUIApplication) {
         if !app.buttons["Collections"].exists { app.buttons["Library"].tap(); sleep(1) }

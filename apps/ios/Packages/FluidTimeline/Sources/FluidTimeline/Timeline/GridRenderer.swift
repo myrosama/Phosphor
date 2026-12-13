@@ -216,6 +216,31 @@ final class GridRenderer {
     private nonisolated static let drawQueue = DispatchQueue(label: "FluidTimeline.Mosaic", qos: .userInitiated, attributes: .concurrent)
     private static let emptyCell = UIColor(white: 0.5, alpha: 0.18).cgColor   // a tile's own placeholder
 
+    /// Finished block drawings, by level, place and the photos they hold. A level a zoom comes back to shows them in
+    /// its first frame; drawn anew each time, its blocks were empty (the background) until drawn: the white or black
+    /// flash between levels (the operator, 2026-12-13; recorded on the Simulator). About 2 MB a block at 3×.
+    fileprivate struct BlockKey: Hashable { let columns: Int; let index: Int; let first: String; let last: String }
+    private static var blockCache: [BlockKey: CGImage] = [:]
+    private static var blockOrder: [BlockKey] = []
+    private static let blockCacheSize = 24
+
+    private func blockKey(_ index: Int) -> BlockKey? {
+        guard let delegate else { return nil }
+        let rows = chunkRowRange(index)
+        guard let first = layout.index(row: rows.lowerBound, column: 0),
+              let last = (rows.lowerBound..<rows.upperBound).reversed().lazy
+                  .compactMap({ row in (0..<self.layout.columns).reversed().lazy.compactMap { self.layout.index(row: row, column: $0) }.first }).first
+        else { return nil }
+        return BlockKey(columns: layout.columns, index: index, first: delegate.rendererItem(at: first).id,
+                        last: delegate.rendererItem(at: last).id)
+    }
+
+    private static func keep(_ image: CGImage, for key: BlockKey) {
+        if blockCache.updateValue(image, forKey: key) == nil { blockOrder.append(key) }
+        else if let i = blockOrder.firstIndex(of: key) { blockOrder.remove(at: i); blockOrder.append(key) }
+        while blockOrder.count > blockCacheSize { blockCache[blockOrder.removeFirst()] = nil }
+    }
+
     private func updateMosaics(rows: Range<Int>) {
         let wanted: Set<Int> = rows.isEmpty ? [] : Set((rows.lowerBound / chunkRows)...((rows.upperBound - 1) / chunkRows))
         for (index, chunk) in chunks where !wanted.contains(index) {
@@ -247,6 +272,8 @@ final class GridRenderer {
         chunks[index] = chunk
         layer.addSublayer(chunk.layer)
         place(chunk)
+        chunk.key = blockKey(index)
+        if let key = chunk.key, let drawn = Self.blockCache[key] { chunk.setContents(drawn) }   // no empty first frame
         // what is at hand first, the rest as it comes
         for row in chunkRowRange(index) {
             for column in 0..<layout.columns {
@@ -308,6 +335,7 @@ final class GridRenderer {
                     guard let self, let chunk, self.chunks[chunk.index] === chunk else { return }
                     chunk.rendering = false
                     chunk.setContents(image.value)
+                    if let drawn = image.value, let key = chunk.key { Self.keep(drawn, for: key) }
                     chunk.longestDrawing = max(chunk.longestDrawing, CACurrentMediaTime() - started)
                     if chunk.dirty { chunk.dirty = false; self.draw(chunk) } else if chunk.arrived.count >= chunk.asked { chunk.report(left: false) }
                 }
@@ -344,6 +372,8 @@ private final class Chunk {
     var requests: [any MediaRequest] = []
     var drawPending = false
     var rendering = false
+    /// Its place in the drawing cache (level, index, first and last photo).
+    var key: GridRenderer.BlockKey?
     /// Pictures arrived while drawing: once more when it is done.
     var dirty = false
     // for the log: how long the block took to fill, and its slowest drawing
