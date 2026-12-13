@@ -96,6 +96,8 @@ final class CompareWithPhotosTests: XCTestCase {
         app.buttons["Library"].tap(); sleep(2)
         app.buttons["Library"].tap(); sleep(3)     // again: the newest end
         app.swipeDown(velocity: .slow); sleep(3)   // folds
+        app.swipeUp(velocity: .fast); sleep(3)     // back to the newest end: unfolds (the operator's case)
+        app.swipeDown(velocity: .slow); sleep(3)   // folds again
         app.buttons["Library"].tap(); sleep(3)      // the circle: unfolds
     }
 

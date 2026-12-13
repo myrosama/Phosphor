@@ -58,11 +58,9 @@ struct GlassTabBar: View {
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel(Text(title(.library)))
-                            // after the tab's own icon has gone: both showed side by side for ~0.1 s (recorded)
-                            .transition(.opacity.animation(.easeIn(duration: 0.15).delay(0.1)))
+                            .transition(Self.swap)
                         } else {
-                            // out quickly: the circle's icon comes in at the left while the tab's goes (no double icon)
-                            tabs.transition(.opacity.animation(.easeOut(duration: 0.12)))
+                            tabs.transition(Self.swap)
                         }
                     }
                     .frame(width: folded ? 48 : Self.tabsWidth, height: folded ? 48 : 62, alignment: .leading)
@@ -115,6 +113,11 @@ struct GlassTabBar: View {
 
     private static let tabs: [Tab] = [.library, .collections]
     private static let itemWidth: CGFloat = 96
+    /// Folding and unfolding, the tabs and the circle swap inside one glass: what leaves goes at once, what comes waits
+    /// until it has gone. With one timing both ways, the Library icon showed twice for a moment (the operator, at the
+    /// bottom, 2026-12-13).
+    private static let swap = AnyTransition.asymmetric(insertion: .opacity.animation(.easeIn(duration: 0.15).delay(0.1)),
+                                                       removal: .opacity.animation(.easeOut(duration: 0.08)))
     private static var tabsWidth: CGFloat { itemWidth * CGFloat(tabs.count) + 8 }
 
     /// As in Photos on iOS 26: the selected tab sits on a soft platter; pressing lifts it into a clear glass lens that
