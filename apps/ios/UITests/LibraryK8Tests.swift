@@ -438,7 +438,7 @@ final class LibraryK8Tests: XCTestCase {
         go(to: 33, app); sleep(3)                          // back out
         app.pinch(withScale: 3, velocity: 4); sleep(3)    // 33 -> 15 again: its blocks come from the cache
         app.pinch(withScale: 3, velocity: 4); sleep(3)    // 15 -> 5
-        go(to: 15, app); sleep(3)                          // back to 15 through the menu
+        go(to: 15, app); sleep(15)                         // back to 15 through the menu; its last pictures come after the screen's
     }
 
     /// To the newest photos: with the bar folded (D8) the first tap only unfolds it.

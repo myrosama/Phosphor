@@ -290,6 +290,7 @@ final class CoreMediaLibrary: MediaLibrary {
     private func cloudRequest(_ id: String, kind: MediaImageKind, size: ImmichClient.Size,
                               handler: @escaping @MainActor (CGImage, Bool) -> Void) -> any MediaRequest {
         if case .original(let zoomed) = kind { return original(id, zoomed: zoomed, handler: handler) }
+        if case .thumbnail(let p) = kind, p <= 96 { return miniRequest(id, handler: handler) }
         // the viewer's neighbours come after the photo on screen (the core's `next` class, as the old app's prefetch)
         let next: Bool = if case .full = kind { viewerFocus.map { $0 != id } ?? false } else { false }
         let cache = ImageCache.shared
@@ -300,6 +301,26 @@ final class CoreMediaLibrary: MediaLibrary {
             let stand = twin[id].flatMap { cache.get("\($0)-\(ImmichClient.Size.thumbnail.rawValue)") } ?? cache.placeholder(id)
             if let stand = stand?.cgImage { handler(stand, false) }
             guard let img = await cache.load(id, size, next: next), !Task.isCancelled, let cg = img.cgImage else { return }
+            handler(cg, true)
+        }
+        return Request(task: task)
+    }
+
+    /// The year and month levels (96 px): the tile-sized copy kept on the phone (~2 KB, as Photos' thumbnail tables),
+    /// its thumbnail fetched four at a time, after what is on screen, when the phone has none. Each asked the server
+    /// for its whole thumbnail, decoded whole: ~2,300 requests a year-level screen, too many to keep in memory, so
+    /// asked again on every zoom; on mobile data they held back the viewer (the operator's recording, 2026-12-13).
+    // shortcut: the copy is 72 px, the 15-column level's squares ~86 px on a Pro Max (slightly soft); a 96 px copy
+    // if the operator sees it
+    private func miniRequest(_ id: String, handler: @escaping @MainActor (CGImage, Bool) -> Void) -> any MediaRequest {
+        let cache = ImageCache.shared
+        let task = Task { @MainActor in
+            await Task.yield()   // the handler never runs before this method returns
+            if let img = cache.mini(id)?.cgImage { return handler(img, true) }
+            var img = await cache.loadMini(id)
+            if img == nil, !Task.isCancelled { img = await cache.fetchMini(id) }
+            if img == nil, !Task.isCancelled { img = await cache.load(id, .thumbnail) }   // no hash, so no small copy (videos)
+            guard let cg = img?.cgImage, !Task.isCancelled else { return }
             handler(cg, true)
         }
         return Request(task: task)

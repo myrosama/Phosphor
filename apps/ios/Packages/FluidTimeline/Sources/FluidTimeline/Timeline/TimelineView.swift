@@ -83,6 +83,10 @@ public final class TimelineView: UIView {
     private let store = ThumbnailStore()
     private var renderers: [GridRenderer] = []
     private var retiring: [Retiring] = []
+    /// A level kept fully on screen over the one replacing it until that one is drawn: a zoom never shows an empty
+    /// frame (the operator's flash between levels, recorded on the phone 2026-12-13).
+    private var holding: Retiring?
+    private var holdStarted: CFTimeInterval = 0
     private var hiddenIndex: Int?
     private var needsConfiguration = true
     private var hasPositioned = false
@@ -195,6 +199,7 @@ public final class TimelineView: UIView {
     private func removeAllRenderers() {
         for renderer in renderers { renderer.tearDown() }
         for item in retiring { item.renderer.tearDown() }
+        holding?.renderer.tearDown(); holding = nil
         renderers.removeAll()
         retiring.removeAll()
     }
@@ -283,9 +288,45 @@ public final class TimelineView: UIView {
             renderer.apply(placement, viewport: bounds)
             kept.append(renderer)
         }
-        for renderer in renderers where !kept.contains(where: { $0 === renderer }) { renderer.tearDown() }
+        // The level underneath (the denser) still being drawn: what is over it stays fully visible instead of fading,
+        // and a level leaving is held over it until it is drawn. Else the screen showed the background for ~0.2 s.
+        let drawn = kept.first?.isReady ?? true
+        for renderer in renderers where !kept.contains(where: { $0 === renderer }) {
+            if !drawn, holding == nil, var placement = renderer.lastPlacement {
+                placement.opacity = 1
+                renderer.layer.zPosition = 10
+                holding = Retiring(renderer: renderer, placement: placement, offset: engine.contentOffsetY)
+                holdStarted = CACurrentMediaTime()
+                // never longer than this: pictures that do not come must not freeze the zoom on the old level
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in if self?.holding != nil { self?.refresh() } }
+            } else {
+                renderer.tearDown()
+            }
+        }
         renderers = kept
         for (z, renderer) in kept.enumerated() { renderer.layer.zPosition = CGFloat(z) }
+        if !drawn { for renderer in kept.dropFirst() { renderer.layer.opacity = 1 } }
+        if let held = holding {
+            if drawn || CACurrentMediaTime() - holdStarted >= 0.39 {
+                holding = nil
+                let fade = CABasicAnimation(keyPath: "opacity")
+                fade.fromValue = 1
+                fade.toValue = 0
+                fade.duration = 0.15
+                var placement = held.placement
+                placement.opacity = 0
+                held.renderer.layer.add(fade, forKey: "retire")
+                retiring.append(Retiring(renderer: held.renderer, placement: placement, offset: held.offset))
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                    self?.retiring.removeAll { $0.renderer === held.renderer }
+                    held.renderer.tearDown()
+                }
+            } else {
+                var placement = held.placement
+                placement.origin.y -= engine.contentOffsetY - held.offset
+                held.renderer.apply(placement, viewport: bounds)
+            }
+        }
 
         for item in retiring {
             var placement = item.placement
@@ -619,6 +660,11 @@ extension TimelineView: GridRendererDelegate {
 
     func rendererImage(for id: String, tier: Int) -> (image: CGImage, isExact: Bool)? {
         store.bestImage(for: id, tier: tier)
+    }
+
+    func rendererDrew(_ renderer: GridRenderer) {
+        // a level held for this one can now go: redraw (at rest no frame would come)
+        if holding != nil { refresh() }
     }
 
     func rendererIsSelected(at index: Int) -> Bool {

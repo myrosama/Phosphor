@@ -8,6 +8,8 @@ protocol GridRendererDelegate: AnyObject {
     func rendererImage(for id: String, tier: Int) -> (image: CGImage, isExact: Bool)?
     func rendererLoad(at index: Int, id: String, tier: Int, handler: @escaping @MainActor (CGImage) -> Void) -> any MediaRequest
     func rendererIsSelected(at index: Int) -> Bool
+    /// A block got its drawing: a level held on screen for this one may go (`isReady`).
+    func rendererDrew(_ renderer: GridRenderer)
 }
 
 /// Draws one zoom level.
@@ -76,6 +78,7 @@ final class GridRenderer {
         updateVisibleCells(placement, viewport: viewport)
         layer.position = CGPoint(x: placement.origin.x, y: placement.origin.y + CGFloat(baseRow) * placement.pitch)
         layer.setAffineTransform(CGAffineTransform(scaleX: placement.scale, y: placement.scale))
+        lastPlacement = placement
         layer.opacity = Float(placement.opacity)
     }
 
@@ -195,6 +198,9 @@ final class GridRenderer {
     }
 
     func tearDown() {
+        if cacheHits + cacheMisses > 0 {
+            TimelineView.log?("mosaic level \(layout.columns): \(cacheHits) of \(cacheHits + cacheMisses) blocks from the cache")
+        }
         for tile in tiles.values { tile.reset() }
         tiles.removeAll()
         pool.removeAll()
@@ -216,6 +222,12 @@ final class GridRenderer {
     private nonisolated static let drawQueue = DispatchQueue(label: "FluidTimeline.Mosaic", qos: .userInitiated, attributes: .concurrent)
     private static let emptyCell = UIColor(white: 0.5, alpha: 0.18).cgColor   // a tile's own placeholder
 
+    /// The placement last applied: a level held on screen keeps it.
+    private(set) var lastPlacement: ZoomEngine.Placement?
+
+    /// Every block on screen has a drawing. Tile levels count as drawn (their tiles have placeholders).
+    var isReady: Bool { !level.isOverview || chunks.values.allSatisfy { $0.layer.contents != nil } }
+
     /// Finished block drawings, by level, place and the photos they hold. A level a zoom comes back to shows them in
     /// its first frame; drawn anew each time, its blocks were empty (the background) until drawn: the white or black
     /// flash between levels (the operator, 2026-12-13; recorded on the Simulator). About 2 MB a block at 3×.
@@ -223,6 +235,7 @@ final class GridRenderer {
     private static var blockCache: [BlockKey: CGImage] = [:]
     private static var blockOrder: [BlockKey] = []
     private static let blockCacheSize = 24
+    private var cacheHits = 0, cacheMisses = 0
 
     private func blockKey(_ index: Int) -> BlockKey? {
         guard let delegate else { return nil }
@@ -273,7 +286,7 @@ final class GridRenderer {
         layer.addSublayer(chunk.layer)
         place(chunk)
         chunk.key = blockKey(index)
-        if let key = chunk.key, let drawn = Self.blockCache[key] { chunk.setContents(drawn) }   // no empty first frame
+        if let key = chunk.key, let drawn = Self.blockCache[key] { chunk.setContents(drawn); cacheHits += 1 } else { cacheMisses += 1 }   // no empty first frame
         // what is at hand first, the rest as it comes
         for row in chunkRowRange(index) {
             for column in 0..<layout.columns {
@@ -327,8 +340,9 @@ final class GridRenderer {
             }
         }
         chunk.rendering = true
-        let work = SendableBox(cells), empty = Self.emptyCell, started = CACurrentMediaTime()
+        let work = SendableBox(cells), empty = Self.emptyCell, started = CACurrentMediaTime(), gone = chunk.gone
         Self.drawQueue.async {
+            guard !gone.value else { return }   // scrolled or zoomed away before its turn
             let image = SendableBox(Self.render(work.value, size: size, empty: empty))
             DispatchQueue.main.async { [weak self, weak chunk] in
                 MainActor.assumeIsolated {
@@ -336,6 +350,7 @@ final class GridRenderer {
                     chunk.rendering = false
                     chunk.setContents(image.value)
                     if let drawn = image.value, let key = chunk.key { Self.keep(drawn, for: key) }
+                    self.delegate?.rendererDrew(self)
                     chunk.longestDrawing = max(chunk.longestDrawing, CACurrentMediaTime() - started)
                     if chunk.dirty { chunk.dirty = false; self.draw(chunk) } else if chunk.arrived.count >= chunk.asked { chunk.report(left: false) }
                 }
@@ -361,6 +376,14 @@ final class GridRenderer {
     }
 }
 
+/// A flag set on the main thread and read on the drawing queue.
+private final class Flag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var on = false
+    var value: Bool { lock.withLock { on } }
+    func set() { lock.withLock { on = true } }
+}
+
 /// A block of rows of an overview level, drawn as one bitmap.
 @MainActor
 private final class Chunk {
@@ -372,6 +395,8 @@ private final class Chunk {
     var requests: [any MediaRequest] = []
     var drawPending = false
     var rendering = false
+    /// Set when the block leaves: its drawing, not started yet, is skipped.
+    let gone = Flag()
     /// Its place in the drawing cache (level, index, first and last photo).
     var key: GridRenderer.BlockKey?
     /// Pictures arrived while drawing: once more when it is done.
@@ -433,6 +458,7 @@ private final class Chunk {
     }
 
     func cancel() {
+        gone.set()
         requests.forEach { $0.cancel() }
         requests = []
         layer.removeFromSuperlayer()
