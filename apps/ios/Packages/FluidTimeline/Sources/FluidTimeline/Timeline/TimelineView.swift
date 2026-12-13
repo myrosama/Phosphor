@@ -176,6 +176,7 @@ public final class TimelineView: UIView {
     }
 
     private func libraryDidChange() {
+        GridRenderer.forgetDrawings()
         reloadData()
         layoutIfNeeded()
         delegate?.timelineViewDidReload(self)
@@ -292,11 +293,11 @@ public final class TimelineView: UIView {
             renderer.apply(placement, viewport: bounds)
             kept.append(renderer)
         }
-        // The level underneath (the denser) still being drawn: what is over it stays fully visible instead of fading,
-        // and a level leaving is held over it until it is drawn. Else the screen showed the background for ~0.2 s.
+        // A level leaving after the gesture is held over the new one until that one is drawn (at most 0.4 s); never
+        // while the fingers move (it froze there, Gate 3). Undrawn blocks show the tiles' grey meanwhile.
         let drawn = kept.first?.isReady ?? true
         for renderer in renderers where !kept.contains(where: { $0 === renderer }) {
-            if !drawn, holding == nil, var placement = renderer.lastPlacement {
+            if !drawn, holding == nil, engine.phase != .tracking, var placement = renderer.lastPlacement {
                 placement.opacity = 1
                 renderer.layer.zPosition = 10
                 holding = Retiring(renderer: renderer, placement: placement, offset: engine.contentOffsetY)
@@ -309,7 +310,6 @@ public final class TimelineView: UIView {
         }
         renderers = kept
         for (z, renderer) in kept.enumerated() { renderer.layer.zPosition = CGFloat(z) }
-        if !drawn { for renderer in kept.dropFirst() { renderer.layer.opacity = 1 } }
         if let held = holding {
             if drawn || CACurrentMediaTime() - holdStarted >= 0.39 {
                 holding = nil

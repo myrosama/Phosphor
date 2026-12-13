@@ -312,6 +312,12 @@ async fn every_photo_is_created_once_and_nothing_is_left_in_the_chat() {
             batches[0].len(),
             "seed {seed}: {again:?}"
         );
+        // its lost answers' copies too: by the tidy-up after the run, as the app calls it
+        for _ in 0..20 {
+            if core.tidy_lost_sends().await.is_ok() {
+                break;
+            }
+        }
         let after = fake.snapshot();
         assert_eq!(after.assets.len(), n);
         assert_eq!(
@@ -467,6 +473,40 @@ async fn a_batch_called_from_outside_any_runtime_works() {
         let _ = tx.send(block_on(c.backup_batch(items, None)));
     });
     assert_eq!(rx.await.unwrap().unwrap().created.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_tidy_up_called_from_outside_any_runtime_searches_and_cleans() {
+    // lost answers leave copies to search for; the app calls the tidy-up from a plain thread (Gate 3, 2026-12-13: its
+    // Telegram calls ran on the caller, and with no runtime there they never reached Telegram)
+    let mut rng = Rng::new(5);
+    let fake = Fake::start(
+        5,
+        Faults {
+            encrypted: true,
+            drop_after_send: 0.5,
+            ..Faults::default()
+        },
+    )
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let core = std::sync::Arc::new(started(dir.path(), &fake).await);
+    let items: Vec<BatchItem> = (0..6)
+        .map(|n| item(dir.path(), &mut rng, n, false).0)
+        .collect();
+    backed_up(&core, &items, 5).await;
+    assert_eq!(fake.snapshot().stats.forwards, 0, "a batch searched");
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let c = core.clone();
+    std::thread::spawn(move || {
+        assert!(tokio::runtime::Handle::try_current().is_err());
+        let _ = tx.send(block_on(c.tidy_lost_sends()));
+    });
+    let tidied = rx.await.unwrap().unwrap();
+    assert!(tidied >= 1, "nothing to tidy: pick a seed with lost answers");
+    assert!(fake.snapshot().stats.forwards > 0, "the search never reached Telegram");
+    // done once: a second call finds nothing left to search
+    assert_eq!(core.tidy_lost_sends().await.unwrap(), 0);
 }
 
 /// The smallest executor: polls on this thread, parks until woken.

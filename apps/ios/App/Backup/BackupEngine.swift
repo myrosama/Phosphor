@@ -265,7 +265,8 @@ final class BackupEngine {
         } }
         Task {
             if !paused { await run() }
-            await CoreBridge.backupTidy()
+            // the nightly tidy-up: the one the run started, else one now (never two at once)
+            if let t = tidying { await t.value } else if !paused { await CoreBridge.backupTidy() }
             await OfflineSync.shared.runAndWait()      // danach Vorschauen fürs Offline-Blättern nachladen
             t.setTaskCompleted(success: phase == .done)
             schedule()
@@ -305,11 +306,11 @@ final class BackupEngine {
         if running { rerun = true } else { start() }
     }
 
-    /// The tidy-up after a finished run (`CoreBridge.backupTidy`); a new run stops it.
-    @ObservationIgnored private var tidying: Task<Void, Never>?
+    /// The tidy-up after a run that sent something (`CoreBridge.backupTidy`). A new run's first batch makes it give
+    /// way inside the core: a call into the core cannot be cancelled from here.
+    @ObservationIgnored fileprivate(set) var tidying: Task<Void, Never>?
 
     func start() {
-        tidying?.cancel(); tidying = nil
         guard !running, !paused else { return }
         hold = currentHold()
         guard hold == nil else { overriding = false; return }
@@ -423,7 +424,10 @@ final class BackupEngine {
             lastRun = Date(); UserDefaults.standard.set(lastRun, forKey: "backup.lastRun")
             storedPending = max(0, total - uploaded - duplicates); UserDefaults.standard.set(storedPending, forKey: "backup.pending")
             if phase == .uploading { phase = Task.isCancelled ? .idle : .done }
-            if !Task.isCancelled, finished == total { tidying = Task { await CoreBridge.backupTidy() } }
+            // only after a run that sent something; it gives way in the core to the next run's first batch
+            if !Task.isCancelled, total > 0, finished == total, tidying == nil {
+                tidying = Task { await CoreBridge.backupTidy(); BackupEngine.shared.tidying = nil }
+            }
             return
         }
         var next = 0

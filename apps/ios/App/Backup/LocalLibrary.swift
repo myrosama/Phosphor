@@ -207,11 +207,19 @@ final class LocalPending {
         if b.values.contains(.processing) { reloadSoon() }
     }
 
+    /// How long `reloadSoon` waits: 6 s after new uploads, doubling to 60 s while the same photos still wait for their
+    /// cloud copies. Every 6 s through a long backup was a library reload (worker reads) and a rescan each time.
+    @ObservationIgnored private var reloadDelay: Double = 6
+    @ObservationIgnored private var lastProcessing: Set<String> = []
+
     /// Nach einem Upload: der Server braucht ein paar Sekunden (Vorschau, Metadaten) → dann neueste Monate nachladen.
     func reloadSoon() {
         guard reloadTask == nil else { return }
+        let processing = Set(badges.filter { $0.value == .processing }.keys)
+        reloadDelay = processing == lastProcessing ? min(reloadDelay * 2, 60) : 6
+        lastProcessing = processing
         reloadTask = Task { @MainActor in
-            try? await Task.sleep(for: .seconds(6))
+            try? await Task.sleep(for: .seconds(reloadDelay))
             guard !Task.isCancelled else { return }   // cleared at sign-out: no reload of the old account
             reloadTask = nil
             await timeline?.reload()

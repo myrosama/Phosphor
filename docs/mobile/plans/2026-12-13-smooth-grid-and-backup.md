@@ -49,6 +49,21 @@ and in the Telegram channel messages get forwarded and deleted while the backup 
    until the scroll or zoom ends (`userBusy`).
 5. **Every frame inside its budget** (8 ms at 120 Hz), measured by A2 at 40,000 photos.
 
+### Gate 3, 2026-12-13 (two independent reviews of 76a1d8e8..6bbe99fd)
+
+| Finding | Severity | Fix (verified) |
+|---|---|---|
+| The tidy-up's Telegram calls ran on the caller's thread: from the app (no runtime) they never reached Telegram, so lost sends' copies were never deleted | MEDIUM (security) | `tidy_lost_sends` runs on the core's runtime (`self.run`); new test `the_tidy_up_called_from_outside_any_runtime_searches_and_cleans` (plain thread, asserts forwards happened) |
+| No account check before deleting by message id; kept going after sign-out | MEDIUM (security) | `signed_in_as` after `telegram()`; stops when `alive` drops |
+| "A new run stops the tidy-up" was false (a Swift cancel never reaches the core); two tidy-ups at once in the night task; one after every empty run; it competed with batches on the 3.5 s pacer | HIGH (spec) + LOW (security) | the core checks between messages and gives way to any batch that claims a folder; claims each folder it tidies; the app starts it only after a run that sent something, and the night task waits for that one |
+| The hold forced a level to full opacity mid-pinch (pops) and froze a held level under moving fingers | MEDIUM (spec) | no override; the hold only after the gesture; undrawn blocks show the tiles' grey (`Chunk` background), never the white or black behind |
+| "Finger moving" could stay set forever (thumbnail fill blocked) | MEDIUM (spec) | `userBusy` lasts at most 15 s per start |
+| Block drawings never cleared (another account's mosaics in memory) | LOW (security) | cleared on every library change and on a memory warning |
+| `-DCSampleLibrary` in release builds | LOW (security) | debug builds only, capped |
+| Tracked LOWs, not fixed yet | LOW | the 48 h window counts from the batch's end, not the lost send; copies found but whose delete failed are not retried; `miniRequest` lost the ThumbHash and just-backed-up stand-ins; a cache hit is redrawn at once even when the picture store is empty |
+
+Checks after the fixes: 324 core tests, the dc-sim batch simulation (7, incl. the new one), 38 app tests, the Simulator zoom checks (`testMosaicLevels`, `testZoomFlash`, `testOverviewEnd`). Found while checking, older than these changes (same on 52579ebe): the 15 → 5 zoom stutters on the Simulator, 104–197 ms/s with frames of 164–236 ms: next under P2.
+
 ## B. Backup like a professional app
 
 ### B1. Found so far

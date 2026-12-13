@@ -248,7 +248,19 @@ final class GridRenderer {
                         last: delegate.rendererItem(at: last).id)
     }
 
+    /// Every kept drawing goes: the library changed (another account, a sign-out) or memory is short.
+    static func forgetDrawings() {
+        blockCache.removeAll()
+        blockOrder.removeAll()
+    }
+
+    private static let memoryWatch: Void = {
+        _ = NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil,
+                                                   queue: .main) { _ in MainActor.assumeIsolated { forgetDrawings() } }
+    }()
+
     private static func keep(_ image: CGImage, for key: BlockKey) {
+        _ = memoryWatch
         if blockCache.updateValue(image, forKey: key) == nil { blockOrder.append(key) }
         else if let i = blockOrder.firstIndex(of: key) { blockOrder.remove(at: i); blockOrder.append(key) }
         while blockOrder.count > blockCacheSize { blockCache[blockOrder.removeFirst()] = nil }
@@ -423,6 +435,8 @@ private final class Chunk {
 
     init(index: Int) {
         self.index = index
+        // not drawn yet: the grey a tile shows before its picture, never the screen's white or black behind
+        layer.backgroundColor = UIColor(white: 0.5, alpha: 0.18).cgColor
         layer.anchorPoint = .zero
         layer.contentsGravity = .resize
         layer.actions = ["contents": NSNull(), "position": NSNull(), "bounds": NSNull()]

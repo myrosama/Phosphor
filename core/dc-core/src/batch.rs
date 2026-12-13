@@ -295,42 +295,70 @@ impl Core {
     /// 48 h (Telegram's delete window) with a lost send, the copies that send
     /// may have left are searched for and deleted. At night, on power, or with
     /// no backup running: a search forwards message after message, one every
-    /// 3.5 s. Returns how many batches it tidied; a pause or a network failure
-    /// stops it, the rest waits for the next time.
+    /// 3.5 s. It gives way at once to a batch that starts and stops at sign-out
+    /// (between messages: the app cannot cancel a call into the core). Returns
+    /// how many batches it tidied; the rest waits for the next time.
     pub async fn tidy_lost_sends(&self) -> Result<usize, CoreError> {
-        const DELETE_WINDOW: std::time::Duration = std::time::Duration::from_secs(48 * 3600);
-        let (worker, _, _) = self.library()?;
+        let (worker, _, alive) = self.library()?;
         let telegram = self.telegram().await?;
+        // one account's journals never with another account's bot (a switch between the two reads)
+        self.signed_in_as(&worker)?;
         let root = uploads_dir(self.data_dir(), &worker);
-        let Ok(entries) = std::fs::read_dir(&root) else {
-            return Ok(0);
-        };
-        let mut tidied = 0;
-        for entry in entries.flatten() {
-            let dir = entry.path();
-            if !entry.file_name().to_string_lossy().starts_with("v2-")
-                || crate::upload::lock(self.uploading()).contains(&dir)
-            {
-                continue;
-            }
-            let path = dir.join("journal.json");
-            let young = std::fs::metadata(&path)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.elapsed().ok())
-                .is_some_and(|age| age <= DELETE_WINDOW);
-            let Ok(Some(mut journal)) = read_journal(&path) else {
-                continue;
-            };
-            if !young || journal.created.is_none() || journal.lost.is_empty() || journal.swept.is_some() {
-                continue;
-            }
-            let outcome = outcome(&journal);
-            clean_up(&telegram, &mut journal, &path, &outcome, true).await?;
-            tidied += 1;
-        }
-        Ok(tidied)
+        // on the core's runtime: the app's calls are not on one (Gate 3, 2026-12-13)
+        self.run(tidy_lost(telegram, root, self.uploading().clone(), alive))
+            .await?
     }
+}
+
+async fn tidy_lost(
+    telegram: Arc<Telegram>,
+    root: PathBuf,
+    uploading: Arc<std::sync::Mutex<std::collections::HashSet<PathBuf>>>,
+    alive: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<usize, CoreError> {
+    const DELETE_WINDOW: std::time::Duration = std::time::Duration::from_secs(48 * 3600);
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return Ok(0);
+    };
+    // a batch that starts (any folder claimed but the one being tidied) or a sign-out: stop
+    let keep_going = |mine: usize| {
+        alive.load(std::sync::atomic::Ordering::SeqCst) && crate::upload::lock(&uploading).len() <= mine
+    };
+    let mut tidied = 0;
+    for entry in entries.flatten() {
+        if !keep_going(0) {
+            break;
+        }
+        let dir = entry.path();
+        if !entry.file_name().to_string_lossy().starts_with("v2-") {
+            continue;
+        }
+        let path = dir.join("journal.json");
+        let young = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age <= DELETE_WINDOW);
+        let Ok(Some(mut journal)) = read_journal(&path) else {
+            continue;
+        };
+        if !young || journal.created.is_none() || journal.lost.is_empty() || journal.swept.is_some() {
+            continue;
+        }
+        // claimed like a batch, so a batch's own clean-up never rewrites this journal meanwhile
+        if !crate::upload::lock(&uploading).insert(dir.clone()) {
+            continue;
+        }
+        let outcome = outcome(&journal);
+        let done = clean_up(&telegram, &mut journal, &path, &outcome, Some(&|| keep_going(1))).await;
+        crate::upload::lock(&uploading).remove(&dir);
+        match done {
+            Ok(true) => tidied += 1,
+            Ok(false) => break, // gave way
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(tidied)
 }
 
 /// Everything a batch's task needs, owned: it runs on the core's runtime.
@@ -519,8 +547,8 @@ impl Batch {
             write_atomically(&journal_path, &to_json(&journal)?)?;
         }
         // the photos are in the library: a clean-up that fails now waits for a later run (`tidy`)
-        match clean_up(telegram, &mut journal, &journal_path, &outcome, false).await {
-            Ok(()) => finish(&mut journal, &journal_path, dir)?,
+        match clean_up(telegram, &mut journal, &journal_path, &outcome, None).await {
+            Ok(_) => finish(&mut journal, &journal_path, dir)?,
             Err(e) => log::warn!("a backup's clean-up waits for the next run: {e}"),
         }
         Ok(outcome)
@@ -531,17 +559,24 @@ impl Batch {
 /// 1c); a lost send's copies too when `sweep_lost`. Searching for those
 /// forwards message after message, one every 3.5 s, and held a backup 5 to 30
 /// minutes (the operator, 2026-12-13): a backup never asks for it, only the
-/// tidy-up (`Core::tidy_lost_sends`). What the sweep found is kept first, so a
+/// tidy-up (`Core::tidy_lost_sends`), which may stop it between messages:
+/// `false`, nothing deleted, the search again next time. What the sweep found
+/// is kept first, so a
 /// run cut off after it only deletes.
 async fn clean_up(
     telegram: &Arc<Telegram>,
     journal: &mut Journal,
     journal_path: &Path,
     outcome: &BatchOutcome,
-    sweep_lost: bool,
-) -> Result<(), CoreError> {
-    if sweep_lost && journal.swept.is_none() {
-        journal.swept = Some(sweep(telegram, journal).await?);
+    sweep_lost: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<bool, CoreError> {
+    if let Some(keep_going) = sweep_lost
+        && journal.swept.is_none()
+    {
+        let Some(found) = sweep(telegram, journal, keep_going).await? else {
+            return Ok(false);
+        };
+        journal.swept = Some(found);
         write_atomically(journal_path, &to_json(journal)?)?;
     }
     let mut orphans = orphan_messages(journal, outcome);
@@ -549,7 +584,7 @@ async fn clean_up(
     if !orphans.is_empty() {
         telegram.delete_messages(&orphans).await?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// A batch done: its sealed files go, its journal stays marked done.
@@ -637,7 +672,7 @@ async fn tidy(
         }
         if finished && age <= DELETE_WINDOW {
             let outcome = outcome(&journal);
-            if clean_up(telegram, &mut journal, &path, &outcome, false)
+            if clean_up(telegram, &mut journal, &path, &outcome, None)
                 .await
                 .is_ok()
             {
@@ -924,9 +959,13 @@ async fn send_album(
 /// Every message there carrying a lost name goes, not only the first: a
 /// forward a cut-off sweep left behind carries one too. A message Telegram will
 /// not show is not ours; only a network failure or a pause stops the sweep.
-async fn sweep(telegram: &Arc<Telegram>, journal: &Journal) -> Result<Vec<i64>, CoreError> {
+async fn sweep(
+    telegram: &Arc<Telegram>,
+    journal: &Journal,
+    keep_going: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<Vec<i64>>, CoreError> {
     let Some(top) = journal.last_seen else {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     };
     let names: std::collections::HashSet<&str> = journal
         .lost
@@ -934,7 +973,7 @@ async fn sweep(telegram: &Arc<Telegram>, journal: &Journal) -> Result<Vec<i64>, 
         .flat_map(|l| l.names.iter().map(String::as_str))
         .collect();
     if names.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     }
     let ours: std::collections::HashSet<i64> = journal
         .docs
@@ -968,6 +1007,9 @@ async fn sweep(telegram: &Arc<Telegram>, journal: &Journal) -> Result<Vec<i64>, 
         if unmatched.is_empty() && id <= top {
             break;
         }
+        if !keep_going() {
+            return Ok(None);
+        }
         if !ours.contains(&id)
             && let Some(name) = probe(telegram, id).await?
             && names.contains(name.as_str())
@@ -976,7 +1018,7 @@ async fn sweep(telegram: &Arc<Telegram>, journal: &Journal) -> Result<Vec<i64>, 
             found.push(id);
         }
     }
-    Ok(found)
+    Ok(Some(found))
 }
 
 /// A message's file name; `None` when it is not there, not a document, or not
