@@ -75,6 +75,30 @@ final class CompareWithPhotosTests: XCTestCase {
         barWalk(app, prefix: "ours")
     }
 
+    /// The fold and unfold alone, for a screen recording of the animation (D8): Photos' and ours.
+    func testPhotosFold() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        foldWalk(XCUIApplication(bundleIdentifier: "com.apple.mobileslideshow"))
+    }
+
+    func testOurFold() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(en)"]
+        foldWalk(app)
+    }
+
+    private func foldWalk(_ app: XCUIApplication) {
+        app.launch()
+        sleep(4)
+        if app.buttons["Back"].exists { app.buttons["Back"].tap(); sleep(2) }   // a photo left open by the run before
+        if !app.buttons["Collections"].exists { app.buttons["Library"].tap(); sleep(1) }
+        app.buttons["Library"].tap(); sleep(2)
+        app.buttons["Library"].tap(); sleep(3)     // again: the newest end
+        app.swipeDown(velocity: .slow); sleep(3)   // folds
+        app.buttons["Library"].tap(); sleep(3)      // the circle: unfolds
+    }
+
     private func barWalk(_ app: XCUIApplication, prefix: String) {
         app.launch()
         sleep(4)

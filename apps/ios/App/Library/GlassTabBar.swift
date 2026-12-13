@@ -22,7 +22,8 @@ struct GlassTabBar: View {
 
     var body: some View {
         @Bindable var app = app
-        GlassEffectContainer(spacing: 14) {
+        // below the bar's gaps (10–12 pt): at 14 the folding pieces melted into one blob mid-morph; Photos keeps them apart
+        GlassEffectContainer(spacing: 6) {
             HStack(spacing: 12) {
                 if app.tab == .search {
                     Button { leaveSearch() } label: {
@@ -45,34 +46,57 @@ struct GlassTabBar: View {
                     .padding(.horizontal, 16).frame(height: 52)
                     .glassEffect(.regular.interactive(), in: .capsule)
                     .glassEffectID("search", in: glass)
-                } else if folded {
-                    // Photos, scrolled back in time (D8): the tabs fold into a circle beside Years · Months · All
-                    Button { withAnimation(.snappy) { app.tabsExpanded = true } } label: {
-                        Image(systemName: icon(.library)).font(.system(size: 19, weight: .semibold)).foregroundStyle(.blue)
-                            .frame(width: 48, height: 48)
-                    }
-                    .buttonStyle(.plain)
-                    .glassEffect(.regular.interactive(), in: .circle)
-                    .glassEffectID("tabs", in: glass)
-                    .accessibilityLabel(Text(title(.library)))
-
-                    ScaleSwitcher(height: 48)
-                        .glassEffect(.regular.interactive(), in: .capsule)
-
-                    searchButton(48)
                 } else {
-                    tabs
-                        .glassEffect(.regular.interactive(), in: .capsule)
-                        .glassEffectID("tabs", in: glass)
+                    // One set of views, folded or not, their sizes animated. Swapping views for others did not morph
+                    // (the tabs vanished in one frame, recorded 2026-12-13). As Photos (D8): the tabs shrink into the
+                    // Library circle, Years · Months · All fades in beside it, the search circle shrinks.
+                    ZStack(alignment: .leading) {   // the glass stays; only what it holds crossfades
+                        if folded {
+                            Button { withAnimation(.snappy) { app.tabsExpanded = true } } label: {
+                                Image(systemName: icon(.library)).font(.system(size: 19, weight: .semibold)).foregroundStyle(.blue)
+                                    .frame(width: 48, height: 48).contentShape(.circle)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(Text(title(.library)))
+                            // after the tab's own icon has gone: both showed side by side for ~0.1 s (recorded)
+                            .transition(.opacity.animation(.easeIn(duration: 0.15).delay(0.1)))
+                        } else {
+                            // out quickly: the circle's icon comes in at the left while the tab's goes (no double icon)
+                            tabs.transition(.opacity.animation(.easeOut(duration: 0.12)))
+                        }
+                    }
+                    .frame(width: folded ? 48 : Self.tabsWidth, height: folded ? 48 : 62, alignment: .leading)
+                    .clipShape(.capsule)
+                    .glassEffect(.regular.interactive(), in: .capsule)
+                    .glassEffectID("tabs", in: glass)
 
                     Spacer(minLength: 0)
 
-                    searchButton(62)
+                    searchButton(folded ? 48 : 62)
+                }
+            }
+            // Years · Months · All sits where it will be, between the circle and search, and only fades in (Photos);
+            // grown from zero width in the row, its words slid in from the right
+            .overlay {
+                // Always there, its glass switched on when folded: new glass inserted mid-fold made the container
+                // redraw and the tabs' capsule snap. Its words come once the glass is in (they doubled while it
+                // switched on), and a faded glass would still show (glass ignores opacity). Recorded 2026-12-13.
+                if app.tab != .search {
+                    ScaleSwitcher(height: 48)
+                        .opacity(folded ? 1 : 0)
+                        .animation(folded ? .easeIn(duration: 0.12).delay(0.08) : .easeOut(duration: 0.1), value: folded)
+                        .glassEffect(folded ? .regular.interactive() : .identity, in: .capsule)
+                        .padding(.horizontal, 48 + 10)
+                        .allowsHitTesting(folded)
+                        .accessibilityHidden(!folded)
                 }
             }
         }
         .padding(.horizontal, folded ? 28 : 20)
         .padding(.bottom, folded ? 9 : 2)   // folded, it keeps the bar's centre (Photos: 48 pt, centred where the 62 pt circle is)
+        // the bar animates its own fold: the grid changes `libraryAway` from UIKit, outside any SwiftUI transaction,
+        // and the tabs vanished in one frame (recorded 2026-12-13)
+        .animation(.smooth(duration: 0.3), value: folded)   // Photos' fold: ~0.3 s (recorded)
     }
 
     private var folded: Bool {
@@ -91,6 +115,7 @@ struct GlassTabBar: View {
 
     private static let tabs: [Tab] = [.library, .collections]
     private static let itemWidth: CGFloat = 96
+    private static var tabsWidth: CGFloat { itemWidth * CGFloat(tabs.count) + 8 }
 
     /// As in Photos on iOS 26: the selected tab sits on a soft platter; pressing lifts it into a clear glass lens that
     /// follows the finger (stretching a little as it moves) and lands on the tab it is let go over.

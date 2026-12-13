@@ -534,3 +534,33 @@ Captured on the Simulator with 300 plain test images dated 2019–2021 (added th
   Eiffel Tower (added on the Simulator only) shows "Paris, France". The panel also scrolls its last card clear of
   the bottom bar now.
 
+### D8: the bar's fold animated (the operator, 2026-12-13: "work on the animations for the photos navigator bar too it looks unfinished")
+
+- **Method:** both apps recorded on the Simulator while a check folds and unfolds the bar (`testPhotosFold`,
+  `testOurFold`, `simctl io recordVideo`), and the bottom bar drawn frame by frame (`strips.swift`, scratchpad).
+- **Photos (~0.3 s):** the tabs capsule shrinks to the left into the Library circle and its labels fade; the
+  search circle shrinks from 62 to 48 pt at the same time; "Years Months All" fades in where it will sit, its
+  capsule forming; the platter settles under All.
+- **Ours, first:** the whole bar melted into one wide blurred blob with no icons or words for ~0.2 s, then the
+  folded bar popped in.
+- **What did not work, in order** (each recorded):
+  1. Animating the change from the grid: SwiftUI applied it outside the transaction, so it stayed instant.
+  2. A smaller merge distance with the picker's glass materialising: the tabs then vanished in one frame.
+  3. The bar animating its own `folded`: the glass views were swapped rather than morphed.
+  4. A travelling icon (`matchedGeometryEffect`): instant, then stuck half-folded.
+  5. The picker fading with its glass: glass ignores opacity, and it showed over the unfolded tabs.
+  6. Inserting the picker's glass mid-fold: the tabs' capsule held, then snapped.
+- **What works now (`GlassTabBar`):**
+  - One glass capsule for the tabs, kept in both states, whose frame animates 200×62 → 48×48. Its contents
+    crossfade: the tabs leave in 0.12 s, then the circle's icon comes in.
+  - The search circle animates 62 → 48.
+  - The picker always sits where it will be (an overlay between the circle and search). Its glass is switched on
+    when folded, and its words fade in just after.
+  - The bar animates its own fold (`.animation(.smooth(duration: 0.3), value: folded)`). The glass container's
+    merge distance is 6 pt, below the bar's gaps.
+- **Checked:** the capsule now shrinks into the circle; `testOurScrollBar`, `testPhonePhotoActions` and
+  `testPhonePhotoInfo` pass.
+- **Not checked:** the timing of the picker's words is uncertain on the Simulator. Its main thread was busy
+  loading the grid while it recorded, and the words came ~0.8 s late with a 0.2 s delay set. The operator's phone
+  decides.
+

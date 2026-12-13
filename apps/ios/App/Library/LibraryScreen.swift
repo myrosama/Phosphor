@@ -244,7 +244,7 @@ final class PhotoGridController: UIViewController {
     /// The dates on screen, or the count at the newest end (every scroll frame lands here: only changes are drawn).
     private func updateHeader() {
         // D8: away from the newest end the bar folds into Years · Months · All (back at the end, the tabs)
-        if app.libraryAway == timelineView.isAtEnd { app.libraryAway = !timelineView.isAtEnd }
+        if app.libraryAway == timelineView.isAtEnd { app.libraryAway = !timelineView.isAtEnd }   // the bar animates it
         guard let header, !app.selecting else { return }
         let visible = timelineView.visibleItems
         // the overview levels (years, months) carry their own labels: no dates under the title, as in Photos
