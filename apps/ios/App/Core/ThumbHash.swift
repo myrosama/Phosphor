@@ -70,7 +70,7 @@ enum ThumbHash {
         }
         guard let lAC = channel(lx, ly, lScale), let pAC = channel(3, 3, pScale * 1.25),
               let qAC = channel(3, 3, qScale * 1.25) else { return nil }
-        let aAC = hasAlpha ? (channel(5, 5, aScale) ?? []) : []
+        guard let aAC = hasAlpha ? channel(5, 5, aScale) : [] else { return nil }   // too short for its alpha values
 
         let ratio = Float(lx) / Float(ly)
         let w = Int((ratio > 1 ? 32 : 32 * ratio).rounded())

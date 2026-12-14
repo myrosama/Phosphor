@@ -38,6 +38,10 @@ final class CoreMediaLibrary: MediaLibrary {
         // a fixed list starts empty and takes its photos through `show` (which skips a list it already has)
         fixed = assets.map { _ in [] }
         if let assets { show(assets) } else { rebuild(); observe() }
+        // a cloud photo's picture changed (an edit elsewhere, a first ThumbHash): the grid's square of it is made again
+        NotificationCenter.default.addObserver(forName: .thumbChanged, object: nil, queue: .main) { _ in
+            MainActor.assumeIsolated { TimelineView.picturesChanged() }
+        }
         NotificationCenter.default.addObserver(forName: .localBadgesChanged, object: nil, queue: .main) { [weak self] note in
             let id = note.userInfo?["id"] as? String
             MainActor.assumeIsolated { self?.badgesChanged(id) }
@@ -127,7 +131,11 @@ final class CoreMediaLibrary: MediaLibrary {
             let lid = String(id.dropFirst(LocalPending.prefix.count))
             return LocalPending.shared.phoneAssets[lid]?.modificationDate.map { String(Int($0.timeIntervalSince1970)) }
         }
-        return ImageCache.shared.version(id)
+        // a cloud photo drawn from its phone copy changes with either (an edit in Apple Photos keeps the cloud's hash)
+        let cloud = ImageCache.shared.version(id)
+        guard let lid = LocalPending.shared.phoneCopies[id],
+              let date = LocalPending.shared.phoneAssets[lid]?.modificationDate else { return cloud }
+        return (cloud ?? "") + "@" + String(Int(date.timeIntervalSince1970))
     }
 
     private func mark(_ id: String) -> String? {

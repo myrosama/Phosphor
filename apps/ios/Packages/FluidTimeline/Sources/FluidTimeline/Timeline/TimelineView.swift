@@ -52,6 +52,8 @@ public final class TimelineView: UIView {
     public static func takeEmptyCells() -> Int { GPUGrid.takeEmptyCells() }
     /// Sign-out or another account: every square goes, from disk and from GPU memory.
     public static func wipeSquares() { GPUGrid.wipe(squares) }
+    /// A photo's picture changed (an edit, here or elsewhere): its square is made again.
+    public static func picturesChanged() { GPUGrid.picturesChanged() }
     private static let views = NSHashTable<TimelineView>.weakObjects()
 
     /// Fills the phone's packs with every photo's square, newest first, from the library on screen, while `pause`
@@ -92,7 +94,7 @@ public final class TimelineView: UIView {
         let once = Once()
         return await withCheckedContinuation { (c: CheckedContinuation<CGImage?, Never>) in
             once.request = library.requestImage(at: index, kind: .thumbnail(pixels: pixels)) { image, isFinal in
-                guard isFinal, !once.done else { return }
+                guard isFinal || min(image.width, image.height) >= SquareStore.side, !once.done else { return }
                 once.done = true
                 c.resume(returning: image)
             }
@@ -231,7 +233,7 @@ public final class TimelineView: UIView {
     /// Leaving the screen (the app locking a private grid, say): an open long-press menu and its preview go too.
     public override func willMove(toWindow newWindow: UIWindow?) {
         super.willMove(toWindow: newWindow)
-        if newWindow == nil { menuInteraction.dismissMenu() }
+        if newWindow == nil { menuInteraction.dismissMenu(); gpu.leftScreen() }
     }
 
     private func libraryDidChange() {
@@ -731,7 +733,9 @@ extension TimelineView: GPUGridDelegate {
         let tier = ThumbnailStore.tiers[0], id = library.item(at: index).id
         return library.requestImage(at: index, kind: .thumbnail(pixels: tier)) { [store] image, isFinal in
             store.store(image, isFinal: isFinal, for: id, tier: tier)
-            if isFinal { handler(image) }    // a stand-in (a blur) must never become the square
+            // a blur stand-in (32 px) must never become the square; a 64 px picture is all a square needs, final or
+            // not (PhotoKit may mark its one fast picture as degraded)
+            if isFinal || min(image.width, image.height) >= SquareStore.side { handler(image) }
         }
     }
 }

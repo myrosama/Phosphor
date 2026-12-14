@@ -27,7 +27,7 @@ final class GPUGrid {
     private static let work = DispatchQueue(label: "FluidTimeline.Squares", qos: .userInitiated, attributes: .concurrent)
     private static let pageQueue = DispatchQueue(label: "FluidTimeline.Pages", qos: .userInitiated)
 
-    var hiddenIndex: Int? { didSet { if hiddenIndex != oldValue { render() } } }
+    var hiddenIndex: Int? { didSet { if hiddenIndex != oldValue { setNeedsRender() } } }
 
     private let store: SquareStore
     private weak var delegate: GPUGridDelegate?
@@ -48,6 +48,8 @@ final class GPUGrid {
     private var residentFilled: [Int32: Int64] = [:]
     private var refreshed: [Int32: Set<Int32>] = [:]
     private var refreshing: Set<SquareStore.Slot> = []
+    /// Slices of the texture: 8, or 3 for the rest of the session after a memory warning.
+    private var sliceCount = slices
     private var slicePage: [Int32?] = Array(repeating: nil, count: slices)
     private var sliceUse = Array(repeating: 0, count: slices)
     private var loading: [Int32: [(slot: SquareStore.Slot, bytes: Data)]] = [:]
@@ -75,8 +77,11 @@ final class GPUGrid {
         let above: Bool
     }
     private var fades: [Fade] = []
-    private lazy var fadeDriver = DisplayLinkDriver { [weak self] _ in self?.render() }
-    private var renderQueued = false
+    /// At most one extra frame per display refresh (fades, squares arriving), never one the timeline already drew:
+    /// several `nextDrawable` calls before a commit could block the main thread (Gate 3).
+    private lazy var driver = DisplayLinkDriver { [weak self] _ in self?.tick() }
+    private var needsRender = false
+    private var lastRendered: CFTimeInterval = 0
     private var flushQueued = false
 
     /// Cells drawn without their square since the last call (the log's "leer").
@@ -103,18 +108,21 @@ final class GPUGrid {
         // the Metal frame lands in the same Core Animation commit as the tiles and labels: no double image
         layer.presentsWithTransaction = true
         layer.zPosition = -100
+        // placed in the timeline's transactions, but its first frame comes from the shader's completion: no animation
+        layer.actions = ["position": NSNull(), "bounds": NSNull(), "contentsScale": NSNull()]
         Self.all.add(self)
         let center = NotificationCenter.default
-        for name in [UIApplication.didReceiveMemoryWarningNotification, UIApplication.didEnterBackgroundNotification] {
-            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.releaseTexture() }
-            }
+        center.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.sliceCount = 3; self?.releaseTexture() }
+        }
+        center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.releaseTexture() }
         }
         center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in
             Self.work.async { store.flush() }
         }
         center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.render() }
+            MainActor.assumeIsolated { self?.setNeedsRender() }
         }
         device?.makeLibrary(source: Self.shader, options: nil) { [weak self] library, error in
             let box = SendableBox(library)
@@ -169,9 +177,13 @@ final class GPUGrid {
     }
 
     private func setNeedsRender() {
-        guard !renderQueued else { return }
-        renderQueued = true
-        DispatchQueue.main.async { MainActor.assumeIsolated { self.renderQueued = false; self.render() } }
+        needsRender = true
+        if !driver.isRunning { driver.start() }
+    }
+
+    private func tick() {
+        guard needsRender || !fades.isEmpty else { return driver.stop() }
+        if CACurrentMediaTime() - lastRendered > 0.004 { render() }   // else the timeline drew this refresh already
     }
 
     private func render() {
@@ -192,12 +204,17 @@ final class GPUGrid {
         if pages == nil { pages = makeTexture(device) }
         guard let pages else { return }
         frameNumber += 1
+        needsRender = false
+        lastRendered = CACurrentMediaTime()
 
         let copies = takeArrivals()
         let now = CACurrentMediaTime()
         fades.removeAll { now - $0.start >= $0.duration }
         var instances: [Instance] = []
+        instances.reserveCapacity(3_000)
         var wanted = Set<Int>()
+        // pages to bring in: the screen's first (they may push out pages not drawn lately), the margin's into free slices
+        var screenPages: [Int32] = [], marginPages: [Int32] = []
         var empty = 0
         let margin = f.viewport.height * 0.5
         func add(_ placement: ZoomEngine.Placement, opacity: CGFloat) {
@@ -207,17 +224,22 @@ final class GPUGrid {
                                           viewport: f.viewport, margin: margin) where cell.index != hiddenIndex {
                 wanted.insert(cell.index)
                 var slice = UInt32(0xFFFF), uv = SIMD2<Float>(0, 0)
+                let onScreen = cell.frame.intersects(f.viewport)
                 if let slot = lookup(cell.index) {
-                    if let s = resident[slot.page], inTexture(slot) {
-                        slice = UInt32(s)
+                    if let s = resident[slot.page] {
                         sliceUse[s] = frameNumber
-                        let i = Int(slot.index)
-                        uv = SIMD2(Float(i % Self.perRow * SquareStore.side), Float(i / Self.perRow * SquareStore.side)) / 2048
-                    } else if resident[slot.page] == nil {
-                        load(slot.page)
+                        if inTexture(slot) {
+                            slice = UInt32(s)
+                            let i = Int(slot.index)
+                            uv = SIMD2(Float(i % Self.perRow * SquareStore.side), Float(i / Self.perRow * SquareStore.side)) / 2048
+                        }
+                    } else if onScreen {
+                        if !screenPages.contains(slot.page) { screenPages.append(slot.page) }
+                    } else if !marginPages.contains(slot.page) {
+                        marginPages.append(slot.page)
                     }
                 }
-                guard cell.frame.intersects(f.viewport) else { continue }
+                guard onScreen else { continue }
                 if slice == 0xFFFF { empty += 1 }
                 instances.append(Instance(rect: SIMD4(Float(cell.frame.minX), Float(cell.frame.minY),
                                                       Float(cell.frame.width), Float(cell.frame.height)),
@@ -237,7 +259,9 @@ final class GPUGrid {
             add(shifted(fade), opacity: fade.placement.opacity * (1 - (now - fade.start) / fade.duration))
         }
         Self.emptyCells += empty
-        if fades.isEmpty { fadeDriver.stop() } else if !fadeDriver.isRunning { fadeDriver.start() }
+        for page in screenPages { load(page, evicting: true) }
+        for page in marginPages { load(page, evicting: false) }
+        if fades.isEmpty, !needsRender { driver.stop() } else if !driver.isRunning { driver.start() }
         for index in requests.keys where !wanted.contains(index) {
             requests.removeValue(forKey: index)?.cancel()
             known[index] = nil      // asked again when it comes back
@@ -367,11 +391,13 @@ final class GPUGrid {
 
     // MARK: Pages
 
-    /// Brings a page into GPU memory, in the free slice or the one drawn longest ago (never one drawn this frame).
-    private func load(_ page: Int32) {
+    /// Brings a page into GPU memory, in a free slice or (`evicting`) the one drawn longest ago, never one drawn in the
+    /// last three frames: a screen wanting more pages than there are slices shows grey, it never reloads in a loop.
+    private func load(_ page: Int32, evicting: Bool) {
         guard loading[page] == nil, resident[page] == nil, let device, let queue, let texture = pages else { return }
         let free = slicePage.firstIndex { $0 == nil }
-        let oldest = (0..<Self.slices).filter { s in sliceUse[s] < frameNumber && slicePage[s].map { resident[$0] == s } == true }
+        let oldest = !evicting ? nil : slicePage.indices
+            .filter { s in sliceUse[s] < frameNumber - 2 && slicePage[s].map { resident[$0] == s } == true }
             .min { sliceUse[$0] < sliceUse[$1] }
         guard let slice = free ?? oldest else { return }
         if let old = slicePage[slice] { resident[old] = nil; residentFilled[old] = nil; refreshed[old] = nil }
@@ -382,7 +408,11 @@ final class GPUGrid {
         Self.pageQueue.async {
             let (device, queue, texture) = box.value
             guard let buffer = device.makeBuffer(length: SquareStore.pageBytes, options: .storageModeShared),
-                  let commands = queue.makeCommandBuffer(), let blit = commands.makeBlitCommandEncoder() else { return }
+                  let commands = queue.makeCommandBuffer(), let blit = commands.makeBlitCommandEncoder() else {
+                // the slice must not stay reserved for a page that never comes
+                DispatchQueue.main.async { MainActor.assumeIsolated { [weak self] in self?.failed(page, slice: slice, epoch: epoch) } }
+                return
+            }
             store.readPage(page, into: buffer.contents())
             for cell in 0..<SquareStore.perPage {
                 Self.copySquare(from: buffer, offset: cell * SquareStore.squareBytes, cell: cell, slice: slice, to: texture, blit: blit)
@@ -404,6 +434,32 @@ final class GPUGrid {
         setNeedsRender()
     }
 
+    private func failed(_ page: Int32, slice: Int, epoch: Int) {
+        guard epoch == textureEpoch, slicePage[slice] == page else { return }
+        slicePage[slice] = nil
+        loading[page] = nil
+    }
+
+    /// Off screen (another tab, a closed album): its GPU memory goes; it comes back with the next frame.
+    func leftScreen() { releaseTexture() }
+
+    /// Pictures changed (an edit elsewhere): every square is looked up again with the items' new versions, at most
+    /// twice a second however many arrive.
+    static func picturesChanged() {
+        guard !pictureCheckQueued else { return }
+        pictureCheckQueued = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            MainActor.assumeIsolated {
+                pictureCheckQueued = false
+                for grid in all.allObjects {
+                    grid.libraryChanged()
+                    grid.setNeedsRender()
+                }
+            }
+        }
+    }
+    private static var pictureCheckQueued = false
+
     private func releaseTexture() {
         textureEpoch += 1
         pages = nil
@@ -411,7 +467,8 @@ final class GPUGrid {
         residentFilled.removeAll()
         refreshed.removeAll()
         loading.removeAll()
-        slicePage = Array(repeating: nil, count: Self.slices)
+        slicePage = Array(repeating: nil, count: sliceCount)
+        sliceUse = Array(repeating: 0, count: sliceCount)
     }
 
     private func makeTexture(_ device: MTLDevice) -> MTLTexture? {
@@ -420,7 +477,7 @@ final class GPUGrid {
         d.pixelFormat = .bgra8Unorm
         d.width = 2048
         d.height = 2048
-        d.arrayLength = Self.slices
+        d.arrayLength = sliceCount
         d.usage = .shaderRead
         d.storageMode = .private
         return device.makeTexture(descriptor: d)

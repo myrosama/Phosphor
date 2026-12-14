@@ -1,3 +1,4 @@
+import FluidTimeline
 import Foundation
 import os
 
@@ -43,8 +44,13 @@ enum CoreBridge {
         // and the core signs out so the master key it kept goes too (K4 Gate 3). Not in the guard above: before the
         // first unlock nothing may be wiped.
         guard UserDefaults.standard.bool(forKey: installKey) else { save(nil); try? core.signOut(); return false }
-        // a session the core refuses is dropped, and with it whatever the core kept for it (the library index)
-        do { try core.restore(session: s) } catch { save(nil); try? core.signOut(); return false }
+        // a session the core refuses is dropped, and with it whatever the core kept for it (the library index) and the
+        // grid's squares of that account (Gate 3: this path skipped the sign-out's wipe)
+        do { try core.restore(session: s) } catch {
+            save(nil); try? core.signOut()
+            Task { @MainActor in TimelineView.wipeSquares() }
+            return false
+        }
         adopt(s); sessionInCore = true; warm()
         return true
     }

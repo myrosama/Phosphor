@@ -45,5 +45,7 @@ final class AverageColorTests: XCTestCase {
     /// Gate 3, 2026-12-14: a 5-byte hash with the alpha bit set read byte 5 and crashed every client showing it.
     func testShortHashWithAlphaIsRefusedNotACrash() {
         XCTAssertNil(ThumbHash.cgImage(base64: "AACAAAA="))
+        // Gate 3 round 2: long enough for the header, too short for the alpha values
+        XCTAssertNil(ThumbHash.cgImage(base64: "AACAAwAAd3d3d3d3d3d3dw=="))
     }
 }
