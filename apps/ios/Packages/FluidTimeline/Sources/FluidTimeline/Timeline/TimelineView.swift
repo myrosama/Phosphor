@@ -95,10 +95,6 @@ public final class TimelineView: UIView {
     private lazy var gpu = GPUGrid(store: Self.squares, delegate: self)
     private var renderers: [GridRenderer] = []
     private var retiring: [Retiring] = []
-    /// A level kept fully on screen over the one replacing it until that one is drawn: a zoom never shows an empty
-    /// frame (the operator's flash between levels, recorded on the phone 2026-12-13).
-    private var holding: Retiring?
-    private var holdStarted: CFTimeInterval = 0
     private var hiddenIndex: Int?
     private var needsConfiguration = true
     private var hasPositioned = false
@@ -161,7 +157,6 @@ public final class TimelineView: UIView {
     private var displayScale: CGFloat { traitCollection.displayScale > 0 ? traitCollection.displayScale : 2 }
 
     private func libraryChanged(from old: (any MediaLibrary)?) {
-        GridRenderer.forgetDrawings()   // another account or a sign-out: its drawings go
         old?.onChange = nil
         library?.onChange = { [weak self] in
             guard let self else { return }
@@ -214,7 +209,6 @@ public final class TimelineView: UIView {
     private func removeAllRenderers() {
         for renderer in renderers { renderer.tearDown() }
         for item in retiring { item.renderer.tearDown() }
-        holding?.renderer.tearDown(); holding = nil
         renderers.removeAll()
         retiring.removeAll()
     }
@@ -303,44 +297,9 @@ public final class TimelineView: UIView {
             renderer.apply(placement, viewport: bounds)
             kept.append(renderer)
         }
-        // A level leaving after the gesture is held over the new one until that one is drawn (at most 0.4 s); never
-        // while the fingers move (it froze there, Gate 3). Undrawn blocks show the tiles' grey meanwhile.
-        let drawn = kept.first?.isReady ?? true
-        for renderer in renderers where !kept.contains(where: { $0 === renderer }) {
-            if !drawn, holding == nil, engine.phase != .tracking, var placement = renderer.lastPlacement {
-                placement.opacity = 1
-                renderer.layer.zPosition = 10
-                holding = Retiring(renderer: renderer, placement: placement, offset: engine.contentOffsetY)
-                holdStarted = CACurrentMediaTime()
-                // never longer than this: pictures that do not come must not freeze the zoom on the old level
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in if self?.holding != nil { self?.refresh() } }
-            } else {
-                renderer.tearDown()
-            }
-        }
+        for renderer in renderers where !kept.contains(where: { $0 === renderer }) { renderer.tearDown() }
         renderers = kept
         for (z, renderer) in kept.enumerated() { renderer.layer.zPosition = CGFloat(z) }
-        if let held = holding {
-            if drawn || CACurrentMediaTime() - holdStarted >= 0.39 {
-                holding = nil
-                let fade = CABasicAnimation(keyPath: "opacity")
-                fade.fromValue = 1
-                fade.toValue = 0
-                fade.duration = 0.15
-                var placement = held.placement
-                placement.opacity = 0
-                held.renderer.layer.add(fade, forKey: "retire")
-                retiring.append(Retiring(renderer: held.renderer, placement: placement, offset: held.offset))
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
-                    self?.retiring.removeAll { $0.renderer === held.renderer }
-                    held.renderer.tearDown()
-                }
-            } else {
-                var placement = held.placement
-                placement.origin.y -= engine.contentOffsetY - held.offset
-                held.renderer.apply(placement, viewport: bounds)
-            }
-        }
 
         for item in retiring {
             var placement = item.placement
@@ -429,7 +388,6 @@ public final class TimelineView: UIView {
         scrollView.setContentOffset(scrollView.contentOffset, animated: false)
         driver.stop()
         engine.contentOffsetY = scrollView.contentOffset.y
-        if let held = holding { holding = nil; held.renderer.tearDown() }   // never frozen under the fingers
         engine.begin(at: focus)
         Self.motion?("Zoomen ab \(columnsNow) Spalten")
         lastFocus = focus
@@ -694,11 +652,6 @@ extension TimelineView: GridRendererDelegate {
 
     func rendererImage(for id: String, tier: Int) -> (image: CGImage, isExact: Bool)? {
         store.bestImage(for: id, tier: tier)
-    }
-
-    func rendererDrew(_ renderer: GridRenderer) {
-        // a level held for this one can now go: redraw (at rest no frame would come)
-        if holding != nil { refresh() }
     }
 
     func rendererIsSelected(at index: Int) -> Bool {

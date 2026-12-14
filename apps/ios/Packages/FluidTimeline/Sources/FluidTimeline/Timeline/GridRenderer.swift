@@ -8,8 +8,6 @@ protocol GridRendererDelegate: AnyObject {
     func rendererImage(for id: String, tier: Int) -> (image: CGImage, isExact: Bool)?
     func rendererLoad(at index: Int, id: String, tier: Int, handler: @escaping @MainActor (CGImage) -> Void) -> any MediaRequest
     func rendererIsSelected(at index: Int) -> Bool
-    /// A block got its drawing: a level held on screen for this one may go (`isReady`).
-    func rendererDrew(_ renderer: GridRenderer)
 }
 
 /// Draws one zoom level.
@@ -123,7 +121,6 @@ final class GridRenderer {
     private func rebase(to row: Int) {
         baseRow = row
         for (cell, tile) in tiles { tile.layer.frame = frame(of: cell) }
-        for chunk in chunks.values { place(chunk) }
     }
 
     private func frame(of cell: Cell) -> CGRect {
@@ -194,334 +191,15 @@ final class GridRenderer {
     }
 
     func tearDown() {
-        if cacheHits + cacheMisses > 0 {
-            TimelineView.log?("mosaic level \(layout.columns): \(cacheHits) of \(cacheHits + cacheMisses) blocks from the cache")
-        }
         for tile in tiles.values { tile.reset() }
         tiles.removeAll()
         pool.removeAll()
-        for chunk in chunks.values { chunk.cancel() }
-        chunks.removeAll()
         visible = nil
         layer.removeFromSuperlayer()
     }
 
-    // MARK: Mosaics (the overview levels)
-
-    // The year and month levels put about 2,300 and 500 photos on a screen. As tiles that is a layer and a picture
-    // request each, and the year level lagged (the operator, 2026-12-12). Here blocks of rows are drawn into one
-    // bitmap each, off the main thread: a screen is a handful of layers. Pinching moves the container as before.
-
-    private var chunks: [Int: Chunk] = [:]
-    /// Rows per block: about 512 px tall (12 rows at 33 columns, 6 at 15 on a phone).
-    private lazy var chunkRows = max(3, Int((512 / max(pitch * displayScale, 1)).rounded()))
-    private nonisolated static let drawQueue = DispatchQueue(label: "FluidTimeline.Mosaic", qos: .userInitiated, attributes: .concurrent)
-    private static let emptyCell = UIColor(white: 0.5, alpha: 0.18).cgColor   // a tile's own placeholder
-
-    /// The placement last applied: a level held on screen keeps it.
+    /// The placement last applied (a level fading out keeps it).
     private(set) var lastPlacement: ZoomEngine.Placement?
-
-    /// Every block on screen has a drawing. Tile levels count as drawn (their tiles have placeholders).
-    var isReady: Bool { !level.isOverview || chunks.values.allSatisfy { $0.layer.contents != nil } }
-
-    /// Finished block drawings, by level, place and the photos they hold. A level a zoom comes back to shows them in
-    /// its first frame; drawn anew each time, its blocks were empty (the background) until drawn: the white or black
-    /// flash between levels (the operator, 2026-12-13; recorded on the Simulator). About 2 MB a block at 3×.
-    fileprivate struct BlockKey: Hashable { let columns: Int; let index: Int; let first: String; let last: String }
-    private static var blockCache: [BlockKey: CGImage] = [:]
-    private static var blockOrder: [BlockKey] = []
-    private static let blockCacheSize = 24
-    private var cacheHits = 0, cacheMisses = 0
-
-    private func blockKey(_ index: Int) -> BlockKey? {
-        guard let delegate else { return nil }
-        let rows = chunkRowRange(index)
-        guard let first = layout.index(row: rows.lowerBound, column: 0),
-              let last = (rows.lowerBound..<rows.upperBound).reversed().lazy
-                  .compactMap({ row in (0..<self.layout.columns).reversed().lazy.compactMap { self.layout.index(row: row, column: $0) }.first }).first
-        else { return nil }
-        return BlockKey(columns: layout.columns, index: index, first: delegate.rendererItem(at: first).id,
-                        last: delegate.rendererItem(at: last).id)
-    }
-
-    /// Every kept drawing goes: the library changed (another account, a sign-out) or memory is short.
-    static func forgetDrawings() {
-        blockCache.removeAll()
-        blockOrder.removeAll()
-    }
-
-    private static let memoryWatch: Void = {
-        _ = NotificationCenter.default.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil,
-                                                   queue: .main) { _ in MainActor.assumeIsolated { forgetDrawings() } }
-    }()
-
-    private static func keep(_ image: CGImage, for key: BlockKey) {
-        _ = memoryWatch
-        if blockCache.updateValue(image, forKey: key) == nil { blockOrder.append(key) }
-        else if let i = blockOrder.firstIndex(of: key) { blockOrder.remove(at: i); blockOrder.append(key) }
-        while blockOrder.count > blockCacheSize { blockCache[blockOrder.removeFirst()] = nil }
-    }
-
-    private func updateMosaics(rows: Range<Int>) {
-        let wanted: Set<Int> = rows.isEmpty ? [] : Set((rows.lowerBound / chunkRows)...((rows.upperBound - 1) / chunkRows))
-        for (index, chunk) in chunks where !wanted.contains(index) {
-            chunk.report(left: true)
-            chunk.cancel()
-            chunks[index] = nil
-        }
-        if let first = rows.first, abs(first - baseRow) > 400 { rebase(to: first) }
-        for index in wanted.sorted() where chunks[index] == nil { addChunk(index) }
-        for chunk in chunks.values { chunk.setWrapped(wraps, width: CGFloat(layout.columns) * pitch) }
-    }
-
-    private func chunkRowRange(_ index: Int) -> Range<Int> {
-        (index * chunkRows)..<((index + 1) * chunkRows)
-    }
-
-    private func place(_ chunk: Chunk) {
-        func snap(_ value: CGFloat) -> CGFloat { (value * displayScale).rounded() / displayScale }
-        let rows = chunkRowRange(chunk.index)
-        let y = snap(CGFloat(rows.lowerBound - baseRow) * pitch)
-        chunk.layer.frame = CGRect(x: 0, y: y, width: snap(CGFloat(layout.columns) * pitch),
-                                   height: snap(CGFloat(rows.upperBound - baseRow) * pitch) - y)
-        chunk.setWrapped(wraps, width: CGFloat(layout.columns) * pitch)
-    }
-
-    private func addChunk(_ index: Int) {
-        guard let delegate else { return }
-        let chunk = Chunk(index: index)
-        chunks[index] = chunk
-        layer.addSublayer(chunk.layer)
-        place(chunk)
-        chunk.key = blockKey(index)
-        if let key = chunk.key, let drawn = Self.blockCache[key] {   // no empty first frame
-            chunk.setContents(drawn); chunk.seed = drawn; cacheHits += 1
-        } else { cacheMisses += 1 }
-        // what is at hand first, the rest as it comes
-        for row in chunkRowRange(index) {
-            for column in 0..<layout.columns {
-                guard let item = layout.index(row: row, column: column) else { continue }
-                let id = delegate.rendererItem(at: item).id
-                if let have = delegate.rendererImage(for: id, tier: tier) {
-                    chunk.images[item] = have.image
-                    if have.isExact { continue }
-                }
-                chunk.asked += 1
-                chunk.requests.append(delegate.rendererLoad(at: item, id: id, tier: tier) { [weak self, weak chunk] image in
-                    guard let self, let chunk, chunks[chunk.index] === chunk else { return }
-                    chunk.images[item] = image
-                    chunk.arrived.insert(item)
-                    scheduleDraw(chunk)
-                })
-            }
-        }
-        draw(chunk)
-    }
-
-    private func scheduleDraw(_ chunk: Chunk) {
-        guard !chunk.drawPending else { return }
-        chunk.drawPending = true
-        Task { @MainActor [weak self, weak chunk] in
-            try? await Task.sleep(for: .milliseconds(60))   // a burst of arrivals is drawn once
-            guard let self, let chunk, chunks[chunk.index] === chunk else { return }
-            chunk.drawPending = false
-            draw(chunk)
-        }
-    }
-
-    /// The block in device pixels, each photo cropped to its square, off the main thread.
-    private func draw(_ chunk: Chunk) {
-        // one drawing at a time per block, and a finished one is always shown: dropping finished drawings for newer
-        // ones kept a block black for as long as pictures kept arriving (the operator's year level, 2026-12-13)
-        guard !chunk.rendering else { chunk.dirty = true; return }
-        let scale = displayScale, step = pitch * scale, gap = level.spacing * scale
-        let rows = chunkRowRange(chunk.index)
-        let size = CGSize(width: (chunk.layer.bounds.width * scale).rounded(), height: (chunk.layer.bounds.height * scale).rounded())
-        guard size.width >= 1, size.height >= 1 else { return }
-        // Only what changed since the last drawing goes into the block's kept bitmap: redrawing all ~430 squares for
-        // every few pictures that arrived took 0.7-1.7 s a time on a hot phone (2026-12-13). A new block starts from
-        // its kept drawing when there is one, so squares without a picture yet keep theirs instead of turning grey.
-        let whole = chunk.canvas?.size != size
-        let seed = whole ? chunk.seed.flatMap { $0.width == Int(size.width) && $0.height == Int(size.height) ? $0 : nil } : nil
-        var cells: [(CGRect, CGImage?)] = []
-        var drawing: [Int: ObjectIdentifier] = [:]
-        for row in rows {
-            for column in 0..<layout.columns {
-                guard let item = layout.index(row: row, column: column) else { continue }
-                let image = chunk.images[item], id = image.map(ObjectIdentifier.init)
-                if !whole, chunk.drawn[item] == id { continue }
-                let x = (CGFloat(column) * step).rounded(), top = (CGFloat(row - rows.lowerBound) * step).rounded()
-                let rect = CGRect(x: x, y: size.height - (CGFloat(row - rows.lowerBound + 1) * step - gap).rounded(),
-                                  width: (CGFloat(column + 1) * step - gap).rounded() - x,
-                                  height: (CGFloat(row - rows.lowerBound + 1) * step - gap).rounded() - top)
-                cells.append((rect, image))
-                if let id { drawing[item] = id }
-            }
-        }
-        guard whole || !cells.isEmpty else { return }   // nothing new since the last drawing
-        chunk.rendering = true
-        let work = SendableBox(cells), empty = Self.emptyCell, started = CACurrentMediaTime(), gone = chunk.gone
-        let canvas = whole ? nil : chunk.canvas, from = SendableBox(seed), drawnNow = drawing
-        Self.drawQueue.async {
-            guard !gone.value else { return }   // scrolled or zoomed away before its turn
-            let result = Self.render(work.value, size: size, empty: empty, onto: canvas, seed: from.value)
-            let image = SendableBox(result?.image)
-            DispatchQueue.main.async { [weak self, weak chunk] in
-                MainActor.assumeIsolated {
-                    guard let self, let chunk, self.chunks[chunk.index] === chunk else { return }
-                    chunk.rendering = false
-                    if let result {
-                        chunk.canvas = result.canvas
-                        if whole { chunk.drawn = drawnNow } else { chunk.drawn.merge(drawnNow) { $1 } }
-                        chunk.seed = nil
-                    }
-                    chunk.setContents(image.value)
-                    if let drawn = image.value, let key = chunk.key { Self.keep(drawn, for: key) }
-                    self.delegate?.rendererDrew(self)
-                    chunk.longestDrawing = max(chunk.longestDrawing, CACurrentMediaTime() - started)
-                    if chunk.dirty { chunk.dirty = false; self.draw(chunk) } else if chunk.arrived.count >= chunk.asked { chunk.report(left: false) }
-                }
-            }
-        }
-    }
-
-    /// Draws `cells` onto the block's kept bitmap (`onto`), or a new one (from `seed` when given, else empty squares
-    /// grey). Only on the drawing queue, one drawing per block at a time (`Chunk.rendering`).
-    private nonisolated static func render(_ cells: [(CGRect, CGImage?)], size: CGSize, empty: CGColor, onto kept: Canvas?,
-                                           seed: CGImage?) -> (canvas: Canvas, image: CGImage)? {
-        let canvas: Canvas
-        if let kept { canvas = kept } else {
-            guard let space = CGColorSpace(name: CGColorSpace.displayP3),
-                  let context = CGContext(data: nil, width: Int(size.width), height: Int(size.height), bitsPerComponent: 8, bytesPerRow: 0,
-                                          space: space, bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
-            else { return nil }
-            context.interpolationQuality = .medium
-            if let seed { context.draw(seed, in: CGRect(origin: .zero, size: size)) }
-            canvas = Canvas(context: context, size: size)
-        }
-        let context = canvas.context
-        context.setFillColor(empty)
-        for (rect, image) in cells {
-            guard let image, image.width > 0, image.height > 0 else {
-                if kept == nil, seed == nil { context.fill(rect) }
-                continue
-            }
-            // the middle square, as a tile shows it; what the square held before goes first
-            let side = min(image.width, image.height)
-            let square = image.cropping(to: CGRect(x: (image.width - side) / 2, y: (image.height - side) / 2, width: side, height: side)) ?? image
-            context.clear(rect)
-            context.draw(square, in: rect)
-        }
-        guard let image = context.makeImage() else { return nil }
-        return (canvas, image)
-    }
-}
-
-/// A block's kept bitmap. Drawn into only on the drawing queue, by one drawing at a time.
-private final class Canvas: @unchecked Sendable {
-    let context: CGContext
-    let size: CGSize
-    init(context: CGContext, size: CGSize) { self.context = context; self.size = size }
-}
-
-/// A flag set on the main thread and read on the drawing queue.
-private final class Flag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var on = false
-    var value: Bool { lock.withLock { on } }
-    func set() { lock.withLock { on = true } }
-}
-
-/// A block of rows of an overview level, drawn as one bitmap.
-@MainActor
-private final class Chunk {
-    let index: Int
-    let layer = CALayer()
-    /// Copies one width to either side while the grid wraps (an over-zoomed grid repeats its rows).
-    private var copies: [CALayer] = []
-    var images: [Int: CGImage] = [:]
-    var requests: [any MediaRequest] = []
-    var drawPending = false
-    var rendering = false
-    /// The block's bitmap, kept between drawings, and which picture each square was drawn with.
-    var canvas: Canvas?
-    var drawn: [Int: ObjectIdentifier] = [:]
-    /// A kept drawing it starts from (the cache), until its own first drawing.
-    var seed: CGImage?
-    /// Set when the block leaves: its drawing, not started yet, is skipped.
-    let gone = Flag()
-    /// Its place in the drawing cache (level, index, first and last photo).
-    var key: GridRenderer.BlockKey?
-    /// Pictures arrived while drawing: once more when it is done.
-    var dirty = false
-    // for the log: how long the block took to fill, and its slowest drawing
-    let born = CACurrentMediaTime()
-    var asked = 0
-    var arrived: Set<Int> = []
-    var longestDrawing: CFTimeInterval = 0
-    private var reported = false
-
-    /// A slow block in the app's log, once: filled after more than a second, a drawing over 50 ms, or scrolled away
-    /// unfilled after a second.
-    func report(left: Bool) {
-        guard !reported, asked > 0 else { return }
-        reported = true
-        let age = CACurrentMediaTime() - born, drawing = Int(longestDrawing * 1000)
-        if left, arrived.count < asked, age > 1 {
-            TimelineView.log?("mosaic block left unfilled: \(arrived.count) of \(asked) pictures after \(Int(age * 1000)) ms, slowest drawing \(drawing) ms")
-        } else if !left, age > 1 || longestDrawing > 0.05 {
-            TimelineView.log?("mosaic block: \(asked) pictures in \(Int(age * 1000)) ms, slowest drawing \(drawing) ms")
-        }
-    }
-
-    init(index: Int) {
-        self.index = index
-        // not drawn yet: the grey a tile shows before its picture, never the screen's white or black behind
-        layer.backgroundColor = UIColor(white: 0.5, alpha: 0.18).cgColor
-        layer.anchorPoint = .zero
-        layer.contentsGravity = .resize
-        layer.actions = ["contents": NSNull(), "position": NSNull(), "bounds": NSNull()]
-    }
-
-    func setContents(_ image: CGImage?) {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        layer.contents = image
-        // the grey stands in only until the first drawing (it showed in the gaps between squares, Gate 3)
-        layer.backgroundColor = image == nil ? UIColor(white: 0.5, alpha: 0.18).cgColor : nil
-        for copy in copies { copy.contents = image }
-        CATransaction.commit()
-    }
-
-    func setWrapped(_ wraps: Bool, width: CGFloat) {
-        if !wraps {
-            copies.forEach { $0.removeFromSuperlayer() }
-            copies = []
-            return
-        }
-        if copies.isEmpty {
-            copies = [CALayer(), CALayer()]
-            for copy in copies {
-                copy.anchorPoint = .zero
-                copy.contentsGravity = .resize
-                copy.actions = layer.actions
-                copy.contents = layer.contents
-            }
-        }
-        for (copy, side) in zip(copies, [-1.0, 1.0]) {
-            if copy.superlayer == nil, let parent = layer.superlayer { parent.addSublayer(copy) }
-            copy.frame = layer.frame.offsetBy(dx: CGFloat(side) * width, dy: 0)
-        }
-    }
-
-    func cancel() {
-        gone.set()
-        requests.forEach { $0.cancel() }
-        requests = []
-        layer.removeFromSuperlayer()
-        copies.forEach { $0.removeFromSuperlayer() }
-        copies = []
-    }
 }
 
 /// A square picture and, for videos, its duration.
@@ -538,8 +216,7 @@ private final class Tile {
     private var heart: CALayer?
 
     init() {
-        layer.contentsGravity = .resize
-        layer.backgroundColor = UIColor(white: 0.5, alpha: 0.18).cgColor
+        layer.contentsGravity = .resize   // clear until its picture comes: the GPU base shows the photo's square below
     }
 
     func setImage(_ image: CGImage?) {
