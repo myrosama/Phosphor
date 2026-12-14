@@ -293,6 +293,95 @@ CREATE TABLE packs (id TEXT PRIMARY KEY, fileId TEXT NOT NULL, messageId INTEGER
 packs: 1 }`. A phone checks a name before using its route; a worker without
 R10 answers without the new names.
 
+## 3c. R11: what the MacBook asked for during K5 (2026-12-13)
+
+Asked in `docs/mobile/plans/K5-sync-and-uploads.md` (branch `core/k5b-uploads`):
+- **The daily limit, told apart:** D1's free daily read or write limit is
+  answered as **503** `{ message, code: 'd1-daily-limit', limit, retryAt }` with
+  `Retry-After` until midnight UTC, so the backup engine waits and says why
+  (D45). The text it is recognised by is Cloudflare's own, as the REST API
+  answered on 2026-12-02 (code 7500): "Your account has exceeded D1's free tier
+  daily row read limit. Upgrade to a paid plan or wait until tomorrow (midnight
+  UTC) to continue." (`src/d1-limit.ts`).
+  - Handled in the main request handler (errors thrown to the top, and JSON 500s
+    a route answered itself), and passed on by the three places that caught it
+    and answered otherwise: the owner check (which would have let a hosted
+    request through), `telegram-config` and `/proxy`.
+  - Still answered without the code: the website's statistics and storage
+    figures (200 with zeros), `capabilities` and `server/version` (no D1 call).
+  - The website cannot read `Retry-After` (CORS doesn't expose it); its service
+    worker retries 4 times at most, and a refused query reads no rows.
+- **Storage fields in the sync:** each AssetRow carries `manifest`, exactly the
+  object `dc-manifest` serves, so the phone's bulk `dc-manifests` step retires.
+- **Reads in slices:** photo rows come 10 first, then as many as the page's
+  remaining bytes hold at the size its rows have had (at most 100). Measured
+  with 120 videos of 110 parts: rows read stay within 1.5× the rows sent
+  (the first R11 build read ~5× on such a library).
+- **Catching up reads at most 4 windows of the log a request** (each a log read
+  and up to five lookups), well under the free plan's 50 D1 queries, so a
+  catching-up page holds up to ~310 items, and a page may say "more" with
+  nothing in it after 400 log rows it can't send (the core accepts that,
+  CONTRACT_V2 §9.8).
+- **Gate 3 found a lost update** in the first R11 build: a change logged while
+  a page was assembled could be skipped when an earlier window of the same page
+  had sent that row. Now a row met again in a later window ends the page there,
+  and the next page sends its new state (an entity is also never twice on one
+  page, which the core's apply order needs). Tested by writing between windows
+  and replaying the pages as the core applies them.
+- Bulk create refuses more than 2,048 parts a photo (was 4,096).
+
+## 3d. R12: the Trash (CONTRACT_V2 5b, folded into v2) — spec, 2026-12-13
+
+The design agreed on 2026-11-28/30 (CONTRACT_V2 5b, the MacBook's answers),
+with D36: the purge destroys the photo's key. **This changes live behaviour:**
+today a delete is permanent (R3); after R12 a delete without `force` is a
+30-day Recently Deleted, and the website's Restore and Empty Trash work as its
+buttons already say (the worker reports `trash: true, trashDays: 30`).
+
+**Row states** (two new columns, `deletedAt`, `purgeAt`, ISO text):
+
+| State | isTrashed | purgeAt | purgedAt | Telegram parts, objectKey | Restorable |
+|---|---|---|---|---|---|
+| live | 0 | null | null | kept | |
+| in the trash | 1 | future | null | kept | **yes** |
+| purge due | 1 | now or past, or null (R3's rows) | null | being deleted | no |
+| purged | 1 | | set | gone; objectKey NULL | no |
+
+**Today's routes:**
+- `DELETE /api/assets {ids}`, `{ids, force: false}`, and `PUT … isTrashed: true`
+  (single and bulk): to the trash. Nothing goes to Telegram; the key stays.
+- `DELETE /api/assets {ids, force: true}`: delete now (`purgeAt = now`, then
+  R3's path; `objectKey = NULL` at once, D36), from the library or the trash.
+- `POST /api/trash/restore/assets {ids}`, `POST /api/trash/restore` (all):
+  restorable rows come back (`isTrashed = 0`, `deletedAt`/`purgeAt` cleared);
+  others are skipped and listed.
+- `POST|DELETE /api/trash/empty`: every restorable row becomes due, then the
+  purge drains (R3's caps: 1,000 rows, 40 Telegram calls a request).
+- The trash view (timeline `isTrashed=true`) lists restorable rows only, and
+  their thumbnails, originals and manifests still load; due and purged rows
+  stay 404, as R3 made them.
+- A Live Photo's still and video go to the trash, come back and are purged
+  together, keyed by the still. Album membership stays while in the trash and
+  comes back on restore; the purge removes it.
+
+**Contract v2:**
+- `/changes`: a restorable row arrives as `trashed: [{id, deletedAt,
+  purgeAt}]`; due and purged rows as `deleted`. Trashing, restoring and
+  becoming due each change a logged column.
+- `POST /api/v2/assets/restore {ids}` → `{restored: [ids], notRestorable:
+  [ids]}`.
+- "Delete now" and "Empty" use the routes above.
+
+**The 30-day purge:** one job drains due rows (100 at a time, at most 40
+Telegram calls). It runs after every delete or empty, and in the background of
+the month routes and `/changes` at most once an hour per worker, so it needs no
+schedule of its own. The 90-day tombstone clean-up, which only
+`/api/sync/stream` triggered (nothing calls it now), runs there too.
+
+**For the MacBook:** today's app sends `DELETE /api/assets {ids}` under a
+"deleted permanently" warning. After R12 that goes to the trash: send
+`force: true` until the app has its Recently Deleted.
+
 ## 4. Fenced swaps (compare-and-swap plus the lease) (test 9 passed)
 
 D1's Worker API runs a `batch()` as one transaction: when a statement throws,

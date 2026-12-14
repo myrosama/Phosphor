@@ -194,6 +194,16 @@ in the store talks to servers of many ages.
 Never emitted, though mobile asks for them: `AlbumV1`, `PartnerV1`, `MemoryV1`,
 `StackV1`, `PersonV1`, `AssetFaceV1`, `UserMetadataV1`, `AssetExifV1`.
 
+### The daily database limit (every route, R11)
+
+When the Cloudflare account has used D1's free daily row read or write limit,
+routes that need the database answer **503** with `{ message, code:
+"d1-daily-limit", limit: "read" | "write", retryAt }` and `Retry-After`
+(seconds until midnight UTC, when the limit resets). Read `code`: a 503
+without it (a Cloudflare outage) is not the limit. Every other database
+failure is still a 500. Not affected: `capabilities` and `server/version` (no
+database call); the statistics and storage figures answer 200 with zeros.
+
 ### Sync for the native apps — `changes.ts` (requires `env.DB`)
 
 | Route | Does |
@@ -210,7 +220,8 @@ cursor. Pages hold at most 500 rows (`limit` 1 to 500) or about 256 KB. An item
 can come more than once; apply by id. `assets` items are AssetRow (CONTRACT_V2
 §4, plus `description`, `city`, `country`; no per-row `rev`; `localDateTime`
 without a zone and `timeZone` beside it). Memberships may name an album or
-photo not received yet, or one sent as deleted. Design:
+photo not received yet, or one sent as deleted. Each asset row also carries `manifest`,
+exactly what `GET /api/assets/:id/dc-manifest` serves for it (R11). Design:
 `docs/plan/WORKER_V2.md` §3.
 
 ### Albums — `albums.ts`
