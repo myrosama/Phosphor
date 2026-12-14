@@ -1,5 +1,6 @@
 import type { Env } from './index';
 import { isSelfHost } from './selfhost-auth';
+import { d1DailyLimit } from './d1-limit';
 
 // One install belongs to one person.
 //
@@ -39,7 +40,10 @@ async function readOwner(env: Env): Promise<string | null | undefined> {
       .first();
     const value = typeof row?.value === 'string' ? row.value.trim() : '';
     cachedOwner = value || null;
-  } catch {
+  } catch (error: any) {
+    // The account's daily database limit lasts until midnight UTC, not a blip:
+    // answer it as such (503 with its code) rather than as "could not find out".
+    if (d1DailyLimit(error?.message)) throw error;
     // A failed read is NOT "there is no owner". Treating it as such would open
     // the install every time D1 hiccuped. Leave it uncached and UNDEFINED —
     // distinct from null — so the caller can tell "nobody owns this yet" from

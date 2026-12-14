@@ -328,12 +328,24 @@ describe('review findings (Gate 3)', () => {
   it('a limit above 500 is held to 500, and a photo changed three times comes once in a page', async () => {
     const { DB, a } = await library(3);
     await a.saveAlbum({ id: 'A1', albumName: 'Big', createdAt: T, updatedAt: T });
-    const s = await drain(DB);
-    // 600 small changes (memberships), so the row cap, not the 256 KB cap, ends the page.
-    for (let i = 0; i < 600; i++) DB.rows("INSERT INTO changes (kind, id, id2, tag) VALUES ('member', 'A1', ?, 1)", `x${i}`);
-    const { body } = await get(DB, `?limit=600&cursor=${encodeURIComponent(s.cursor)}`);
-    expect(body.albumAssets.removed.length).toBe(500);
+    // 600 small memberships in a first sync (its album lists are not read in
+    // slices), so the row cap, not the 256 KB cap, ends the page.
+    for (let i = 0; i < 600; i++) {
+      const id = `x${String(i).padStart(4, '0')}`;
+      DB.rows("INSERT INTO photos (id, ownerId, fileName, fileSize, mimeType, fileCreatedAt, uploadedAt, isTrashed) VALUES (?, 'someone-else', 'x', 1, 'image/jpeg', ?, ?, 0)", id, T, T);
+      DB.rows("INSERT INTO album_assets (albumId, assetId, addedAt) VALUES ('A1', ?, 't')", id);
+    }
+    const { body } = await get(DB, '?limit=600');
+    const items = body.assets.length + body.albums.length + body.albumAssets.added.length;
+    expect(items).toBe(500);
     expect(body.hasMore).toBe(true);
+    const s = await drain(DB);
+    // Catching up reads at most four windows a request (the free plan's query limit):
+    // never more than 500 items either.
+    for (let i = 0; i < 600; i++) DB.rows("INSERT INTO changes (kind, id, id2, tag) VALUES ('member', 'A1', ?, 1)", `y${i}`);
+    const { body: more } = await get(DB, `?limit=600&cursor=${encodeURIComponent(s.cursor)}`);
+    expect(more.albumAssets.removed.length).toBeLessThanOrEqual(500);
+    expect(more.hasMore).toBe(true);
     const s2 = await drain(DB, s.cursor);
     for (let i = 0; i < 3; i++) await a.updatePhoto('p2', { description: `v${i}` });
     const { body: next } = await get(DB, `?cursor=${encodeURIComponent(s2.cursor)}`);

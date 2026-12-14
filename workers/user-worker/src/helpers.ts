@@ -414,26 +414,6 @@ export function localTimeOf(text: unknown, fileCreatedAt?: unknown): { localDate
   return { localDateTime: `${m[1]}.000Z`, timeZone, offsetHours: minutes / 60 };
 }
 
-/** Which of D1's free-plan daily limits an error's text names ('read' or
- *  'write'), or null. Cloudflare's wording (D1 error list, enforced since
- *  2026-09-01): "Your account has exceeded D1's free tier daily row read limit." */
-export function d1DailyLimit(text: unknown): 'read' | 'write' | null {
-  const m = typeof text === 'string' ? /exceeded D1's free tier daily row (read|write) limit/i.exec(text) : null;
-  return m ? (m[1].toLowerCase() as 'read' | 'write') : null;
-}
-
-/** The answer when the account's daily D1 limit is used up: 503 with a code the
- *  apps tell apart from a failure, and when it resets (midnight UTC). */
-export function dailyLimitResponse(kind: 'read' | 'write', now = Date.now()): Response {
-  const reset = new Date(now);
-  reset.setUTCHours(24, 0, 0, 0);
-  const seconds = Math.max(1, Math.ceil((reset.getTime() - now) / 1000));
-  return new Response(JSON.stringify({
-    message: `This Cloudflare account has used its free daily database ${kind} limit. It resets at midnight UTC.`,
-    code: 'D1_DAILY_LIMIT', limit: kind, retryAt: reset.toISOString(),
-  }), { status: 503, headers: { 'Content-Type': 'application/json', 'Retry-After': String(seconds) } });
-}
-
 export function json(data: any, status = 200): Response {
   return new Response(JSON.stringify(data), {
     status,

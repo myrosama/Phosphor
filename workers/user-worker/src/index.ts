@@ -13,7 +13,8 @@ import { handleV2 } from './changes';
 import { handleDrive } from './drive';
 import { handleWebDav } from './webdav';
 import { linkExistingLivePhotos } from './link-live-photos';
-import { requireAuth, json, d1DailyLimit, dailyLimitResponse } from './helpers';
+import { requireAuth, json } from './helpers';
+import { d1DailyLimit, dailyLimitResponse } from './d1-limit';
 import { isSelfHost } from './selfhost-auth';
 import { getUpdateStatus } from './update-check';
 import { getCachedConfig } from './cached-config';
@@ -125,6 +126,7 @@ async function relaysOwnBot(env: Env, target: URL): Promise<'yes' | 'no' | 'unav
     const telegram = await new D1Adapter(env.DB).getJsonConfig<any>('telegram');
     onRecord = telegram?.botToken || telegram?.bot_token || null;
   } catch (error: any) {
+    if (d1DailyLimit(error?.message)) throw error; // answered as the daily limit, with its code
     console.error('[proxy] could not read the bot token on record:', error?.message);
     return 'unavailable';
   }
@@ -302,7 +304,7 @@ export default {
 
       // A route that caught D1's daily limit itself answers 500 with its text:
       // make it the same 503 every other route gives.
-      if (response.status === 500) {
+      if (response.status === 500 && (response.headers.get('Content-Type') || '').includes('application/json')) {
         const kind = d1DailyLimit(await response.clone().text().catch(() => ''));
         if (kind) response = dailyLimitResponse(kind);
       }

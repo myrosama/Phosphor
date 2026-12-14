@@ -148,7 +148,7 @@ function problem(it: any): string | null {
   if (!isAscii(it.objectKey, MAX_KEY_FIELD) || !it.objectKey) return 'objectKey';
   if (!optAscii(it.ext, MAX_KEY_FIELD)) return 'ext';
   const chunks = it.telegramChunks;
-  if (!Array.isArray(chunks) || chunks.length === 0 || chunks.length > 4096
+  if (!Array.isArray(chunks) || chunks.length === 0 || chunks.length > 2048
     || !chunks.every((c: any) => c && isInt(c.index, 0, 1_000_000) && isInt(c.message_id, 1, 2147483647) && isAscii(c.file_id, 256) && c.file_id)) {
     return 'telegramChunks: 1 or more {index, message_id, file_id}';
   }

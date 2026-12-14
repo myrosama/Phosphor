@@ -1,4 +1,5 @@
 import type { Env } from './index';
+import { d1DailyLimit } from './d1-limit';
 import { isSelfHost } from './selfhost-auth';
 import { json, requireAuth } from './helpers';
 import { D1Adapter } from './d1-adapter';
@@ -103,6 +104,7 @@ async function handleTelegramConfig(request: Request, env: Env): Promise<Respons
   try {
     config = await getCachedConfig<any>(env, session.uid, session.idToken, 'telegram', { requireLocalCopy: true });
   } catch (error: any) {
+    if (d1DailyLimit(error?.message)) throw error; // answered as the daily limit, with its code
     console.error('[telegram-config] could not keep the local copy:', error?.message);
     return json({ message: 'Temporarily unavailable' }, 503); // clients retry
   }

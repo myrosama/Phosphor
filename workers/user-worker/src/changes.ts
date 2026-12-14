@@ -40,14 +40,16 @@ const ASSET_READ_COLUMNS = [
   'keySource', 'objectKey', 'previewSize', 'moovOffset', 'moovLength',
 ];
 const ROW_SLICE = 100;
+// The first slice of a page, before anything says how big its rows are.
+const FIRST_SLICE = 10;
 
 const MAX_PAGE_ROWS = 500;
 // The free plan allows 10 ms of CPU a request; JSON size is what costs it (test 15).
 const MAX_PAGE_BYTES = 256 * 1024;
-// Windows of the log a page reads before answering (8 × ROW_SLICE = 800 log
-// rows at most): enough to fill a page, and to move past rows it can't send
-// (another owner's, which a library with one owner doesn't have).
-const MAX_ROUNDS = 8;
+// Windows of the log a page reads before answering: enough to fill a page, and
+// few enough that a request stays well under the free plan's 50 D1 queries
+// (each window is a log read plus up to five lookups).
+const MAX_ROUNDS = 4;
 
 // `+ownerId`: without the plus, SQLite seeks the owner indexes and reads the
 // whole table for every page (30,002 rows instead of 501, test 18).
@@ -310,12 +312,19 @@ async function changes(env: Env, uid: string, url: URL, setup: { epoch: string; 
   }
 
   const page = new Page();
+  // Rows to read next: a few at first, then as many as the page's remaining
+  // bytes hold at the size its rows have had, never more than ROW_SLICE.
+  const slice = (cap: number) => {
+    if (page.count === 0) return Math.min(cap, FIRST_SLICE);
+    const per = Math.max(1, page.bytes / page.count);
+    return Math.max(1, Math.min(cap, ROW_SLICE, Math.floor((MAX_PAGE_BYTES - page.bytes) / per) + 1));
+  };
   if (c.a) {
     let [table, key1, key2] = c.a;
     let budget = limit;
     while (table < 4) {
       // Photo rows carry their part lists: read them a slice at a time.
-      const n = table === 0 ? Math.min(budget, ROW_SLICE) : budget;
+      const n = table === 0 ? slice(budget) : budget;
       const rows = (table === 0
         ? await db.prepare(phaseAAssetsSql(cols)).bind(uid, key1, n + 1).all()
         : table === 1
@@ -354,12 +363,13 @@ async function changes(env: Env, uid: string, url: URL, setup: { epoch: string; 
     // Nothing sent yet: go straight on, so no page says "more" with nothing in it.
   }
 
-  // Each entity once per page, in its current state, in log order.
-  const sent = new Set<string>();
+  // Each entity once per page, in its current state, in log order; the window
+  // that sent it, because a later window may hold a newer change to it.
+  const sentIn = new Map<string, number>();
   for (let round = 0; round < MAX_ROUNDS; round++) {
     // A window of at most ROW_SLICE log rows, so its photo rows (with their part
     // lists) come a slice at a time; more windows fill the page.
-    const n = Math.min(limit - page.count, ROW_SLICE);
+    const n = slice(limit - page.count);
     const rows = (await db.prepare(LOG_SQL).bind(c.r, n + 1).all()).results || [];
     const window = rows.slice(0, n);
     if (window.length === 0) return json(page.body(c, false));
@@ -383,7 +393,12 @@ async function changes(env: Env, uid: string, url: URL, setup: { epoch: string; 
     let full = false;
     for (const row of window) {
       const key = `${row.kind}\n${row.id}\n${row.id2}`;
-      if (!sent.has(key)) {
+      const earlier = sentIn.get(key);
+      // Sent by an earlier window of this page, from a read made before this
+      // row was logged: end the page here, so the next one sends its new state.
+      // (Twice on one page would also break phones that apply each list in turn.)
+      if (earlier !== undefined && earlier < round) { full = true; break; }
+      if (earlier === undefined) {
         let ok = true;
         if (row.kind === 'asset') {
           const p = assetById.get(row.id);
@@ -405,7 +420,7 @@ async function changes(env: Env, uid: string, url: URL, setup: { epoch: string; 
           if (ok) page.library = item;
         }
         if (!ok) { full = true; break; }
-        sent.add(key);
+        sentIn.set(key, round);
       }
       c = { ...c, ...anchorOf(row) };
     }
