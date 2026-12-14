@@ -279,6 +279,7 @@ final class BackupEngine {
             await tidying?.value
             await OfflineSync.shared.runAndWait()      // danach Vorschauen fürs Offline-Blättern nachladen
             await SquareFiller.runAndWait()            // then the grid's squares (bytes on disk only, no GPU work)
+            await SquareFiller.repack()                // and their nightly tidying (timeline order, no gaps)
             once.complete(phase == .done)
         }
     }

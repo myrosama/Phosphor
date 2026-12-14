@@ -70,6 +70,22 @@ public final class TimelineView: UIView {
         }, pause: pause, stop: stop)
     }
 
+    /// The nightly tidying of the phone's packs (`SquareStore.repack`), in the library's order, newest first. Files
+    /// only. Returns whether it rewrote them.
+    public static func repackSquares(stop: @escaping @Sendable () -> Bool) async -> Bool {
+        guard let library = views.allObjects.lazy.compactMap({ $0.library }).first else { return false }
+        var order: [(id: String, version: String)] = []
+        order.reserveCapacity(library.count)
+        for i in stride(from: library.count - 1, through: 0, by: -1) {
+            if i % 2_000 == 0 { await Task.yield() }
+            guard i < library.count else { continue }
+            let item = library.item(at: i)
+            if !item.id.isEmpty { order.append((item.id, item.pictureVersion ?? "")) }
+        }
+        let store = squares, list = order
+        return await Task.detached(priority: .utility) { (try? store.repack(order: list, shouldStop: stop)) ?? false }.value
+    }
+
     /// The library's final picture (never a stand-in), or nil after 10 s.
     private static func finalPicture(_ library: any MediaLibrary, at index: Int, pixels: Int) async -> CGImage? {
         final class Once { var done = false; var request: (any MediaRequest)? }

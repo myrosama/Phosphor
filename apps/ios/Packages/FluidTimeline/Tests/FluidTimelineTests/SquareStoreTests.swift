@@ -103,4 +103,65 @@ import Testing
         #expect(store.slot(id: "old", version: "1") == nil)
         #expect(try store.put(solid(16, 16, red: 1), id: "new", version: "1", generation: store.generation) == SquareStore.Slot(page: 0, index: 0))
     }
+    private func red(_ i: Int) -> CGFloat { CGFloat(i % 256) / 255 }
+
+    /// 1,500 squares, 375 of them replaced by a new version (375 holes), asked for in a shuffled order.
+    private func fragmented() throws -> (SquareStore, URL, [(id: String, version: String)]) {
+        let dir = folder()
+        let store = SquareStore(folder: dir)
+        for i in 0..<1500 { try store.put(solid(8, 8, red: red(i)), id: "p\(i)", version: "1") }
+        for i in stride(from: 0, to: 1500, by: 4).prefix(400) { try store.put(solid(8, 8, red: red(i), green: 1), id: "p\(i)", version: "2") }
+        store.flush()
+        var rng = SystemRandomNumberGenerator()
+        let order = (0..<1500).shuffled(using: &rng).map { i in (id: "p\(i)", version: i % 4 == 0 && i < 1600 ? "2" : "1") }
+        return (store, dir, order)
+    }
+
+    @Test func repackOrdersAndDropsHoles() throws {
+        let (store, dir, order) = try fragmented()
+        #expect(store.pageCount == 2 && store.filled == 1875)   // 375 replaced: 375 holes
+        #expect(try store.repack(order: order, shouldStop: { false }))
+        #expect(store.filled == 1500 && store.pageCount == 2)
+        for (k, o) in order.enumerated() {
+            let slot = try #require(store.slot(id: o.id, version: o.version))
+            #expect(Int(slot.page) * SquareStore.perPage + Int(slot.index) == k)
+        }
+        let slot4 = try #require(store.slot(id: "p4", version: "2"))
+        let replaced = try #require(store.square(slot4))
+        #expect(centre(replaced) == [0, 255, 4, 255])
+        #expect(store.slot(id: "p4", version: "1") == nil)
+        let reopened = SquareStore(folder: dir)          // the new layout survives a relaunch
+        #expect(reopened.slot(id: order[0].id, version: order[0].version) == SquareStore.Slot(page: 0, index: 0))
+        let dirs = try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { $0.hasPrefix("pages") }
+        #expect(dirs.count == 1)                          // the old pages are gone
+    }
+
+    @Test func stopBeforeSwapKeepsOldStore() throws {
+        let (store, dir, order) = try fragmented()
+        let before = order.map { store.slot(id: $0.id, version: $0.version) }
+        var calls = 0
+        #expect(try !store.repack(order: order, shouldStop: { calls += 1; return calls > 5 }))
+        #expect(order.map { store.slot(id: $0.id, version: $0.version) } == before)
+        #expect(SquareStore(folder: dir).slot(id: order[0].id, version: order[0].version) == before[0])
+    }
+
+    @Test func compactStoreIsLeftAlone() throws {
+        let store = SquareStore(folder: folder())
+        for i in 0..<100 { try store.put(solid(8, 8, red: red(i)), id: "c\(i)", version: "1") }
+        let generation = store.generation
+        #expect(try !store.repack(order: (0..<100).map { (id: "c\($0)", version: "1") }, shouldStop: { false }))
+        #expect(store.generation == generation)
+    }
+
+    @Test func leftoverPagesAreRemovedOnOpen() throws {
+        let dir = folder()
+        let store = SquareStore(folder: dir)
+        for i in 0..<10 { try store.put(solid(8, 8, red: 1), id: "l\(i)", version: "1") }
+        store.flush()                                     // the index knows ten squares, one page
+        for i in 10..<1100 { try store.put(solid(8, 8, red: 1), id: "l\(i)", version: "1") }   // the app dies before saving
+        let reopened = SquareStore(folder: dir)
+        let pages = try FileManager.default.contentsOfDirectory(atPath: dir.appendingPathComponent("pages").path)
+        #expect(pages == ["0000"])
+        #expect(reopened.slot(id: "l9", version: "1") != nil)
+    }
 }

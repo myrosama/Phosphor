@@ -40,6 +40,8 @@ final class GPUGrid {
     private var textureEpoch = 0
     /// Bumped when the library or the store changes: squares asked for before must not land after.
     private var generation = 0
+    /// The store's own generation: a wipe or a repack moves every slot, so all of them are asked for again.
+    private var storeGeneration: Int
 
     private var resident: [Int32: Int] = [:]
     /// Squares written before each resident page was read (all in its texture), and those copied in since.
@@ -91,6 +93,7 @@ final class GPUGrid {
     init(store: SquareStore, delegate: GPUGridDelegate) {
         self.store = store
         self.delegate = delegate
+        storeGeneration = store.generation
         queue = device?.makeCommandQueue()
         layer.device = device
         layer.pixelFormat = .bgra8Unorm
@@ -178,6 +181,13 @@ final class GPUGrid {
             layer.frame = f.viewport
             layer.contentsScale = f.scale
             layer.drawableSize = CGSize(width: f.viewport.width * f.scale, height: f.viewport.height * f.scale)
+        }
+        let layout = store.generation
+        if layout != storeGeneration {
+            storeGeneration = layout
+            libraryChanged()
+            uploads.removeAll()
+            releaseTexture()
         }
         if pages == nil { pages = makeTexture(device) }
         guard let pages else { return }
