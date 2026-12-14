@@ -88,6 +88,17 @@ Checks after the fixes: 324 core tests, the dc-sim batch simulation (7, incl. th
 - **Result:** 24–25 ms/s, longest frame 33–35 ms (two runs); the 40,000-photo check: zooms 0–13 ms/s. Still over
   Apple's 5 ms/s on the Simulator's debug build; the phone (release build) to be measured.
 
+### P2 step 2, 2026-12-13: blocks draw only what changed (b4c79285)
+
+- A mosaic block kept its bitmap and redrew only the squares whose picture changed, instead of all ~430 each time
+  a few arrived (phone, hot: 0.7–1.7 s a full drawing). The 15 → 5 zoom: 12 ms/s on the Simulator (from 24–25).
+- **Found while doing it:** the neighbouring levels cannot be drawn ahead, because a pinch's in-between layout
+  depends on where the fingers are (`ZoomPath.phases`). "Never an empty frame" therefore needs the GPU to draw any
+  layout at once from squares already in memory, as Photos does.
+- **Approved 2026-12-14** (the operator: *"yes approve the gpu plan, plan it with packs"*); this is P3 now:
+  `2026-12-14-gpu-grid-and-packs.md`. It also corrects "all squares in GPU memory": a window of ~8,000 is
+  resident (128 MiB), and the rest sit in the phone's packs (16 KiB a photo, raw, no decoding).
+
 ## B. Backup like a professional app
 
 ### B1. Found so far

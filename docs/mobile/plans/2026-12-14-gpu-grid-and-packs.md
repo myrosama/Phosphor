@@ -1,0 +1,304 @@
+# The grid on the GPU, drawn from packs on the phone: Implementation Plan (Mac, 2026-12-14)
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+The operator, 2026-12-14: *"yes approve the gpu plan, plan it with packs"*. This is K8 step 3
+(`K8-grid-engine.md`) and P3 of `2026-12-13-smooth-grid-and-backup.md`, with the GPU drawing added.
+
+**Goal:** never an empty or white/black frame while scrolling or zooming at any level, at 40,000+ photos. Every
+cell always shows at least its 64 px square, drawn by the GPU from packs kept on the phone.
+
+**Architecture:**
+- **The phone's packs (`SquareStore`):** every photo's 64 × 64 square, as raw pixels, in a few large files. They
+  are filled ahead of time: on demand, while the app is idle, and at night. Reading needs no decoding.
+- **One Metal layer under the whole grid (`GPUGrid`):** each frame it draws every placement
+  `ZoomEngine.placements()` returns, mid-pinch both levels with their opacities, from squares already in GPU
+  memory. This is why the GPU is needed: a pinch's in-between layout depends on the fingers (`ZoomPath.phases`), so
+  no level can be drawn ahead of it. The GPU draws any layout in under a millisecond.
+- **The sharp tiles stay on top:** at 5, 3 and 1 columns, the existing CALayer tiles show the sharp pictures,
+  selection, badges and accessibility. Until a sharp picture arrives, the square shows through from below.
+- **The year and month mosaics are deleted** (block drawing, block cache, the 0.4 s hold).
+
+**Tech Stack:** Swift 6, Metal (CAMetalLayer, instanced quads, one `texture2d_array`), CoreGraphics, PhotoKit;
+Rust dc-core + UniFFI for the cloud packs (task 6).
+
+**Spec:**
+- `docs/mobile/plans/K8-grid-engine.md` (§2 tiers, §3 mosaics, step 3);
+- `docs/mobile/plans/2026-12-13-smooth-grid-and-backup.md` §A3 (the one algorithm);
+- `docs/plan/STORAGE_V2.md` P4 (cloud packs).
+
+## What "kept in GPU memory" means (correcting what I told the operator)
+
+"All small squares in GPU memory" does not fit at 40,000 photos. What is resident is a window around the screen.
+
+| Number | Value |
+|---|---|
+| One square | 64 × 64 × 4 B = 16 KiB |
+| One page (one GPU texture slice, 2048 × 2048) | 1,024 squares = 16 MiB |
+| The packs on disk | 10,000 photos = 160 MiB; the operator's ~6,200 ≈ 100 MiB; 40,000 = 640 MiB (Photos' own thumbnail tables are of this order) |
+| In GPU memory | 8 pages = 128 MiB ≈ 8,000 squares; a year-level screen is ~2,400 (33 × 72) |
+| Freed | the mosaic block cache (24 × ~2 MiB) and the blocks' bitmaps |
+| A year-level fling | a new screen is ~38 MiB read from flash (~20–40 ms on a background queue); a cell whose page is still on its way shows the grey for those few frames |
+
+## Global Constraints
+
+- **Square format:**
+  - edge `SquareStore.side = 64` px, centre crop, BGRA8 premultiplied in Display P3;
+  - CoreGraphics side: `premultipliedFirst | byteOrder32Little` (as the mosaic draws today);
+  - Metal side: `.bgra8Unorm`, with `CAMetalLayer.colorspace` = Display P3.
+- **Calibration knob:** if 15 columns looks soft on the phone, `side` goes to 80 (25 KiB a photo). The operator
+  judges; it is one constant.
+- **Store location and protection:**
+  - in `Library/Caches/packs/`;
+  - file protection `.completeUntilFirstUserAuthentication`, so the night task can write while the phone is locked.
+- **Reads use `pread`, never `mmap`:** a file purged or truncated under a mapping crashes (SIGBUS).
+- **Wiped at sign-out and account switch**, the files and the GPU pages both (Gate 3 2026-12-13: another
+  account's pictures in memory).
+- **A photo's square is keyed by item id + picture version:**
+  - cloud: its ThumbHash;
+  - phone: `PHAsset.modificationDate`;
+  - a new version gets a new square, and the old one is never drawn.
+- **GPU work only while the app is active:** no command buffer when `applicationState == .background`. The night
+  task writes bytes only.
+- **At most 8 resident pages.** A memory warning drops all pages but the ones drawn in the last frame. A page
+  drawn in the last 3 frames is never overwritten.
+- **Per-frame cost:**
+  - item lookups and store lookups happen only when a level's visible range changes, never per frame;
+  - a frame only recomputes positions and encodes one draw.
+- **Background work yields to the finger** (`OfflineSync.userBusy` / `TimelineView.motion`).
+- **Tests run on `SampleLibrary`, the Simulator or dc-sim, never against the live account** (D1 read quota).
+- **Logs:** never a photo's name or place. Counts and times only.
+- **Process:**
+  - Gate 3 (security + spec reviewers) after each task; HIGH and MEDIUM fixed before the next;
+  - commits without AI trailers;
+  - records updated each task: this file, K8 row 3, `EXECUTION_STATUS.md`, `NOW.md`.
+
+## Acceptance (from the phone's own log)
+
+- **A new `PerfLog` number per gesture:**
+  - "… Ruckler N ms/s · längstes Bild N ms · **leer N**";
+  - `leer` = cell-frames drawn with no square;
+  - it must be **0** at every level once the packs are filled.
+- **Stutter:** Ruckler ≤ 5 ms/s at 33, 15, 5 and 3 columns on the operator's iPhone (release build). No HÄNGER
+  line while scrolling or zooming.
+- **Simulator:**
+  - `testStutter40k` no worse than today (zooms 0–13 ms/s);
+  - `testZoomFlash` frames with no blank grid area.
+
+## Review Focus
+
+1. **A photo edited elsewhere** (ThumbHash or modification date changes) must never show its old square. The
+   new one fills on the next visit. Test: task 1, `newVersionGetsNewSlot`.
+2. **Sign out, then sign in to another account:** nothing of the previous account is drawn, neither from disk
+   nor from the GPU pages. Test: task 2, `signOutDropsSquares` (UI test).
+3. **The library changes under the GPU grid** (a new photo taken, a delete, a phone copy paired with its cloud
+   copy so the item's id changes): the right squares, no crash, no stale index. Test: task 2,
+   `libraryChangeRedrawsFromStore`.
+4. **A memory warning mid-fling:** residency shrinks, frames keep drawing (grey for what was dropped), no crash.
+   Test: task 2, `memoryWarningKeepsDrawing`.
+5. **Disk full, or the app killed mid-write:** the index is never corrupt (written whole and atomically); a
+   half-written square is never referenced. Test: task 1, `reopenAfterInterruptedPut`.
+
+---
+
+### Task 1: The phone's packs (`SquareStore`)
+
+**Files:**
+- Create: `apps/ios/Packages/FluidTimeline/Sources/FluidTimeline/Media/SquareStore.swift`
+- Test: `apps/ios/Packages/FluidTimeline/Tests/FluidTimelineTests/SquareStoreTests.swift`
+
+**Interfaces:**
+- Produces:
+  - `final class SquareStore: @unchecked Sendable`, locked with `NSLock` like `Flag`;
+  - `init(folder: URL)`;
+  - `static let side = 64`, `static let perPage = 1024`;
+  - `struct Slot: Hashable, Sendable { let page: Int32; let index: Int32 }`;
+  - `func slot(id: String, version: String) -> Slot?`;
+  - `func put(_ image: CGImage, id: String, version: String) throws -> Slot`: centre-crops and scales into a new
+    slot, writes the 16 KiB, then records it;
+  - `func readPage(_ page: Int32, into buffer: UnsafeMutableRawPointer)`: the 16 MiB page, squares contiguous;
+  - `func square(_ slot: Slot) -> CGImage?`: for tests and stand-ins;
+  - `var pageCount: Int32`;
+  - `func flush()`: writes the index atomically, debounced by its callers;
+  - `func wipe()`.
+- Layout:
+  - `pages/NNNN`: each square is 16 KiB contiguous at `index * 16 KiB`;
+  - `index.json`: `[id: {v, page, index}]` plus `next` (the next free slot);
+  - a square is in the index only after its bytes are written.
+- Cost: no UIKit, so `swift test` runs it on the Mac.
+
+- [ ] **Step 1: Write the failing tests**
+
+```swift
+@Suite struct SquareStoreTests {
+    @Test func putThenReadBack()                 // put a solid red 300×200 image → slot(id:v:) non-nil; square(slot) is 64×64, centre pixel red
+    @Test func newVersionGetsNewSlot()           // put id "a" v "1", then v "2" → different slots; slot(id:"a", version:"1") == nil
+    @Test func idsWithSlashesAreFine()           // PhotoKit ids "ABC/L0/001" round-trip
+    @Test func pagesRollOver()                   // 1,500 puts → pageCount == 2; readPage(1) holds square 1,024's bytes at offset 0
+    @Test func reopenAfterInterruptedPut()       // put 10, flush, put 1 more without flush, new SquareStore(folder:) → 10 slots, the 11th nil, next put works
+    @Test func wipeEmptiesEverything()           // wipe → slot == nil for all, pageCount == 0, folder empty
+}
+```
+
+- [ ] **Step 2: Run them and see them fail.** Run `cd apps/ios/Packages/FluidTimeline && swift test --filter SquareStoreTests`. Expected: FAIL, "cannot find 'SquareStore'".
+- [ ] **Step 3: Implement `SquareStore`** as in Interfaces. Crop as the mosaic does today (`GridRenderer.render`: the centre square).
+- [ ] **Step 4: Run them and see them pass.** Run the same command. Expected: all 6 pass, and the earlier suites still pass.
+- [ ] **Step 5: Gate 3 and records, then commit:** `feat(ios): the phone's packs: every photo's 64 px square, raw, in a few files`.
+
+### Task 2: `GPUGrid`, the Metal base under every level
+
+**Files:**
+- Create: `.../FluidTimeline/Timeline/GPUGrid.swift`, `.../FluidTimeline/Resources/Grid.metal`
+- Modify: `.../Timeline/TimelineView.swift`:
+  - make it in `init`;
+  - put its layer at index 0 of `stage.layer`;
+  - call it in `refresh()` inside the existing `CATransaction`;
+  - `public static func takeEmptyCells() -> Int`.
+- Modify: `.../Timeline/GridRenderer.swift`: overview levels return before `updateMosaics` (no blocks made; the code is deleted in task 3).
+- Modify: `apps/ios/App/Core/PerfLog.swift`: `motionEnded` appends ` · leer N` from `TimelineView.takeEmptyCells()`.
+- Modify: `apps/ios/App/FotosApp.swift` `signOut`: `TimelineView.wipeSquares()`, which wipes the store and drops the GPU pages.
+- Test: `.../Tests/FluidTimelineTests/GPUGridLayoutTests.swift`; `apps/ios/UITests/LibraryK8Tests.swift`.
+
+**Interfaces:**
+- Consumes:
+  - task 1's `SquareStore`;
+  - `ZoomEngine.Placement`;
+  - `GridRendererDelegate.rendererItem(at:)` and `rendererLoad(at:id:tier:handler:)` with `tier: 96`, which fills a missing square on demand: the handler `put`s it and writes it into the resident page.
+- Produces:
+  - `@MainActor final class GPUGrid`, with `let layer: CAMetalLayer` and `init(store: SquareStore, delegate: GridRendererDelegate)`;
+  - `func draw(_ placements: [ZoomEngine.Placement], levels: [GridLevel], viewport: CGRect)`;
+  - `func dropPages()`;
+  - `static func cells(for placement: ZoomEngine.Placement, level: GridLevel, viewport: CGRect, scale: CGFloat) -> [(index: Int, frame: CGRect)]`: a pure function, the same snapped frames as `GridRenderer.frame(of:)`;
+  - `MediaItem.pictureVersion: String?` (new field):
+    - `CoreMediaLibrary`: the ThumbHash;
+    - `PhotoKitLibrary`: the modification date;
+    - `SampleLibrary`: `"s"`.
+
+**How it draws (decided here):**
+- **Draw order and blending:**
+  - one instanced draw per frame, levels in placement order (the denser one first, opaque, the next with its opacity);
+  - premultiplied alpha blending.
+- **Instance data:**
+  - each instance is `{ rect (viewport pt), slice: UInt16 (0xFFFF = grey), cell in page: UInt16, opacity: Float }`;
+  - UVs are inset half a texel, so neighbouring squares never bleed.
+- **Frame sync:** `presentsWithTransaction = true`, so the Metal frame lands in the same Core Animation commit as
+  the tile layers and month labels: no one-frame double image while scrolling.
+- **Pages:**
+  - loaded on a serial background queue (`pread` into a staging buffer, `replace(region:)` per square into a
+    free slice of one `texture2d_array` of 8 slices, LRU);
+  - the grid redraws itself with its last placements when a page lands.
+- **Per-frame cost:** the visible cells' `(slot or nil)` are cached per level and recomputed only when the
+  visible range changes, the library changes, or a square arrives.
+
+- [ ] **Step 1: Write the failing test**
+
+`cellsMatchTileFrames`: for placements at 33, 15 and 5 columns, scale 1 and 0.6, with and without `wraps`,
+`GPUGrid.cells` returns the same indices and frames (± 0.5 pt) as the CALayer tiles' `frame(of:)` at the same
+placement. Expose `frame(of:)` as `static` for the test.
+
+- [ ] **Step 2: Run it and see it fail.** Run `swift test --filter GPUGridLayoutTests`. Expected: FAIL, "cannot find 'GPUGrid'".
+- [ ] **Step 3: Implement `GPUGrid.cells`, the shader, the residency and the wiring.** Run the test again. Expected: PASS.
+- [ ] **Step 4: UI checks on the Simulator** (`-DCSampleLibrary 40000`):
+  - `testMosaicLevels`, `testZoomFlash`, `testOverviewEnd` pass;
+  - screenshots at 33 and 15 columns show photos, not grey;
+  - `testStutter40k`: zooms ≤ 13 ms/s;
+  - the log's `leer` is 0 on a second pass over the same places.
+- [ ] **Step 5: New UI tests:**
+  - `signOutDropsSquares`: sign-out wipes the folder (`SquareStore.pageCount == 0` via a debug launch flag);
+  - `libraryChangeRedrawsFromStore`: `SampleLibrary` inserts 50 items mid-scroll, no crash, `leer` returns to 0;
+  - `memoryWarningKeepsDrawing`: `simctl` memory warning mid-fling, the app stays up.
+- [ ] **Step 6: Install on the operator's phone; read `leistung.log`** after they use it (Ruckler and leer per level).
+- [ ] **Step 7: Gate 3 and records, then commit:** `perf(ios): the grid's base is drawn by the GPU from the phone's packs`.
+
+### Task 3: Delete the mosaics and the hold
+
+**Files:**
+- Modify: `GridRenderer.swift`: delete `Chunk`, `Canvas`, `Flag`, `BlockKey`, the block cache, `updateMosaics`, `render`, `forgetDrawings`, `isReady`, `lastPlacement`.
+- Modify: `TimelineView.swift`: delete `holding`, `holdStarted`, `rendererDrew` and its delegate method.
+- Modify: `GridRenderer.add`: a tile's layer background is clear until its picture arrives, so the square below shows (not the tiles' grey).
+- Modify: `CoreMediaLibrary.miniRequest` / `cloudRequest`: drop the stand-in chain (mini, ThumbHash), which the base now provides; keep the requests themselves.
+
+- [ ] **Step 1:** Delete the code above. Build. Run: `xcodebuild … build`. Expected: BUILD SUCCEEDED, no warnings added.
+- [ ] **Step 2:** Run the UI checks from task 2 step 4, the app tests (`DCPhotosTests`) and `swift test`. Expected: all pass.
+- [ ] **Step 3:** `testZoomFlash` frame check (a screen recording of the Simulator, the blank-area script re-made in the scratchpad). Expected: 0 frames with blank grid area.
+- [ ] **Step 4: Gate 3 and records, then commit:** `refactor(ios): drop the CPU mosaics and the hold: the GPU base replaces them`.
+
+### Task 4: Fill the packs ahead of time (idle and at night)
+
+**Files:**
+- Create: `.../FluidTimeline/Media/SquareFill.swift`
+- Modify: `apps/ios/App/Backup/BackupEngine.swift` `handle(_:)`: the night task also fills (bytes only), stopped at the task's expiration.
+- Modify: `apps/ios/App/FotosApp.swift`: start the fill when the app is idle on screen. It pauses while `motion` is set and on Low Power Mode or a hot phone (`ProcessInfo.thermalState >= .serious`).
+- Test: `.../Tests/FluidTimelineTests/SquareFillTests.swift`.
+
+**Interfaces:**
+- Produces: `final class SquareFill`, with `init(store: SquareStore, library: MediaLibrary)`, `func run(until shouldStop: @escaping @Sendable () -> Bool) async -> Int` (squares written).
+- Behaviour:
+  - newest first;
+  - 4 at a time;
+  - skips items whose `(id, pictureVersion)` has a slot;
+  - flushes the index every 200;
+  - phone photos through PhotoKit's `fastFormat` at 64 px `aspectFill`;
+  - cloud photos through the library's existing small-picture path.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `fillsEveryItemNewestFirst`: `SampleLibrary` of 2,000, run to the end → 2,000 slots; the first page holds the newest 1,024;
+  - `stopsAndResumes`: stop after ~300, run again → 2,000 total, no duplicates.
+- [ ] **Step 2: Run them and see them fail.** Expected: FAIL, "cannot find 'SquareFill'".
+- [ ] **Step 3: Implement it.** Run again. Expected: PASS.
+- [ ] **Step 4:** On the phone, the log line `packs: N filled in X s` (counts only). Expected: the operator's ~6,200 within one idle session or one night.
+- [ ] **Step 5: Gate 3 and records, then commit:** `feat(ios): the phone's packs fill ahead of time, idle and at night`.
+
+### Task 5: The night repack (the operator's "tidying job at the end of each day")
+
+**Files:**
+- Modify: `SquareStore.swift`: add `func repack(order: [String: String], shouldStop: () -> Bool) throws -> Bool` (`order` is newest first, mapping id → version).
+- Modify: `BackupEngine.handle(_:)`: run it after the fill.
+- Test: `SquareStoreTests`.
+
+**Rules:**
+- Runs only when worthwhile: more than 10 % of slots are holes (deleted or old versions), or more than 2 % of squares sit out of timeline order.
+- Writes new pages beside the old ones; one atomic index swap; then deletes the old pages.
+- A stop before the swap leaves the old store untouched.
+
+- [ ] **Step 1: Write the failing tests:**
+  - `repackOrdersAndDropsHoles`: 1,500 squares, 400 replaced by new versions, shuffled order → after repack: `pageCount == 2`, squares in `order`'s order, every current version readable, old versions gone;
+  - `stopBeforeSwapKeepsOldStore`: `shouldStop` true halfway → the same slots as before.
+- [ ] **Step 2: Run them and see them fail.** Then implement; run them and see them pass.
+- [ ] **Step 3: Gate 3 and records, then commit:** `feat(ios): the night task repacks the phone's packs in timeline order`.
+
+### Task 6: Cloud packs: micros in bulk for cloud-only photos
+
+Matters when cloud-only photos are many: after "Optimize storage" (B3), or on a new phone. Today the operator's
+cloud-only photos number ~460.
+
+**Files:**
+- Modify: `core/dc-core/src/core.rs`: add `Core::micros(asset_ids: Vec<String>) -> Result<Vec<Micro>, CoreError>`:
+  - groups the ids by pack;
+  - reads each pack's micro records with one range read (micros sit first in a pack, `pack.rs`);
+  - opens each under its photo's key;
+  - v1 photos and photos with no pack are left out.
+- Modify: `core/dc-ffi/src/lib.rs`: `backup_micros(asset_ids) -> Vec<Micro { asset_id, jpeg }>`.
+- Modify: `apps/ios/App/Library/CoreMediaLibrary.swift`: `SquareFill`'s cloud path asks `micros` for up to 200 ids at a time before falling back to the thumbnail path.
+- Test: `core/dc-core/src/core.rs` tests; `core/dc-sim/tests/`.
+
+**Note:** cloud micros are 64 px on the *long* edge (`ImageEngine.microSide`), so a 4:3 photo's centre square is
+48 px. That is fine at 33 columns. At 15 columns the fill later swaps in the thumbnail-made square.
+
+- [ ] **Step 1: Write the failing core test** `micros_reads_a_packs_micros_in_one_range`:
+  - a dc-sim batch of 3 photos;
+  - `micros` of all 3 → 3 JPEGs equal to what was packed;
+  - the fake Telegram saw exactly 1 range read;
+  - an unknown id is left out, not an error.
+- [ ] **Step 2: Run it and see it fail.** Run `cd core && cargo test -p dc-core micros_`. Expected: FAIL, "no method `micros`".
+- [ ] **Step 3: Implement `micros` and the FFI.** Run `cargo test -p dc-core` and `cargo test -p dc-sim`. Expected: all pass.
+- [ ] **Step 4: Wire it into `SquareFill`'s cloud path.** Check on the Simulator with a dc-sim library (never the live account).
+- [ ] **Step 5: Gate 3 and records, then commit:** `feat(core): cloud-only photos' squares come from the packs, one range per batch`.
+
+## Order and checkpoints
+
+1. Tasks 1 → 2 → 3, then the phone build. **This is where the operator sees the change.**
+2. Then 4 and 5, which make it complete for the whole library.
+3. Then 6.
+
+Each checkpoint: the phone's log (Ruckler, leer, HÄNGER) per level, written into this file.
