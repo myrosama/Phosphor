@@ -55,7 +55,8 @@ public final class PhotoKitLibrary: NSObject, MediaLibrary {
         return MediaItem(
             id: asset.localIdentifier, creationDate: asset.creationDate,
             pixelSize: CGSize(width: asset.pixelWidth, height: asset.pixelHeight),
-            duration: asset.mediaType == .video ? asset.duration : nil, isFavorite: asset.isFavorite
+            duration: asset.mediaType == .video ? asset.duration : nil, isFavorite: asset.isFavorite,
+            pictureVersion: asset.modificationDate.map { String(Int($0.timeIntervalSince1970)) }
         )
     }
 

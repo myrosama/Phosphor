@@ -36,7 +36,7 @@ public final class SampleLibrary: MediaLibrary {
                 let duration = kind != .abstract && rng.next() % 23 == 0 ? Double.random(in: 4...95, using: &rng) : nil
                 let number = count - items.count
                 items.append(MediaItem(id: "sample-\(number)", creationDate: date, pixelSize: size, duration: duration,
-                                       filename: String(format: "SAMPLE_%04d", number)))
+                                       filename: String(format: "SAMPLE_%04d", number), pictureVersion: "s"))
                 scenes.append(SampleScene(kind: kind, seed: seed, shot: shot, aspect: aspect))
                 date.addTimeInterval(-Double.random(in: 4...70, using: &rng))
             }

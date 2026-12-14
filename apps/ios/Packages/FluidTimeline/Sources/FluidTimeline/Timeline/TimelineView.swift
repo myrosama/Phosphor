@@ -48,6 +48,10 @@ public final class TimelineView: UIView {
     /// A scroll or zoom starts ("Scrollen 15 Spalten") or ends (nil): the app's stutter meter, and its background
     /// work waits meanwhile (the old grid did both; this one had lost them, 2026-12-13).
     public static var motion: ((String?) -> Void)?
+    /// Cells drawn without their square since the last call: 0 once the phone's packs hold the library (the log's "leer").
+    public static func takeEmptyCells() -> Int { GPUGrid.takeEmptyCells() }
+    /// Sign-out or another account: every square goes, from disk and from GPU memory.
+    public static func wipeSquares() { GPUGrid.wipe(squares) }
     private var columnsNow: Int { engine.placements().last?.layout.columns ?? 0 }
 
     public var levelsProvider: (CGFloat) -> [GridLevel] = GridLevel.standard(forWidth:) {
@@ -85,6 +89,10 @@ public final class TimelineView: UIView {
     private lazy var driver = DisplayLinkDriver { [weak self] in self?.tick($0) }
 
     private let store = ThumbnailStore()
+    /// The phone's packs (every photo's small square) and the GPU base drawn from them, under the tiles.
+    static let squares = SquareStore(folder: FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("packs", isDirectory: true))
+    private lazy var gpu = GPUGrid(store: Self.squares, delegate: self)
     private var renderers: [GridRenderer] = []
     private var retiring: [Retiring] = []
     /// A level kept fully on screen over the one replacing it until that one is drawn: a zoom never shows an empty
@@ -122,6 +130,7 @@ public final class TimelineView: UIView {
         backgroundColor = .systemBackground
         stage.isUserInteractionEnabled = false
         addSubview(stage)
+        stage.layer.insertSublayer(gpu.layer, at: 0)
         addSubview(monthLabels)
 
         scrollView.backgroundColor = .clear
@@ -186,6 +195,7 @@ public final class TimelineView: UIView {
 
     /// Reads the library again, staying where we are if possible.
     public func reloadData() {
+        gpu.libraryChanged()
         needsConfiguration = true
         anchorIndex = nil
         removeAllRenderers()
@@ -350,6 +360,8 @@ public final class TimelineView: UIView {
         let fromOverview = overview.map { engine.currentPitch / engine.pitches[$0.level] } ?? 1
         monthLabels.update(placement: overview, years: overview.map { engine.levels[$0.level].showsYears } ?? false,
                            opacity: 1 - MotionMath.smoothstep(fromOverview, from: 1.35, to: 1.95), top: contentInsets.top + 6)
+        gpu.draw(placements, levels: engine.levels, pitches: engine.pitches, viewport: bounds, offset: engine.contentOffsetY,
+                 scale: displayScale)
         CATransaction.commit()
         delegate?.timelineViewDidUpdate(self)
     }
@@ -370,6 +382,7 @@ public final class TimelineView: UIView {
         fade.fromValue = placement.opacity
         fade.toValue = 0
         fade.duration = duration
+        gpu.fade(placement, offset: engine.contentOffsetY, above: above, duration: duration)
         placement.opacity = 0
         renderer.layer.add(fade, forKey: "retire")
         renderer.layer.zPosition = above ? 10 : -1
@@ -494,6 +507,7 @@ public final class TimelineView: UIView {
 
     private func fadeOutBackdrop(_ renderer: GridRenderer) {
         renderers.removeAll { $0 === renderer }
+        if let placement = renderer.lastPlacement { gpu.fade(placement, offset: engine.contentOffsetY, above: false, duration: 0.2) }
         let fade = CABasicAnimation(keyPath: "opacity")
         fade.fromValue = renderer.layer.opacity
         fade.toValue = 0
@@ -572,6 +586,7 @@ public final class TimelineView: UIView {
     /// Leaves a hole where an item is, while something else is drawing it.
     public func setHiddenItem(_ index: Int?) {
         hiddenIndex = index
+        gpu.hiddenIndex = index
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         for renderer in renderers { renderer.hiddenIndex = index }
@@ -699,6 +714,19 @@ extension TimelineView: GridRendererDelegate {
     }
 
     private struct NoRequest: MediaRequest { func cancel() {} }
+}
+
+extension TimelineView: GPUGridDelegate {
+    func gridItem(at index: Int) -> MediaItem { rendererItem(at: index) }
+
+    func gridSquare(at index: Int, handler: @escaping @MainActor (CGImage) -> Void) -> any MediaRequest {
+        guard let library else { return NoRequest() }
+        let tier = ThumbnailStore.tiers[0], id = library.item(at: index).id
+        return library.requestImage(at: index, kind: .thumbnail(pixels: tier)) { [store] image, isFinal in
+            store.store(image, isFinal: isFinal, for: id, tier: tier)
+            if isFinal { handler(image) }    // a stand-in (a blur) must never become the square
+        }
+    }
 }
 
 // MARK: - Long press

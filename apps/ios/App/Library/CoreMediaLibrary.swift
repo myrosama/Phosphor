@@ -59,7 +59,7 @@ final class CoreMediaLibrary: MediaLibrary {
             let ratio = a.ratio.isFinite ? min(max(a.ratio, 0.05), 20) : 1
             return MediaItem(id: a.id, creationDate: a.date.wallClockHere, pixelSize: CGSize(width: 1000 * ratio, height: 1000),
                       duration: a.durationMs.map { Double($0) / 1000 }, isFavorite: a.isFavorite, badgeSymbol: mark(a.id),
-                      isLivePhoto: a.isImage && a.isLivePhoto)
+                      isLivePhoto: a.isImage && a.isLivePhoto, pictureVersion: pictureVersion(a.id))
         case .placeholder(let b, let n):
             return MediaItem(id: "\(b)#\(n)", creationDate: TimeBucket(timeBucket: b, count: 0).monthDate.wallClockHere,
                              pixelSize: CGSize(width: 1, height: 1))
@@ -120,6 +120,16 @@ final class CoreMediaLibrary: MediaLibrary {
     }
 
     /// D48's marks: not backed up, uploading, backed up (then gone after a few seconds). Cloud photos carry none.
+    /// What the grid's square of a photo is made from: a phone photo's modification date, a cloud photo's ThumbHash
+    /// and edit stamp. A new one means a new square, so an edit (here or elsewhere) never shows the old picture.
+    private func pictureVersion(_ id: String) -> String? {
+        if id.hasPrefix(LocalPending.prefix) {
+            let lid = String(id.dropFirst(LocalPending.prefix.count))
+            return LocalPending.shared.phoneAssets[lid]?.modificationDate.map { String(Int($0.timeIntervalSince1970)) }
+        }
+        return ImageCache.shared.version(id)
+    }
+
     private func mark(_ id: String) -> String? {
         if id.hasPrefix(LocalPending.prefix) {
             switch LocalPending.shared.badges[id] {

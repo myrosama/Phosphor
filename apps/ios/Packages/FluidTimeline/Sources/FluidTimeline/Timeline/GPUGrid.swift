@@ -1,0 +1,413 @@
+#if canImport(UIKit)
+import Metal
+import QuartzCore
+import UIKit
+
+/// What the GPU base needs from the timeline.
+@MainActor
+protocol GPUGridDelegate: AnyObject {
+    func gridItem(at index: Int) -> MediaItem
+    /// The item's small picture for its square, once, when the library has its final one.
+    func gridSquare(at index: Int, handler: @escaping @MainActor (CGImage) -> Void) -> any MediaRequest
+}
+
+/// The grid's base: one Metal layer under the tiles. Every frame it draws each level the zoom shows (mid-pinch both,
+/// with their opacities) from the squares in the phone's packs (`SquareStore`). A cell is never white or black: at
+/// worst grey for the few frames its page takes to arrive. Photos draws its grid this way. A pinch's in-between
+/// layout depends on the fingers, so no level can be drawn ahead as a bitmap, which is what flashed with the mosaics.
+///
+/// Pages of 1,024 squares are copied from disk into a GPU texture array of `slices` (least recently drawn goes),
+/// without decoding; a square that arrives later is copied into its page. Nothing is drawn while the app is in the
+/// background (iOS refuses GPU work there); the texture is released then and on a memory warning.
+@MainActor
+final class GPUGrid {
+    let layer = CAMetalLayer()
+    static let slices = 8
+    nonisolated private static let perRow = 2048 / SquareStore.side
+    private static let work = DispatchQueue(label: "FluidTimeline.Squares", qos: .userInitiated, attributes: .concurrent)
+    private static let pageQueue = DispatchQueue(label: "FluidTimeline.Pages", qos: .userInitiated)
+
+    var hiddenIndex: Int? { didSet { if hiddenIndex != oldValue { render() } } }
+
+    private let store: SquareStore
+    private weak var delegate: GPUGridDelegate?
+    private let device = MTLCreateSystemDefaultDevice()
+    private let queue: MTLCommandQueue?
+    private var pipeline: MTLRenderPipelineState?
+    private var sampler: MTLSamplerState?
+    private var pages: MTLTexture?
+    /// Bumped when the texture goes: pages being copied into the old one must not count as loaded.
+    private var textureEpoch = 0
+    /// Bumped when the library or the store changes: squares asked for before must not land after.
+    private var generation = 0
+
+    private var resident: [Int32: Int] = [:]
+    private var slicePage: [Int32?] = Array(repeating: nil, count: slices)
+    private var sliceUse = Array(repeating: 0, count: slices)
+    private var loading: [Int32: [(slot: SquareStore.Slot, bytes: Data)]] = [:]
+    private var uploads: [(slot: SquareStore.Slot, bytes: Data)] = []
+    private var frameNumber = 0
+
+    /// Each item's square by index; nil once asked for and not there yet.
+    private var known: [Int: SquareStore.Slot?] = [:]
+    private var requests: [Int: any MediaRequest] = [:]
+
+    private struct Frame {
+        var placements: [ZoomEngine.Placement]
+        var levels: [GridLevel]
+        var pitches: [CGFloat]
+        var viewport: CGRect
+        var offset: CGFloat
+        var scale: CGFloat
+    }
+    private var last: Frame?
+    private struct Fade {
+        var placement: ZoomEngine.Placement
+        let offset: CGFloat
+        let start: CFTimeInterval
+        let duration: CFTimeInterval
+        let above: Bool
+    }
+    private var fades: [Fade] = []
+    private lazy var fadeDriver = DisplayLinkDriver { [weak self] _ in self?.render() }
+    private var renderQueued = false
+
+    /// Cells drawn without their square since the last call (the log's "leer").
+    private(set) static var emptyCells = 0
+    static func takeEmptyCells() -> Int { defer { emptyCells = 0 }; return emptyCells }
+
+    private struct Instance {
+        var rect: SIMD4<Float>
+        var uv: SIMD2<Float>
+        var opacity: Float
+        var slice: UInt32
+    }
+
+    init(store: SquareStore, delegate: GPUGridDelegate) {
+        self.store = store
+        self.delegate = delegate
+        queue = device?.makeCommandQueue()
+        layer.device = device
+        layer.pixelFormat = .bgra8Unorm
+        layer.colorspace = SquareStore.space
+        layer.isOpaque = false
+        layer.framebufferOnly = true
+        // the Metal frame lands in the same Core Animation commit as the tiles and labels: no double image
+        layer.presentsWithTransaction = true
+        layer.zPosition = -100
+        Self.all.add(self)
+        let center = NotificationCenter.default
+        for name in [UIApplication.didReceiveMemoryWarningNotification, UIApplication.didEnterBackgroundNotification] {
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.releaseTexture() }
+            }
+        }
+        center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.render() }
+        }
+        device?.makeLibrary(source: Self.shader, options: nil) { [weak self] library, error in
+            let box = SendableBox(library)
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.build(box.value) } }
+        }
+    }
+
+    // MARK: Drawing
+
+    /// Draws these placements (the engine's, in order: the denser level first) and any level still fading out.
+    func draw(_ placements: [ZoomEngine.Placement], levels: [GridLevel], pitches: [CGFloat], viewport: CGRect,
+              offset: CGFloat, scale: CGFloat) {
+        last = Frame(placements: placements, levels: levels, pitches: pitches, viewport: viewport, offset: offset, scale: scale)
+        render()
+    }
+
+    /// A level leaving fades out over `duration`, below the others or above them, as its tiles' layer did.
+    func fade(_ placement: ZoomEngine.Placement, offset: CGFloat, above: Bool, duration: TimeInterval) {
+        guard placement.opacity > 0.01 else { return }
+        fades.append(Fade(placement: placement, offset: offset, start: CACurrentMediaTime(), duration: duration, above: above))
+    }
+
+    /// The library changed (or another one came): indices mean other photos now.
+    func libraryChanged() {
+        generation += 1
+        for request in requests.values { request.cancel() }
+        requests.removeAll()
+        known.removeAll()
+        fades.removeAll()
+    }
+
+    /// Sign-out: nothing of the account stays, on disk or in GPU memory.
+    static func wipe(_ store: SquareStore) {
+        store.wipe()
+        for grid in all.allObjects {
+            grid.libraryChanged()
+            grid.uploads.removeAll()
+            grid.releaseTexture()
+        }
+    }
+    private static let all = NSHashTable<GPUGrid>.weakObjects()
+
+    private func setNeedsRender() {
+        guard !renderQueued else { return }
+        renderQueued = true
+        DispatchQueue.main.async { MainActor.assumeIsolated { self.renderQueued = false; self.render() } }
+    }
+
+    private func render() {
+        guard let f = last, let device, let queue, let pipeline, let sampler, f.viewport.width > 0, f.viewport.height > 0,
+              UIApplication.shared.applicationState != .background else { return }
+        if layer.frame != f.viewport || layer.contentsScale != f.scale {
+            layer.frame = f.viewport
+            layer.contentsScale = f.scale
+            layer.drawableSize = CGSize(width: f.viewport.width * f.scale, height: f.viewport.height * f.scale)
+        }
+        if pages == nil { pages = makeTexture(device) }
+        guard let pages else { return }
+        frameNumber += 1
+
+        let now = CACurrentMediaTime()
+        fades.removeAll { now - $0.start >= $0.duration }
+        var instances: [Instance] = []
+        var wanted = Set<Int>()
+        var empty = 0
+        let margin = f.viewport.height * 0.5
+        func add(_ placement: ZoomEngine.Placement, opacity: CGFloat) {
+            guard opacity > 0.001, f.levels.indices.contains(placement.level) else { return }
+            let level = f.levels[placement.level]
+            for cell in GridCells.visible(placement, pitch: f.pitches[placement.level], spacing: level.spacing, scale: f.scale,
+                                          viewport: f.viewport, margin: margin) where cell.index != hiddenIndex {
+                wanted.insert(cell.index)
+                var slice = UInt32(0xFFFF), uv = SIMD2<Float>(0, 0)
+                if let slot = lookup(cell.index) {
+                    if let s = resident[slot.page] {
+                        slice = UInt32(s)
+                        sliceUse[s] = frameNumber
+                        let i = Int(slot.index)
+                        uv = SIMD2(Float(i % Self.perRow * SquareStore.side), Float(i / Self.perRow * SquareStore.side)) / 2048
+                    } else {
+                        load(slot.page)
+                    }
+                }
+                guard cell.frame.intersects(f.viewport) else { continue }
+                if slice == 0xFFFF { empty += 1 }
+                instances.append(Instance(rect: SIMD4(Float(cell.frame.minX), Float(cell.frame.minY),
+                                                      Float(cell.frame.width), Float(cell.frame.height)),
+                                          uv: uv, opacity: Float(opacity), slice: slice))
+            }
+        }
+        func shifted(_ fade: Fade) -> ZoomEngine.Placement {
+            var p = fade.placement
+            p.origin.y -= f.offset - fade.offset
+            return p
+        }
+        for fade in fades where !fade.above {
+            add(shifted(fade), opacity: fade.placement.opacity * (1 - (now - fade.start) / fade.duration))
+        }
+        for placement in f.placements { add(placement, opacity: placement.opacity) }
+        for fade in fades where fade.above {
+            add(shifted(fade), opacity: fade.placement.opacity * (1 - (now - fade.start) / fade.duration))
+        }
+        Self.emptyCells += empty
+        if fades.isEmpty { fadeDriver.stop() } else if !fadeDriver.isRunning { fadeDriver.start() }
+        for index in requests.keys where !wanted.contains(index) {
+            requests.removeValue(forKey: index)?.cancel()
+            known[index] = nil      // asked again when it comes back
+        }
+
+        guard let drawable = layer.nextDrawable(), let commands = queue.makeCommandBuffer() else { return }
+        copyArrivals(into: pages, commands: commands, device: device)
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = drawable.texture
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        pass.colorAttachments[0].storeAction = .store
+        guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return }
+        if !instances.isEmpty,
+           let buffer = device.makeBuffer(bytes: instances, length: MemoryLayout<Instance>.stride * instances.count) {
+            encoder.setRenderPipelineState(pipeline)
+            encoder.setVertexBuffer(buffer, offset: 0, index: 0)
+            var size = SIMD2<Float>(Float(f.viewport.width), Float(f.viewport.height))
+            encoder.setVertexBytes(&size, length: MemoryLayout<SIMD2<Float>>.size, index: 1)
+            encoder.setFragmentTexture(pages, index: 0)
+            encoder.setFragmentSamplerState(sampler, index: 0)
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: instances.count)
+        }
+        encoder.endEncoding()
+        commands.commit()
+        commands.waitUntilScheduled()
+        drawable.present()
+    }
+
+    // MARK: Squares
+
+    private func lookup(_ index: Int) -> SquareStore.Slot? {
+        if let entry = known[index] { return entry }
+        guard let delegate else { return nil }
+        let item = delegate.gridItem(at: index)
+        guard !item.id.isEmpty else { return nil }
+        let id = item.id, version = item.pictureVersion ?? ""
+        if let slot = store.slot(id: id, version: version) {
+            known[index] = slot
+            return slot
+        }
+        known[index] = .some(nil)
+        let generation = generation, wipes = store.generation
+        requests[index] = delegate.gridSquare(at: index) { [weak self] image in
+            self?.arrived(image, index: index, id: id, version: version, generation: generation, wipes: wipes)
+        }
+        return nil
+    }
+
+    /// A picture for a square: made and written off the main thread, then copied to the GPU with the next frame.
+    private func arrived(_ image: CGImage, index: Int, id: String, version: String, generation: Int, wipes: Int) {
+        guard generation == self.generation else { return }
+        requests[index] = nil
+        let store = store, box = SendableBox(image)
+        Self.work.async {
+            guard let slot = try? store.put(box.value, id: id, version: version, generation: wipes),
+                  let bytes = store.square(slot)?.dataProvider?.data as Data? else { return }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { [weak self] in
+                    guard let self, generation == self.generation else { return }
+                    known[index] = slot
+                    uploads.append((slot, bytes))
+                    setNeedsRender()
+                }
+            }
+        }
+    }
+
+    private func copyArrivals(into texture: MTLTexture, commands: MTLCommandBuffer, device: MTLDevice) {
+        guard !uploads.isEmpty else { return }
+        var ready: [(slice: Int, slot: SquareStore.Slot, bytes: Data)] = []
+        for upload in uploads {
+            if let slice = resident[upload.slot.page] { ready.append((slice, upload.slot, upload.bytes)) }
+            else if loading[upload.slot.page] != nil { loading[upload.slot.page]?.append(upload) }
+            // else: its page is not in GPU memory; it is read whole from disk when needed, this square included
+        }
+        uploads.removeAll()
+        guard !ready.isEmpty,
+              let staging = device.makeBuffer(length: ready.count * SquareStore.squareBytes, options: .storageModeShared),
+              let blit = commands.makeBlitCommandEncoder() else { return }
+        for (n, item) in ready.enumerated() {
+            item.bytes.withUnsafeBytes { staging.contents().advanced(by: n * SquareStore.squareBytes).copyMemory(from: $0.baseAddress!, byteCount: SquareStore.squareBytes) }
+            Self.copySquare(from: staging, offset: n * SquareStore.squareBytes, cell: Int(item.slot.index), slice: item.slice, to: texture, blit: blit)
+        }
+        blit.endEncoding()
+    }
+
+    nonisolated private static func copySquare(from buffer: MTLBuffer, offset: Int, cell: Int, slice: Int, to texture: MTLTexture,
+                                   blit: MTLBlitCommandEncoder) {
+        let side = SquareStore.side
+        blit.copy(from: buffer, sourceOffset: offset, sourceBytesPerRow: side * 4, sourceBytesPerImage: SquareStore.squareBytes,
+                  sourceSize: MTLSize(width: side, height: side, depth: 1), to: texture, destinationSlice: slice,
+                  destinationLevel: 0, destinationOrigin: MTLOrigin(x: cell % perRow * side, y: cell / perRow * side, z: 0))
+    }
+
+    // MARK: Pages
+
+    /// Brings a page into GPU memory, in the free slice or the one drawn longest ago (never one drawn this frame).
+    private func load(_ page: Int32) {
+        guard loading[page] == nil, resident[page] == nil, let device, let queue, let texture = pages else { return }
+        let free = slicePage.firstIndex { $0 == nil }
+        let oldest = (0..<Self.slices).filter { s in sliceUse[s] < frameNumber && slicePage[s].map { resident[$0] == s } == true }
+            .min { sliceUse[$0] < sliceUse[$1] }
+        guard let slice = free ?? oldest else { return }
+        if let old = slicePage[slice] { resident[old] = nil }
+        slicePage[slice] = page
+        loading[page] = []
+        let epoch = textureEpoch, store = store
+        let box = SendableBox((device, queue, texture))
+        Self.pageQueue.async {
+            let (device, queue, texture) = box.value
+            guard let buffer = device.makeBuffer(length: SquareStore.pageBytes, options: .storageModeShared),
+                  let commands = queue.makeCommandBuffer(), let blit = commands.makeBlitCommandEncoder() else { return }
+            store.readPage(page, into: buffer.contents())
+            for cell in 0..<SquareStore.perPage {
+                Self.copySquare(from: buffer, offset: cell * SquareStore.squareBytes, cell: cell, slice: slice, to: texture, blit: blit)
+            }
+            blit.endEncoding()
+            commands.commit()
+            DispatchQueue.main.async { MainActor.assumeIsolated { [weak self] in self?.landed(page, slice: slice, epoch: epoch) } }
+        }
+    }
+
+    private func landed(_ page: Int32, slice: Int, epoch: Int) {
+        guard epoch == textureEpoch, slicePage[slice] == page else { return }
+        resident[page] = slice
+        uploads.append(contentsOf: loading.removeValue(forKey: page) ?? [])
+        setNeedsRender()
+    }
+
+    private func releaseTexture() {
+        textureEpoch += 1
+        pages = nil
+        resident.removeAll()
+        loading.removeAll()
+        slicePage = Array(repeating: nil, count: Self.slices)
+    }
+
+    private func makeTexture(_ device: MTLDevice) -> MTLTexture? {
+        let d = MTLTextureDescriptor()
+        d.textureType = .type2DArray
+        d.pixelFormat = .bgra8Unorm
+        d.width = 2048
+        d.height = 2048
+        d.arrayLength = Self.slices
+        d.usage = .shaderRead
+        d.storageMode = .private
+        return device.makeTexture(descriptor: d)
+    }
+
+    // MARK: Shader
+
+    private func build(_ library: MTLLibrary?) {
+        guard let device, let library else { return }
+        let d = MTLRenderPipelineDescriptor()
+        d.vertexFunction = library.makeFunction(name: "gridVertex")
+        d.fragmentFunction = library.makeFunction(name: "gridFragment")
+        let color = d.colorAttachments[0]!
+        color.pixelFormat = .bgra8Unorm
+        color.isBlendingEnabled = true
+        color.sourceRGBBlendFactor = .one
+        color.sourceAlphaBlendFactor = .one
+        color.destinationRGBBlendFactor = .oneMinusSourceAlpha
+        color.destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        pipeline = try? device.makeRenderPipelineState(descriptor: d)
+        let s = MTLSamplerDescriptor()
+        s.minFilter = .linear
+        s.magFilter = .linear
+        s.sAddressMode = .clampToEdge
+        s.tAddressMode = .clampToEdge
+        sampler = device.makeSamplerState(descriptor: s)
+        render()
+    }
+
+    // Compiled at run time (once, cached by the system): no Metal toolchain needed to build the app.
+    private static let shader = """
+    #include <metal_stdlib>
+    using namespace metal;
+
+    struct Instance { float4 rect; float2 uv; float opacity; uint slice; };
+    struct Out { float4 position [[position]]; float2 uv; float opacity; uint slice [[flat]]; };
+
+    vertex Out gridVertex(uint vid [[vertex_id]], uint iid [[instance_id]],
+                          const device Instance *instances [[buffer(0)]], constant float2 &viewport [[buffer(1)]]) {
+        Instance i = instances[iid];
+        float2 corner = float2(float(vid & 1), float(vid >> 1));
+        float2 p = i.rect.xy + corner * i.rect.zw;
+        Out o;
+        o.position = float4(p.x / viewport.x * 2 - 1, 1 - p.y / viewport.y * 2, 0, 1);
+        // half a texel in from each edge: a square never picks up its neighbour's border
+        o.uv = i.uv + (0.5 + corner * \(SquareStore.side - 1).0) / 2048.0;
+        o.opacity = i.opacity;
+        o.slice = i.slice;
+        return o;
+    }
+
+    fragment float4 gridFragment(Out in [[stage_in]], texture2d_array<float> pages [[texture(0)]], sampler s [[sampler(0)]]) {
+        if (in.slice == 0xFFFF) { return float4(0.09, 0.09, 0.09, 0.18) * in.opacity; }   // a tile's grey, premultiplied
+        return pages.sample(s, in.uv, in.slice) * in.opacity;
+    }
+    """
+}
+#endif

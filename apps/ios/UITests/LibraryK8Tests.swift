@@ -453,7 +453,7 @@ final class LibraryK8Tests: XCTestCase {
         func flicks() { app.swipeUp(velocity: .fast); app.swipeUp(velocity: .fast); app.swipeDown(velocity: .fast) }
         flicks()
         // out through the menu (a test's closing pinch went the wrong way), in by pinching
-        for want in [5, 15, 33] { go(to: want, app); sleep(1); flicks() }
+        for want in [5, 15, 33] { go(to: want, app); shot("sample-\(want)-first"); sleep(1); flicks(); shot("sample-\(want)-flicked") }
         for _ in 0..<3 { app.pinch(withScale: 3, velocity: 4); sleep(1); flicks() }        // 33 -> 15 -> 5 -> 3
         for _ in 0..<3 {                                                                   // the operator's 15 -> 5 -> 3
             go(to: 15, app); app.pinch(withScale: 3, velocity: 4); app.pinch(withScale: 3, velocity: 4)

@@ -95,4 +95,12 @@ import Testing
         #expect(left.isEmpty)
         #expect(SquareStore(folder: dir).slot(id: "w0", version: "1") == nil)
     }
+    @Test func putFromBeforeAWipeIsRefused() throws {
+        let store = SquareStore(folder: folder())
+        let before = store.generation
+        store.wipe()
+        #expect(throws: (any Error).self) { try store.put(solid(16, 16, red: 1), id: "old", version: "1", generation: before) }
+        #expect(store.slot(id: "old", version: "1") == nil)
+        #expect(try store.put(solid(16, 16, red: 1), id: "new", version: "1", generation: store.generation) == SquareStore.Slot(page: 0, index: 0))
+    }
 }

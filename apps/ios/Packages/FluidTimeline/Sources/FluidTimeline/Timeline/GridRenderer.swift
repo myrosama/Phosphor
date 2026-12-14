@@ -100,7 +100,7 @@ final class GridRenderer {
         guard range != visible else { return }
         let previous = visible
         visible = range
-        if level.isOverview { return updateMosaics(rows: rows) }
+        if level.isOverview { return }   // drawn by the GPU base (GPUGrid)
 
         if let previous {
             for row in previous.rows {
@@ -127,11 +127,7 @@ final class GridRenderer {
     }
 
     private func frame(of cell: Cell) -> CGRect {
-        func snap(_ value: CGFloat) -> CGFloat { (value * displayScale).rounded() / displayScale }
-        let x = snap(CGFloat(cell.column) * pitch), y = snap(CGFloat(cell.row - baseRow) * pitch)
-        return CGRect(x: x, y: y,
-                      width: snap(CGFloat(cell.column + 1) * pitch - level.spacing) - x,
-                      height: snap(CGFloat(cell.row + 1 - baseRow) * pitch - level.spacing) - y)
+        GridCells.frame(row: cell.row - baseRow, column: cell.column, pitch: pitch, spacing: level.spacing, scale: displayScale)
     }
 
     // MARK: Tiles

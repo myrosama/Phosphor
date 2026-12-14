@@ -1,6 +1,7 @@
 import Foundation
 import UIKit
 import QuartzCore
+import FluidTimeline
 
 /// Leistungsprotokoll – läuft auch in der installierten App, damit Ruckeln auf dem echten iPhone messbar ist:
 /// Hänger des Hauptthreads ab 250 ms und Ruckler beim Scrollen/Zoomen (zu spät gezeichnete Bilder, „Hitches“).
@@ -82,11 +83,13 @@ enum PerfLog {
     @MainActor private static let meter = HitchMeter()
     /// Scrollen/Zoomen beginnt (`what` erscheint im Protokoll).
     @MainActor static func motionBegan(_ what: String) {
+        if activity.isEmpty { _ = TimelineView.takeEmptyCells() }   // count this gesture's empty cells only
         activity = what
         meter.begin(what)
     }
     @MainActor static func motionEnded() {
-        if let r = meter.end() { line(r) }
+        // "leer": cells the GPU drew without their square (grey); 0 once the phone's packs hold the library
+        if let r = meter.end() { line(r + " · leer \(TimelineView.takeEmptyCells())") }
         activity = ""
     }
 }

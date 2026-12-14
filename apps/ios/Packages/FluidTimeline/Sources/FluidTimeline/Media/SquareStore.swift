@@ -28,8 +28,9 @@ final class SquareStore: @unchecked Sendable {
     private let folder: URL
     private let lock = NSLock()
     private var index = Index()
-    /// Bumped by `wipe`: an index encoded before it must not be written after it.
-    private var generation = 0
+    /// Bumped by `wipe`: an index encoded, or a square asked for, before it must not be written after it.
+    private var wipes = 0
+    var generation: Int { lock.withLock { wipes } }
 
     init(folder: URL) {
         self.folder = folder
@@ -53,9 +54,10 @@ final class SquareStore: @unchecked Sendable {
         }
     }
 
-    /// Centre-crops `image` (as the grid shows it), scales it into a new slot and records it.
+    /// Centre-crops `image` (as the grid shows it), scales it into a new slot and records it. With `generation`, a
+    /// square asked for before a wipe (another account's) is refused.
     @discardableResult
-    func put(_ image: CGImage, id: String, version: String) throws -> Slot {
+    func put(_ image: CGImage, id: String, version: String, generation: Int? = nil) throws -> Slot {
         let pixels = UnsafeMutableRawPointer.allocate(byteCount: Self.squareBytes, alignment: 16)
         defer { pixels.deallocate() }
         let edge = min(image.width, image.height)
@@ -70,6 +72,7 @@ final class SquareStore: @unchecked Sendable {
 
         // Writing under the lock (~16 KiB, microseconds) keeps a wipe from landing between the bytes and the record.
         return try lock.withLock {
+            if let generation, generation != wipes { throw CancellationError() }
             try makeFolders()
             let n = index.next
             let slot = Slot(page: Int32(n / Int64(Self.perPage)), index: Int32(n % Int64(Self.perPage)))
@@ -106,10 +109,10 @@ final class SquareStore: @unchecked Sendable {
 
     /// Writes the index whole and atomically. Callers debounce it (every few hundred puts, and when the app leaves).
     func flush() {
-        let (data, gen) = lock.withLock { (try? JSONEncoder().encode(index), generation) }
+        let (data, gen) = lock.withLock { (try? JSONEncoder().encode(index), wipes) }
         guard let data, (try? makeFolders()) != nil else { return }
         lock.withLock {
-            guard generation == gen else { return }      // wiped meanwhile: never bring the old index back
+            guard wipes == gen else { return }      // wiped meanwhile: never bring the old index back
             try? data.write(to: indexFile, options: .atomic)
         }
     }
@@ -117,7 +120,7 @@ final class SquareStore: @unchecked Sendable {
     /// Everything gone, on disk and in memory (sign-out, another account).
     func wipe() {
         lock.withLock {
-            generation += 1
+            wipes += 1
             index = Index()
             for name in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] {
                 try? FileManager.default.removeItem(at: folder.appendingPathComponent(name))

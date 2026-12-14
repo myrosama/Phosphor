@@ -15,9 +15,12 @@ public struct MediaItem: Identifiable, Hashable, Sendable {
     public var badgeSymbol: String?
     /// A Live Photo: it moves briefly on arriving in the viewer and plays fully while held (`livePhotoMotion`).
     public var isLivePhoto: Bool
+    /// Changes when the picture does (an edit, here or elsewhere): the grid's square of the old one is never drawn.
+    public var pictureVersion: String?
 
     public init(id: String, creationDate: Date?, pixelSize: CGSize, duration: TimeInterval? = nil,
-                isFavorite: Bool = false, filename: String? = nil, badgeSymbol: String? = nil, isLivePhoto: Bool = false) {
+                isFavorite: Bool = false, filename: String? = nil, badgeSymbol: String? = nil, isLivePhoto: Bool = false,
+                pictureVersion: String? = nil) {
         self.id = id
         self.creationDate = creationDate
         self.pixelSize = pixelSize
@@ -26,6 +29,7 @@ public struct MediaItem: Identifiable, Hashable, Sendable {
         self.filename = filename
         self.badgeSymbol = badgeSymbol
         self.isLivePhoto = isLivePhoto
+        self.pictureVersion = pictureVersion
     }
 
     public var aspectRatio: CGFloat {
