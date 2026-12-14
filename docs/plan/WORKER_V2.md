@@ -329,6 +329,15 @@ Asked in `docs/mobile/plans/K5-sync-and-uploads.md` (branch `core/k5b-uploads`):
   page, which the core's apply order needs). Tested by writing between windows
   and replaying the pages as the core applies them.
 - Bulk create refuses more than 2,048 parts a photo (was 4,096).
+- **Gate 2 on a real D1 (2026-12-14):** a throwaway database and worker
+  (`dc-test-r11`, deleted after), 200 photos and 40 videos of 110 parts each
+  (13.6 KB part lists). Seven checks passed: the first sync (240 photos, all
+  with a manifest, 3 pages); every video's 110 parts; a photo's and a video's
+  manifest in the sync equal to `dc-manifest`; a favourite made through
+  today's routes came back with its manifest; an idle poll empty; capabilities
+  unchanged. The daily-limit answer was not triggered for real: that would use
+  up the account's quota. It rests on the tests built on Cloudflare's recorded
+  text.
 
 ## 3d. R12: the Trash (CONTRACT_V2 5b, folded into v2) — spec, 2026-12-13
 
