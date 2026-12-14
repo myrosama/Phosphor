@@ -302,3 +302,26 @@ cloud-only photos number ~460.
 3. Then 6.
 
 Each checkpoint: the phone's log (Ruckler, leer, HÄNGER) per level, written into this file.
+
+## Progress (2026-12-14, Mac)
+
+| Task | State | Commits | Checked |
+|---|---|---|---|
+| 1 The phone's packs (`SquareStore`) | done | `802c928c` | `swift test` (store tests incl. a fill from before a wipe refused) |
+| 2 `GPUGrid` under every level | done | `c5d76c91` | the cell math shared with the tiles (`GridCells`, tested); Simulator: year and month levels drawn by the GPU, mid-fling fully drawn; 40,000 sample photos: scrolls 0–19, zooms 0–19 ms/s, `leer 0` |
+| 3 Mosaics and hold deleted | done | `47fda52a` | 39 app tests, `testMosaicLevels`, `testZoomFlash` |
+| 4 Filled idle and at night | done | `37556090` | fill tests; Simulator idle 60 s: index of 614 squares saved, "packs: 499 squares filled in 115 s" (cloud-heavy test library). Found and fixed on the way: the index was never saved; a square written after its page was read drew see-through |
+| 5 Night repack | done | `d52a5b70` | repack tests (order, gaps, stop before the switch, leftovers removed on open) |
+| 6 Cloud micros in bulk | **deferred to B3 "Optimize storage"** | — | Found: cloud photos' squares already come from the cloud packs (a v2 photo's grid picture is `packed_thumbnail`, one ranged read of its batch's pack, 270×360). Pack micros (64 px long edge: a 4:3 photo's square is 48 px) would be softer and only speed up libraries with thousands of cloud-only photos (the operator has ~460). |
+
+**Gate 3, tasks 1–3 (two reviews):** security HIGH (a short ThumbHash with alpha past its end still crashed: fixed, the reviewer's
+vector in `testShortHashWithAlphaIsRefusedNotACrash`); spec HIGH (pages reloading in a loop when a screen wants more than 8:
+screen pages first, margin pages only into free slices, a slice drawn in the last 3 frames never evicted); MEDIUMs fixed
+(edits elsewhere re-look-up squares via `.thumbChanged`; a photo on both phone and cloud is versioned by both; 3 slices after a
+memory warning, texture freed off screen; one GPU frame per refresh); LOWs fixed (a refused session wipes the squares; a failed
+page load frees its slice; 64 px pictures accepted when PhotoKit marks its one fast picture degraded). All in `af0ba865`.
+Deferred LOWs: a 1 px offset between tiles and squares after a rebase (>400 rows at 5/3/1 columns); a failed write leaves its
+cell grey for the session; phone photos seen before the first scan are written twice.
+After the fixes, 40,000 sample photos on the Simulator: scrolls 0–4 ms/s at every level, zooms 11–22 ms/s (debug build),
+`leer 0`. **Next:** the operator's phone (release build) for the real numbers; Gate 3 on tasks 4–5 running.
+
