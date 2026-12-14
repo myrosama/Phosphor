@@ -36,6 +36,7 @@ enum ThumbHash {
     }
 
     static func decode(_ hash: [UInt8]) -> (Int, Int, [UInt8])? {
+        guard hash.count >= 5 else { return nil }
         let h24 = Int(hash[0]) | Int(hash[1]) << 8 | Int(hash[2]) << 16
         let h16 = Int(hash[3]) | Int(hash[4]) << 8
         let lDC = Float(h24 & 63) / 63
@@ -43,6 +44,7 @@ enum ThumbHash {
         let qDC = Float((h24 >> 12) & 63) / 31.5 - 1
         let lScale = Float((h24 >> 18) & 31) / 31
         let hasAlpha = (h24 >> 23) != 0
+        guard !hasAlpha || hash.count > 5 else { return nil }   // the server's bytes: never read past them
         let pScale = Float((h16 >> 3) & 63) / 63
         let qScale = Float((h16 >> 9) & 63) / 63
         let landscape = (h16 >> 15) != 0
