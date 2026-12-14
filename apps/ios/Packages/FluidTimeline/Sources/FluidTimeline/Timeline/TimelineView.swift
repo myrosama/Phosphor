@@ -52,6 +52,43 @@ public final class TimelineView: UIView {
     public static func takeEmptyCells() -> Int { GPUGrid.takeEmptyCells() }
     /// Sign-out or another account: every square goes, from disk and from GPU memory.
     public static func wipeSquares() { GPUGrid.wipe(squares) }
+    private static let views = NSHashTable<TimelineView>.weakObjects()
+
+    /// Fills the phone's packs with every photo's square, newest first, from the library on screen, while `pause`
+    /// holds it and until `stop` (or done). Writes files only, so it may run in the night task. Returns squares written.
+    public static func fillSquares(pause: @escaping @MainActor () -> Bool, stop: @escaping @MainActor () -> Bool) async -> Int {
+        guard let library = views.allObjects.lazy.compactMap({ $0.library }).first else { return 0 }
+        let tier = ThumbnailStore.tiers[0]
+        return await SquareFill.run(count: library.count, store: squares, item: { i in
+            guard i < library.count else { return nil }
+            let item = library.item(at: i)
+            return SquareFill.Item(index: i, id: item.id, version: item.pictureVersion ?? "")
+        }, picture: { item in
+            // the library may have changed since: never one photo's picture under another's id
+            guard item.index < library.count, library.item(at: item.index).id == item.id else { return nil }
+            return await finalPicture(library, at: item.index, pixels: tier)
+        }, pause: pause, stop: stop)
+    }
+
+    /// The library's final picture (never a stand-in), or nil after 10 s.
+    private static func finalPicture(_ library: any MediaLibrary, at index: Int, pixels: Int) async -> CGImage? {
+        final class Once { var done = false; var request: (any MediaRequest)? }
+        let once = Once()
+        return await withCheckedContinuation { (c: CheckedContinuation<CGImage?, Never>) in
+            once.request = library.requestImage(at: index, kind: .thumbnail(pixels: pixels)) { image, isFinal in
+                guard isFinal, !once.done else { return }
+                once.done = true
+                c.resume(returning: image)
+            }
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(10))
+                guard !once.done else { return }
+                once.done = true
+                once.request?.cancel()
+                c.resume(returning: nil)
+            }
+        }
+    }
     private var columnsNow: Int { engine.placements().last?.layout.columns ?? 0 }
 
     public var levelsProvider: (CGFloat) -> [GridLevel] = GridLevel.standard(forWidth:) {
@@ -127,6 +164,7 @@ public final class TimelineView: UIView {
         stage.isUserInteractionEnabled = false
         addSubview(stage)
         stage.layer.insertSublayer(gpu.layer, at: 0)
+        Self.views.add(self)
         addSubview(monthLabels)
 
         scrollView.backgroundColor = .clear

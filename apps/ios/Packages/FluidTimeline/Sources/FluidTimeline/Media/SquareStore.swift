@@ -43,6 +43,9 @@ final class SquareStore: @unchecked Sendable {
     private var pages: URL { folder.appendingPathComponent("pages", isDirectory: true) }
     private func pageFile(_ page: Int32) -> URL { pages.appendingPathComponent(String(format: "%04d", page)) }
 
+    /// Squares written so far (the next free slot): a page read from disk holds every square below this.
+    var filled: Int64 { lock.withLock { index.next } }
+
     var pageCount: Int32 {
         lock.withLock { Int32((index.next + Int64(Self.perPage) - 1) / Int64(Self.perPage)) }
     }

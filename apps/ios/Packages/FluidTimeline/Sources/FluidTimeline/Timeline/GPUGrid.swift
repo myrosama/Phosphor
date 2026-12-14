@@ -42,6 +42,10 @@ final class GPUGrid {
     private var generation = 0
 
     private var resident: [Int32: Int] = [:]
+    /// Squares written before each resident page was read (all in its texture), and those copied in since.
+    private var residentFilled: [Int32: Int64] = [:]
+    private var refreshed: [Int32: Set<Int32>] = [:]
+    private var refreshing: Set<SquareStore.Slot> = []
     private var slicePage: [Int32?] = Array(repeating: nil, count: slices)
     private var sliceUse = Array(repeating: 0, count: slices)
     private var loading: [Int32: [(slot: SquareStore.Slot, bytes: Data)]] = [:]
@@ -71,6 +75,7 @@ final class GPUGrid {
     private var fades: [Fade] = []
     private lazy var fadeDriver = DisplayLinkDriver { [weak self] _ in self?.render() }
     private var renderQueued = false
+    private var flushQueued = false
 
     /// Cells drawn without their square since the last call (the log's "leer").
     private(set) static var emptyCells = 0
@@ -101,6 +106,9 @@ final class GPUGrid {
             center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.releaseTexture() }
             }
+        }
+        center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { _ in
+            Self.work.async { store.flush() }
         }
         center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.render() }
@@ -146,6 +154,17 @@ final class GPUGrid {
     }
     private static let all = NSHashTable<GPUGrid>.weakObjects()
 
+    /// The store's index is written a couple of seconds after squares stop arriving, and when the app leaves.
+    private func flushSoon() {
+        guard !flushQueued else { return }
+        flushQueued = true
+        let store = store
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            MainActor.assumeIsolated { self?.flushQueued = false }
+            Self.work.async { store.flush() }
+        }
+    }
+
     private func setNeedsRender() {
         guard !renderQueued else { return }
         renderQueued = true
@@ -164,6 +183,7 @@ final class GPUGrid {
         guard let pages else { return }
         frameNumber += 1
 
+        let copies = takeArrivals()
         let now = CACurrentMediaTime()
         fades.removeAll { now - $0.start >= $0.duration }
         var instances: [Instance] = []
@@ -178,12 +198,12 @@ final class GPUGrid {
                 wanted.insert(cell.index)
                 var slice = UInt32(0xFFFF), uv = SIMD2<Float>(0, 0)
                 if let slot = lookup(cell.index) {
-                    if let s = resident[slot.page] {
+                    if let s = resident[slot.page], inTexture(slot) {
                         slice = UInt32(s)
                         sliceUse[s] = frameNumber
                         let i = Int(slot.index)
                         uv = SIMD2(Float(i % Self.perRow * SquareStore.side), Float(i / Self.perRow * SquareStore.side)) / 2048
-                    } else {
+                    } else if resident[slot.page] == nil {
                         load(slot.page)
                     }
                 }
@@ -213,8 +233,9 @@ final class GPUGrid {
             known[index] = nil      // asked again when it comes back
         }
 
-        guard let drawable = layer.nextDrawable(), let commands = queue.makeCommandBuffer() else { return }
-        copyArrivals(into: pages, commands: commands, device: device)
+        guard let commands = queue.makeCommandBuffer() else { return }
+        encode(copies, into: pages, commands: commands, device: device)
+        guard let drawable = layer.nextDrawable() else { return commands.commit() }
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = drawable.texture
         pass.colorAttachments[0].loadAction = .clear
@@ -271,20 +292,51 @@ final class GPUGrid {
                     known[index] = slot
                     uploads.append((slot, bytes))
                     setNeedsRender()
+                    flushSoon()
                 }
             }
         }
     }
 
-    private func copyArrivals(into texture: MTLTexture, commands: MTLCommandBuffer, device: MTLDevice) {
-        guard !uploads.isEmpty else { return }
+    /// A square written after its page was read from disk is not in the texture yet: copied in first (grey till then).
+    private func inTexture(_ slot: SquareStore.Slot) -> Bool {
+        let global = Int64(slot.page) * Int64(SquareStore.perPage) + Int64(slot.index)
+        if global < residentFilled[slot.page] ?? 0 || refreshed[slot.page]?.contains(slot.index) == true { return true }
+        guard refreshing.insert(slot).inserted else { return false }
+        let store = store, epoch = textureEpoch
+        Self.work.async {
+            let bytes = store.square(slot)?.dataProvider?.data as Data?
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { [weak self] in
+                    guard let self else { return }
+                    refreshing.remove(slot)
+                    guard let bytes, epoch == textureEpoch else { return }
+                    uploads.append((slot, bytes))
+                    setNeedsRender()
+                }
+            }
+        }
+        return false
+    }
+
+    /// The squares to copy into resident pages with this frame (counted as in the texture from now on).
+    private func takeArrivals() -> [(slice: Int, slot: SquareStore.Slot, bytes: Data)] {
         var ready: [(slice: Int, slot: SquareStore.Slot, bytes: Data)] = []
         for upload in uploads {
-            if let slice = resident[upload.slot.page] { ready.append((slice, upload.slot, upload.bytes)) }
-            else if loading[upload.slot.page] != nil { loading[upload.slot.page]?.append(upload) }
+            if let slice = resident[upload.slot.page] {
+                ready.append((slice, upload.slot, upload.bytes))
+                refreshed[upload.slot.page, default: []].insert(upload.slot.index)
+            } else if loading[upload.slot.page] != nil {
+                loading[upload.slot.page]?.append(upload)
+            }
             // else: its page is not in GPU memory; it is read whole from disk when needed, this square included
         }
         uploads.removeAll()
+        return ready
+    }
+
+    private func encode(_ ready: [(slice: Int, slot: SquareStore.Slot, bytes: Data)], into texture: MTLTexture,
+                        commands: MTLCommandBuffer, device: MTLDevice) {
         guard !ready.isEmpty,
               let staging = device.makeBuffer(length: ready.count * SquareStore.squareBytes, options: .storageModeShared),
               let blit = commands.makeBlitCommandEncoder() else { return }
@@ -312,10 +364,10 @@ final class GPUGrid {
         let oldest = (0..<Self.slices).filter { s in sliceUse[s] < frameNumber && slicePage[s].map { resident[$0] == s } == true }
             .min { sliceUse[$0] < sliceUse[$1] }
         guard let slice = free ?? oldest else { return }
-        if let old = slicePage[slice] { resident[old] = nil }
+        if let old = slicePage[slice] { resident[old] = nil; residentFilled[old] = nil; refreshed[old] = nil }
         slicePage[slice] = page
         loading[page] = []
-        let epoch = textureEpoch, store = store
+        let epoch = textureEpoch, store = store, filled = store.filled
         let box = SendableBox((device, queue, texture))
         Self.pageQueue.async {
             let (device, queue, texture) = box.value
@@ -327,13 +379,17 @@ final class GPUGrid {
             }
             blit.endEncoding()
             commands.commit()
-            DispatchQueue.main.async { MainActor.assumeIsolated { [weak self] in self?.landed(page, slice: slice, epoch: epoch) } }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { [weak self] in self?.landed(page, slice: slice, epoch: epoch, filled: filled) }
+            }
         }
     }
 
-    private func landed(_ page: Int32, slice: Int, epoch: Int) {
+    private func landed(_ page: Int32, slice: Int, epoch: Int, filled: Int64) {
         guard epoch == textureEpoch, slicePage[slice] == page else { return }
         resident[page] = slice
+        residentFilled[page] = filled
+        refreshed[page] = []
         uploads.append(contentsOf: loading.removeValue(forKey: page) ?? [])
         setNeedsRender()
     }
@@ -342,6 +398,8 @@ final class GPUGrid {
         textureEpoch += 1
         pages = nil
         resident.removeAll()
+        residentFilled.removeAll()
+        refreshed.removeAll()
         loading.removeAll()
         slicePage = Array(repeating: nil, count: Self.slices)
     }

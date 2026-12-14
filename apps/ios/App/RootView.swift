@@ -51,6 +51,7 @@ struct RootView: View {
             BackupEngine.shared.runIfDue()
             OfflineSync.shared.timeline = timeline
             OfflineSync.shared.kick()
+            SquareFiller.kick()
             // D44 on the phone without a tap: `devicectl device process launch … -- -d44.measure YES` (a launch argument,
             // never set by a normal launch); the result goes to the performance log
             if UserDefaults.standard.bool(forKey: "d44.measure") { Task { PerfLog.mark(await ImageEngine.measurePreviews()) } }
@@ -69,6 +70,7 @@ struct RootView: View {
             if p == .active, !app.userID.isEmpty {
                 LibraryWatcher.shared.start(); LocalPending.shared.refresh()
                 BackupEngine.shared.runIfDue(); Task { await timeline.reload(); OfflineSync.shared.kick() }
+                SquareFiller.kick()
             }
             // wie Fotos: geschützte Alben sperren sich wieder, sobald die App in den Hintergrund geht
             guard p == .background else { return }

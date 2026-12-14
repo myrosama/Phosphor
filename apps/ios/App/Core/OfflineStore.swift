@@ -218,6 +218,7 @@ final class OfflineSync {
     /// Never longer than 15 s without a new start: a gesture whose end goes unreported (the grid reset mid-zoom) must not
     /// hold the fill back for good (Gate 3, 2026-12-13).
     func userBusy(_ on: Bool) { busyUntil = Date().addingTimeInterval(on ? 15 : 1) }
+    var isUserBusy: Bool { Date() < busyUntil }
     /// Statistik für die Einstellungen (wird beim Laufen nachgeführt)
     private(set) var thumbs = 0
     private(set) var previews = 0

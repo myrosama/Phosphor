@@ -268,6 +268,7 @@ final class BackupEngine {
         let once = TaskCompletion(t)
         t.expirationHandler = { Task { @MainActor in
             CoreBridge.stopTidy()   // a running tidy-up stops at its next message (Gate 3: it ran past iOS's end)
+            SquareFiller.stop()
             if UIApplication.shared.applicationState != .active { BackupEngine.shared.cancel(); OfflineSync.shared.stop() }
             once.complete(false)
         } }
@@ -277,6 +278,7 @@ final class BackupEngine {
             if tidying == nil, !paused { tidying = Task { await CoreBridge.backupTidy(); BackupEngine.shared.tidying = nil } }
             await tidying?.value
             await OfflineSync.shared.runAndWait()      // danach Vorschauen fürs Offline-Blättern nachladen
+            await SquareFiller.runAndWait()            // then the grid's squares (bytes on disk only, no GPU work)
             once.complete(phase == .done)
         }
     }
