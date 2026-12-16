@@ -223,16 +223,20 @@ final class GPUGrid {
         // pages to bring in: the screen's first (they may push out pages not drawn lately), the margin's into free slices
         var screenPages: [Int32] = [], marginPages: [Int32] = []
         var empty = 0
-        let margin = f.viewport.height * 0.5
+        let margin = f.viewport.height * 0.25
+        // a first visit to the year level asks for ~2,400 squares: a few hundred looked up a frame, the screen's first
+        var budget = Self.lookupsPerFrame, deferred = false
         func add(_ placement: ZoomEngine.Placement, opacity: CGFloat) {
             guard opacity > 0.001, f.levels.indices.contains(placement.level) else { return }
             let level = f.levels[placement.level]
-            for cell in GridCells.visible(placement, pitch: f.pitches[placement.level], spacing: level.spacing, scale: f.scale,
-                                          viewport: f.viewport, margin: margin) where cell.index != hiddenIndex {
+            let cells = GridCells.visible(placement, pitch: f.pitches[placement.level], spacing: level.spacing, scale: f.scale,
+                                          viewport: f.viewport, margin: margin)
+            for pass in 0..<2 {
+            for cell in cells where cell.index != hiddenIndex && cell.frame.intersects(f.viewport) == (pass == 0) {
                 wanted.insert(cell.index)
                 var slice = UInt32(0xFFFF), uv = SIMD2<Float>(0, 0)
-                let onScreen = cell.frame.intersects(f.viewport)
-                if let slot = lookup(cell.index) {
+                let onScreen = pass == 0
+                if let slot = lookup(cell.index, budget: &budget, deferred: &deferred) {
                     if let s = resident[slot.page] {
                         if onScreen { sliceUse[s] = frameNumber }   // margin pages never hold a slice the screen needs
                         if inTexture(slot) {
@@ -252,6 +256,7 @@ final class GPUGrid {
                                                       Float(cell.frame.width), Float(cell.frame.height)),
                                           uv: uv, opacity: Float(opacity), slice: slice))
             }
+            }
         }
         func shifted(_ fade: Fade) -> ZoomEngine.Placement {
             var p = fade.placement
@@ -266,6 +271,7 @@ final class GPUGrid {
             add(shifted(fade), opacity: fade.placement.opacity * (1 - (now - fade.start) / fade.duration))
         }
         Self.emptyCells += empty
+        if deferred { needsRender = true }   // the rest are looked up in the next frames
         for page in screenPages { load(page, evicting: true) }
         for page in marginPages { load(page, evicting: false) }
         if fades.isEmpty, !needsRender { driver.stop() } else if !driver.isRunning { driver.start() }
@@ -301,9 +307,15 @@ final class GPUGrid {
 
     // MARK: Squares
 
-    private func lookup(_ index: Int) -> SquareStore.Slot? {
+    /// Squares looked up a frame, and asked of the library at once: thousands of replies in a few seconds held the
+    /// main thread on the phone (151 ms/s of stutter on a first visit to the year level, 2026-12-17).
+    private static let lookupsPerFrame = 400
+    private static let inFlight = 48
+
+    private func lookup(_ index: Int, budget: inout Int, deferred: inout Bool) -> SquareStore.Slot? {
         if let entry = known[index] { return entry }
-        guard let delegate else { return nil }
+        guard budget > 0, let delegate else { deferred = true; return nil }
+        budget -= 1
         let item = delegate.gridItem(at: index)
         guard !item.id.isEmpty else { return nil }
         let id = item.id, version = item.pictureVersion ?? ""
@@ -311,6 +323,7 @@ final class GPUGrid {
             known[index] = slot
             return slot
         }
+        guard requests.count < Self.inFlight else { return nil }   // asked when one comes back (each arrival draws)
         known[index] = .some(nil)
         let generation = generation, wipes = store.generation
         requests[index] = delegate.gridSquare(at: index) { [weak self] image in

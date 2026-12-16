@@ -62,14 +62,16 @@ public final class TimelineView: UIView {
 
     /// Fills the phone's packs with every photo's square, newest first, from the library on screen, while `pause`
     /// holds it and until `stop` (or done). Writes files only, so it may run in the night task. Returns squares written.
-    public static func fillSquares(pause: @escaping @MainActor () -> Bool, stop: @escaping @MainActor () -> Bool) async -> Int {
+    /// `skip`: photos not to fill this time (the app's cloud-only ones off Wi-Fi).
+    public static func fillSquares(pause: @escaping @MainActor () -> Bool, stop: @escaping @MainActor () -> Bool,
+                                   skip: @escaping @MainActor (String) -> Bool = { _ in false }) async -> Int {
         guard let library = packsLibrary else { return 0 }
         let tier = ThumbnailStore.tiers[0]
         return await SquareFill.run(count: library.count, store: squares, item: { i in
             guard i < library.count else { return nil }
             let item = library.item(at: i)
             // no version yet (a month not loaded, a hash not arrived, a phone photo before the scan): left for later
-            guard let version = item.pictureVersion else { return nil }
+            guard let version = item.pictureVersion, !skip(item.id) else { return nil }
             return SquareFill.Item(index: i, id: item.id, version: version)
         }, picture: { item in
             // the library may have changed since: never one photo's picture under another's id
@@ -494,6 +496,7 @@ public final class TimelineView: UIView {
             if pendingReload { pendingReload = false; libraryDidChange() }   // at rest without a settle
             return
         }
+        Self.motion?("Zoomen ab \(columnsNow) Spalten")   // the bar's Years · Months · All too, not only pinches
         engine.zoom(to: level, at: focus)
         syncScrollView()
         refresh()

@@ -150,6 +150,7 @@ final class Connectivity {
                 BackupEngine.shared.reconsider()
                 if !c.pathUp { c.set(offline: true) } else if c.serverOffline { c.probe() }
                 OfflineSync.shared.kick()
+                if wifi { SquareFiller.kick() }   // the cloud-only squares it skipped off Wi-Fi
             }
         }
         monitor.start(queue: .global(qos: .utility))

@@ -3,7 +3,9 @@ import Synchronization
 import UIKit
 
 /// Fills the grid's squares (the phone's packs, `TimelineView.fillSquares`) ahead of time: a few seconds after the app
-/// comes to the front, and in the night task. On Wi-Fi only (a new phone's cloud squares are hundreds of MB); waits
+/// comes to the front, when Wi-Fi comes back, and in the night task. Phone photos on any network, cloud-only ones on
+/// Wi-Fi only (a new phone's cloud squares are hundreds of MB; the phone's log 2026-12-17: on mobile data at launch, no
+/// square was filled at all and the year level's first visit stuttered while the grid asked for them); waits
 /// while the finger moves; never on a hot phone or in Low Power Mode; a daytime run stops when the app leaves the
 /// screen; nothing runs past the night task's end. The next run continues where one stopped.
 @MainActor
@@ -15,14 +17,16 @@ enum SquareFiller {
     nonisolated private static let expired = Atomic<Bool>(false)
 
     static func kick(night: Bool = false) {
-        guard task == nil, !OfflineSync.deviceStrained, Connectivity.shared.onWiFi,
-              !(night && expired.load(ordering: .relaxed)) else { return }
+        guard task == nil, !OfflineSync.deviceStrained, !(night && expired.load(ordering: .relaxed)) else { return }
         halt.store(false, ordering: .relaxed)
         task = Task {
             if !night { try? await Task.sleep(for: .seconds(5)) }   // after the launch's own work
             let start = Date()
             let n = await TimelineView.fillSquares(pause: { OfflineSync.shared.isUserBusy }, stop: {
-                halt.load(ordering: .relaxed) || OfflineSync.deviceStrained || !Connectivity.shared.onWiFi || (!night && UIApplication.shared.applicationState == .background)
+                halt.load(ordering: .relaxed) || OfflineSync.deviceStrained || (!night && UIApplication.shared.applicationState == .background)
+            }, skip: { id in
+                // drawn from the cloud: its picture is a download
+                !Connectivity.shared.onWiFi && !id.hasPrefix(LocalPending.prefix) && LocalPending.shared.phoneCopies[id] == nil
             })
             if n > 0 { PerfLog.mark(String(format: "packs: %d squares filled in %.0f s", n, Date().timeIntervalSince(start))) }
             task = nil
