@@ -124,6 +124,16 @@ Checks after the fixes: 324 core tests, the dc-sim batch simulation (7, incl. th
   never their parts.
 - **Live progress** (optional): bytes as they are sent, not after each block.
 
+- **The phone's log, 14–16 Dec (build `b4c79285`):**
+  - **With the app open, the backup works:** 15 Dec 21:37, 13 v2 batches of 9–10 items, 1–3 MB/s, nothing failed.
+  - **The night task's runs upload nothing:** 16 Dec 04:38, four runs, each "0 of 5,574 done, 0 failed" within 5–25 s.
+    This is P4's case: a background launch cannot send.
+  - **That background launch froze its main thread for 3.3 s, 5.6 s and 2.3 s,** at 8–14 s and 72 s after launch,
+    around "phone photos applied (5,557–5,561)". To profile for P4; it is unseen while the screen is off, but iOS may
+    end a background launch that stalls.
+  - **Overview scrolling on that build:** mostly 5–7 ms/s, with spikes of 25–71 ms/s at 15 and 5 columns. This is the
+    baseline for P3's GPU grid, installed 2026-12-17.
+
 ### B1b. Done 2026-12-13 (operator's asks during P1)
 
 - **The screen stays on while a backup uploads with the app open** (it locked and the upload stopped). Before, only
