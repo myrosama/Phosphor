@@ -48,7 +48,7 @@ enum CoreBridge {
         // grid's squares of that account (Gate 3: this path skipped the sign-out's wipe)
         do { try core.restore(session: s) } catch {
             save(nil); try? core.signOut()
-            Task { @MainActor in TimelineView.wipeSquares() }
+            Task { @MainActor in SquareFiller.stop(); TimelineView.wipeSquares() }
             return false
         }
         adopt(s); sessionInCore = true; warm()

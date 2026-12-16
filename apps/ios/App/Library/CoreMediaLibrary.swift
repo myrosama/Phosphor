@@ -33,15 +33,21 @@ final class CoreMediaLibrary: MediaLibrary {
     /// nil: the whole library, following the store.
     private var fixed: [Asset]?
 
+    /// A cloud photo's picture changed (an edit elsewhere, a first ThumbHash): the grid's square of it is made again.
+    /// Once for the app, not per library.
+    private static let watchPictures: Void = {
+        NotificationCenter.default.addObserver(forName: .thumbChanged, object: nil, queue: .main) { note in
+            guard let id = note.object as? String else { return }
+            MainActor.assumeIsolated { TimelineView.pictureChanged(id) }
+        }
+    }()
+
     init(timeline: TimelineStore, assets: [Asset]? = nil) {
         self.timeline = timeline
         // a fixed list starts empty and takes its photos through `show` (which skips a list it already has)
         fixed = assets.map { _ in [] }
         if let assets { show(assets) } else { rebuild(); observe() }
-        // a cloud photo's picture changed (an edit elsewhere, a first ThumbHash): the grid's square of it is made again
-        NotificationCenter.default.addObserver(forName: .thumbChanged, object: nil, queue: .main) { _ in
-            MainActor.assumeIsolated { TimelineView.picturesChanged() }
-        }
+        _ = Self.watchPictures
         NotificationCenter.default.addObserver(forName: .localBadgesChanged, object: nil, queue: .main) { [weak self] note in
             let id = note.userInfo?["id"] as? String
             MainActor.assumeIsolated { self?.badgesChanged(id) }

@@ -164,4 +164,31 @@ import Testing
         #expect(pages == ["0000"])
         #expect(reopened.slot(id: "l9", version: "1") != nil)
     }
+    @Test func repackOfAnEmptyLibraryIsRefused() throws {
+        let (store, _, _) = try fragmented()
+        let generation = store.generation
+        #expect(try !store.repack(order: [], shouldStop: { false }))   // a library still loading must not empty the packs
+        #expect(store.generation == generation && store.filled == 1875)
+    }
+
+    @Test func anUnreadableIndexKeepsThePages() throws {
+        let dir = folder()
+        let store = SquareStore(folder: dir)
+        for i in 0..<10 { try store.put(solid(8, 8, red: 1), id: "u\(i)", version: "1") }
+        store.flush()
+        try Data("{".utf8).write(to: dir.appendingPathComponent("index.json"))
+        _ = SquareStore(folder: dir)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: dir.appendingPathComponent("pages").path) == ["0000"])
+    }
+    @Test func repackKeepsSquaresMissingFromOrder() throws {
+        let (store, _, order) = try fragmented()
+        let half = Array(order.prefix(750))                // the other months are not loaded yet
+        #expect(try store.repack(order: half, shouldStop: { false }))
+        #expect(store.filled == 1500)                       // only the 375 old versions went
+        for (k, o) in half.enumerated() {
+            let slot = try #require(store.slot(id: o.id, version: o.version))
+            #expect(Int(slot.page) * SquareStore.perPage + Int(slot.index) == k)
+        }
+        #expect(order.suffix(750).allSatisfy { store.slot(id: $0.id, version: $0.version) != nil })
+    }
 }

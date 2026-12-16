@@ -101,6 +101,7 @@ final class PhotoGridController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
         timelineView.delegate = self
+        timelineView.keepsPacks = header != nil   // the library itself, not an album or search results
         view.addSubview(timelineView)
         if let header { setUp(header) }
         library.onMarksChanged = { [weak self] in self?.timelineView.reloadItems($0) }

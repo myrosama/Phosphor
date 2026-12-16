@@ -19,13 +19,15 @@ enum SquareFill {
         let wipes = store.generation
         var written = 0, unflushed = 0, next = count - 1
         while next >= 0 {
-            await Task.yield()   // a library already filled is scanned without holding the main thread
+            await Task.yield()   // a library already filled is scanned 256 at a time, never holding the main thread
+            if store.generation != wipes { break }   // signed out: the old account's pictures are not asked for
             while pause(), !stop() { try? await Task.sleep(for: .milliseconds(300)) }
             if stop() || Task.isCancelled { break }
-            var batch: [Item] = []
-            while batch.count < 4, next >= 0 {
+            var batch: [Item] = [], scanned = 0
+            while batch.count < 4, next >= 0, scanned < 256 {
                 if let i = item(next), !i.id.isEmpty, store.slot(id: i.id, version: i.version) == nil { batch.append(i) }
                 next -= 1
+                scanned += 1
             }
             let tasks = batch.map { i in
                 Task { @MainActor () -> Int in

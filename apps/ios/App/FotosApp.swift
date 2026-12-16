@@ -95,7 +95,7 @@ final class AppModel {
         privateUnlocked = false; OriginalImages.shared.clear(); ShareService.clear()   // originals in memory, share copies
         // alles vom Konto vom Gerät löschen: Offline-Vorschauen, Bild-Speicher (GitHub-Issue #8)
         OfflineSync.shared.stop(); OfflineStore.shared.clear(); ImageCache.shared.purge()
-        TimelineView.wipeSquares()   // the grid's squares of this account, on disk and in GPU memory
+        SquareFiller.stop(); TimelineView.wipeSquares()   // the grid's squares of this account, on disk and in GPU memory
         // Liste heikler Fotos (IDs) des Kontos
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         for f in (try? FileManager.default.contentsOfDirectory(atPath: support.path)) ?? [] where f.hasPrefix("heikel-") {

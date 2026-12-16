@@ -7,6 +7,8 @@ import UIKit
 @MainActor
 protocol GPUGridDelegate: AnyObject {
     func gridItem(at index: Int) -> MediaItem
+    /// Where a photo is now (nil: not in this library).
+    func gridIndex(of id: String) -> Int?
     /// The item's small picture for its square, once, when the library has its final one.
     func gridSquare(at index: Int, handler: @escaping @MainActor (CGImage) -> Void) -> any MediaRequest
 }
@@ -82,6 +84,8 @@ final class GPUGrid {
     private lazy var driver = DisplayLinkDriver { [weak self] _ in self?.tick() }
     private var needsRender = false
     private var lastRendered: CFTimeInterval = 0
+    /// Off screen (another tab, a closed album): nothing drawn and no GPU memory held until the timeline draws again.
+    private var offScreen = false
     private var flushQueued = false
 
     /// Cells drawn without their square since the last call (the log's "leer").
@@ -113,7 +117,8 @@ final class GPUGrid {
         Self.all.add(self)
         let center = NotificationCenter.default
         center.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.sliceCount = 3; self?.releaseTexture() }
+            // 5 slices still hold a year-level screen (~2,400 squares over up to 4 pages); 8 again on the next return
+            MainActor.assumeIsolated { self?.sliceCount = 5; self?.releaseTexture() }
         }
         center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.releaseTexture() }
@@ -122,7 +127,7 @@ final class GPUGrid {
             Self.work.async { store.flush() }
         }
         center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.setNeedsRender() }
+            MainActor.assumeIsolated { self?.sliceCount = Self.slices; self?.setNeedsRender() }
         }
         device?.makeLibrary(source: Self.shader, options: nil) { [weak self] library, error in
             let box = SendableBox(library)
@@ -136,6 +141,7 @@ final class GPUGrid {
     func draw(_ placements: [ZoomEngine.Placement], levels: [GridLevel], pitches: [CGFloat], viewport: CGRect,
               offset: CGFloat, scale: CGFloat) {
         last = Frame(placements: placements, levels: levels, pitches: pitches, viewport: viewport, offset: offset, scale: scale)
+        offScreen = false
         render()
     }
 
@@ -187,6 +193,8 @@ final class GPUGrid {
     }
 
     private func render() {
+        needsRender = false   // an early return below must not leave the display link spinning
+        guard !offScreen else { return driver.stop() }
         guard let f = last, let device, let queue, let pipeline, let sampler, f.viewport.width > 0, f.viewport.height > 0,
               UIApplication.shared.applicationState != .background else { return }
         if layer.frame != f.viewport || layer.contentsScale != f.scale {
@@ -204,7 +212,6 @@ final class GPUGrid {
         if pages == nil { pages = makeTexture(device) }
         guard let pages else { return }
         frameNumber += 1
-        needsRender = false
         lastRendered = CACurrentMediaTime()
 
         let copies = takeArrivals()
@@ -227,7 +234,7 @@ final class GPUGrid {
                 let onScreen = cell.frame.intersects(f.viewport)
                 if let slot = lookup(cell.index) {
                     if let s = resident[slot.page] {
-                        sliceUse[s] = frameNumber
+                        if onScreen { sliceUse[s] = frameNumber }   // margin pages never hold a slice the screen needs
                         if inTexture(slot) {
                             slice = UInt32(s)
                             let i = Int(slot.index)
@@ -441,24 +448,32 @@ final class GPUGrid {
     }
 
     /// Off screen (another tab, a closed album): its GPU memory goes; it comes back with the next frame.
-    func leftScreen() { releaseTexture() }
+    func leftScreen() {
+        offScreen = true
+        releaseTexture()
+    }
 
-    /// Pictures changed (an edit elsewhere): every square is looked up again with the items' new versions, at most
-    /// twice a second however many arrive.
-    static func picturesChanged() {
-        guard !pictureCheckQueued else { return }
-        pictureCheckQueued = true
+    /// A photo's picture changed (an edit elsewhere, a first ThumbHash): its square is looked up again with its new
+    /// version. Only those photos' cells, gathered twice a second, so a sync's stream of hashes never cancels the rest.
+    static func pictureChanged(_ id: String) {
+        changedPictures.insert(id)
+        guard changedPictures.count == 1 else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
             MainActor.assumeIsolated {
-                pictureCheckQueued = false
+                let ids = changedPictures
+                changedPictures.removeAll()
                 for grid in all.allObjects {
-                    grid.libraryChanged()
+                    for id in ids {
+                        guard let index = grid.delegate?.gridIndex(of: id) else { continue }
+                        grid.known[index] = nil
+                        grid.requests.removeValue(forKey: index)?.cancel()
+                    }
                     grid.setNeedsRender()
                 }
             }
         }
     }
-    private static var pictureCheckQueued = false
+    private static var changedPictures: Set<String> = []
 
     private func releaseTexture() {
         textureEpoch += 1

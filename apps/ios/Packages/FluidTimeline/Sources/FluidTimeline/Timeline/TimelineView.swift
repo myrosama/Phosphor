@@ -53,18 +53,24 @@ public final class TimelineView: UIView {
     /// Sign-out or another account: every square goes, from disk and from GPU memory.
     public static func wipeSquares() { GPUGrid.wipe(squares) }
     /// A photo's picture changed (an edit, here or elsewhere): its square is made again.
-    public static func picturesChanged() { GPUGrid.picturesChanged() }
+    public static func pictureChanged(_ id: String) { GPUGrid.pictureChanged(id) }
+    /// The library's own grid: the phone's packs are filled and tidied from it, never from an album, a search or
+    /// Hidden (a tidy over a part of the library would drop the rest's squares).
+    public var keepsPacks = false
+    private static var packsLibrary: (any MediaLibrary)? { views.allObjects.first { $0.keepsPacks }?.library }
     private static let views = NSHashTable<TimelineView>.weakObjects()
 
     /// Fills the phone's packs with every photo's square, newest first, from the library on screen, while `pause`
     /// holds it and until `stop` (or done). Writes files only, so it may run in the night task. Returns squares written.
     public static func fillSquares(pause: @escaping @MainActor () -> Bool, stop: @escaping @MainActor () -> Bool) async -> Int {
-        guard let library = views.allObjects.lazy.compactMap({ $0.library }).first else { return 0 }
+        guard let library = packsLibrary else { return 0 }
         let tier = ThumbnailStore.tiers[0]
         return await SquareFill.run(count: library.count, store: squares, item: { i in
             guard i < library.count else { return nil }
             let item = library.item(at: i)
-            return SquareFill.Item(index: i, id: item.id, version: item.pictureVersion ?? "")
+            // no version yet (a month not loaded, a hash not arrived, a phone photo before the scan): left for later
+            guard let version = item.pictureVersion else { return nil }
+            return SquareFill.Item(index: i, id: item.id, version: version)
         }, picture: { item in
             // the library may have changed since: never one photo's picture under another's id
             guard item.index < library.count, library.item(at: item.index).id == item.id else { return nil }
@@ -75,14 +81,14 @@ public final class TimelineView: UIView {
     /// The nightly tidying of the phone's packs (`SquareStore.repack`), in the library's order, newest first. Files
     /// only. Returns whether it rewrote them.
     public static func repackSquares(stop: @escaping @Sendable () -> Bool) async -> Bool {
-        guard let library = views.allObjects.lazy.compactMap({ $0.library }).first else { return false }
+        guard let library = packsLibrary else { return false }
         var order: [(id: String, version: String)] = []
         order.reserveCapacity(library.count)
         for i in stride(from: library.count - 1, through: 0, by: -1) {
             if i % 2_000 == 0 { await Task.yield() }
             guard i < library.count else { continue }
             let item = library.item(at: i)
-            if !item.id.isEmpty { order.append((item.id, item.pictureVersion ?? "")) }
+            if !item.id.isEmpty, let version = item.pictureVersion { order.append((item.id, version)) }
         }
         let store = squares, list = order
         return await Task.detached(priority: .utility) { (try? store.repack(order: list, shouldStop: stop)) ?? false }.value
@@ -727,6 +733,7 @@ extension TimelineView: GridRendererDelegate {
 
 extension TimelineView: GPUGridDelegate {
     func gridItem(at index: Int) -> MediaItem { rendererItem(at: index) }
+    func gridIndex(of id: String) -> Int? { library?.index(of: id) }
 
     func gridSquare(at index: Int, handler: @escaping @MainActor (CGImage) -> Void) -> any MediaRequest {
         guard let library else { return NoRequest() }

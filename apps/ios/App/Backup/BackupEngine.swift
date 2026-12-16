@@ -266,9 +266,10 @@ final class BackupEngine {
 
     private func handle(_ t: BGTask) {
         let once = TaskCompletion(t)
+        SquareFiller.armNight()
         t.expirationHandler = { Task { @MainActor in
             CoreBridge.stopTidy()   // a running tidy-up stops at its next message (Gate 3: it ran past iOS's end)
-            SquareFiller.stop()
+            SquareFiller.expire()   // and the squares' fill and tidying neither go on nor start (Gate 3)
             if UIApplication.shared.applicationState != .active { BackupEngine.shared.cancel(); OfflineSync.shared.stop() }
             once.complete(false)
         } }

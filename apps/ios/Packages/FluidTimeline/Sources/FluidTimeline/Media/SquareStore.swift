@@ -35,11 +35,14 @@ final class SquareStore: @unchecked Sendable {
 
     init(folder: URL) {
         self.folder = folder
+        let fm = FileManager.default
         if let data = try? Data(contentsOf: indexFile), let saved = try? JSONDecoder().decode(Index.self, from: data) {
             index = saved
+        } else if fm.fileExists(atPath: indexFile.path) {
+            return   // an index that does not read now (damaged): its pages are left alone, only cache is at stake
         }
         // leftovers of a repack that did not finish, and pages written after the index was last saved: never referenced
-        let fm = FileManager.default, current = index.dir ?? "pages", count = pageCount
+        let current = index.dir ?? "pages", count = pageCount
         for name in (try? fm.contentsOfDirectory(atPath: folder.path)) ?? [] where name.hasPrefix("pages") && name != current {
             try? fm.removeItem(at: folder.appendingPathComponent(name))
         }
@@ -124,8 +127,9 @@ final class SquareStore: @unchecked Sendable {
 
     /// Writes the index whole and atomically. Callers debounce it (every few hundred puts, and when the app leaves).
     func flush() {
-        let (data, gen) = lock.withLock { (try? JSONEncoder().encode(index), wipes) }
-        guard let data else { return }
+        let (snapshot, gen) = lock.withLock { (index, wipes) }
+        // encoded outside the lock: 40,000 entries take a while, and the grid asks for slots every frame
+        guard let data = try? JSONEncoder().encode(snapshot) else { return }
         lock.withLock {
             guard wipes == gen, (try? makeFolders()) != nil else { return }   // wiped meanwhile: never the old index back
             try? data.write(to: indexFile, options: .atomic)
@@ -143,17 +147,22 @@ final class SquareStore: @unchecked Sendable {
         }
     }
 
-    /// Rewrites the packs in `order` (the library, newest first), keeping only each photo's current square: old
-    /// versions, deleted photos and gaps go, and a screen's squares sit together again (the operator's nightly
-    /// tidying). Only when worthwhile: over 10 % gaps or 2 % out of order. New pages go to a new folder and one atomic
+    /// Rewrites the packs in `order` (the library, newest first): gaps and squares of an older version go, and a
+    /// screen's squares sit together again (the operator's nightly tidying). A square whose photo is not in `order`
+    /// (a month not loaded yet) is kept, after the others. Only when worthwhile: over 10 % gaps or 2 % out of order;
+    /// never from an empty `order` or without room for a second copy. New pages go to a new folder and one atomic
     /// index write switches to them, so a stop or a crash before it leaves the old packs whole. Every slot moves, so
     /// `generation` changes: whoever holds one asks again. Returns whether it rewrote.
     func repack(order: [(id: String, version: String)], shouldStop: () -> Bool) throws -> Bool {
+        guard !order.isEmpty else { return false }
         let (squares, next, gen, old) = lock.withLock { (index.squares, index.next, wipes, pages) }
         var keep: [(id: String, entry: Entry)] = [], seen = Set<String>()
         for o in order where seen.insert(o.id).inserted {
             if let e = squares[o.id], e.v == o.version { keep.append((o.id, e)) }
         }
+        func global(_ e: Entry) -> Int64 { Int64(e.p) * Int64(Self.perPage) + Int64(e.i) }
+        keep += squares.filter { !seen.contains($0.key) }.sorted { global($0.value) < global($1.value) }
+            .map { (id: $0.key, entry: $0.value) }
         var outOfOrder = 0, last: Int64 = -1
         for k in keep {
             let g = Int64(k.entry.p) * Int64(Self.perPage) + Int64(k.entry.i)
@@ -161,6 +170,9 @@ final class SquareStore: @unchecked Sendable {
             last = g
         }
         guard (next - Int64(keep.count)) * 10 > next || outOfOrder * 50 > keep.count else { return false }
+        let room = (try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
+            .volumeAvailableCapacityForImportantUsage ?? 0
+        guard room > Int64(keep.count * Self.squareBytes) + (200 << 20) else { return false }
 
         let name = "pages-" + UUID().uuidString.prefix(8)
         let fresh = folder.appendingPathComponent(name, isDirectory: true)
@@ -169,33 +181,41 @@ final class SquareStore: @unchecked Sendable {
         defer { if !done { try? FileManager.default.removeItem(at: fresh) } }
         let buffer = UnsafeMutableRawPointer.allocate(byteCount: Self.squareBytes, alignment: 16)
         defer { buffer.deallocate() }
-        var reads: [Int32: Int32] = [:], writes: [Int32: Int32] = [:]
-        defer { (Array(reads.values) + Array(writes.values)).forEach { close($0) } }
+        // one page written at a time, a few read: the process has 256 descriptors (the core's database and sockets too)
+        var reads: [Int32: Int32] = [:], write: (page: Int32, fd: Int32)?
+        defer { reads.values.forEach { close($0) }; if let write { close(write.fd) } }
         for (n, k) in keep.enumerated() {
             if n % 64 == 0, shouldStop() { return false }
+            if reads[k.entry.p] == nil, reads.count >= 8 { reads.values.forEach { close($0) }; reads.removeAll() }
             let from = try reads[k.entry.p] ?? Self.openFile(pageFile(k.entry.p, in: old), O_RDONLY)
             reads[k.entry.p] = from
             let page = Int32(n / Self.perPage)
-            let to = try writes[page] ?? Self.openFile(pageFile(page, in: fresh), O_WRONLY | O_CREAT)
-            writes[page] = to
+            if write?.page != page {
+                if let write { close(write.fd) }
+                write = (page, try Self.openFile(pageFile(page, in: fresh), O_WRONLY | O_CREAT))
+            }
+            let to = write!.fd
             guard pread(from, buffer, Self.squareBytes, off_t(Int(k.entry.i) * Self.squareBytes)) == Self.squareBytes,
                   pwrite(to, buffer, Self.squareBytes, off_t(n % Self.perPage * Self.squareBytes)) == Self.squareBytes
             else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         }
+        var packed = Index(next: Int64(keep.count), dir: name)
+        for (n, k) in keep.enumerated() {
+            packed.squares[k.id] = Entry(v: k.entry.v, p: Int32(n / Self.perPage), i: Int32(n % Self.perPage))
+        }
+        guard let data = try? JSONEncoder().encode(packed) else { return false }
+        let trash = folder.appendingPathComponent("pages-old-" + UUID().uuidString.prefix(8), isDirectory: true)
         done = lock.withLock {
             // a square written meanwhile (or a wipe) would be lost: leave it for the next night
-            guard wipes == gen, index.next == next, pages == old else { return false }
-            var packed = Index(next: Int64(keep.count), dir: name)
-            for (n, k) in keep.enumerated() {
-                packed.squares[k.id] = Entry(v: k.entry.v, p: Int32(n / Self.perPage), i: Int32(n % Self.perPage))
-            }
-            guard let data = try? JSONEncoder().encode(packed), (try? data.write(to: indexFile, options: .atomic)) != nil
-            else { return false }
+            guard wipes == gen, index.next == next, pages == old,
+                  (try? data.write(to: indexFile, options: .atomic)) != nil else { return false }
             index = packed
             wipes += 1
+            // moved aside under the lock: a sign-out and the next account's first square may recreate `pages` at once
+            try? FileManager.default.moveItem(at: old, to: trash)
             return true
         }
-        if done { try? FileManager.default.removeItem(at: old) }
+        if done { try? FileManager.default.removeItem(at: trash) }
         return done
     }
 

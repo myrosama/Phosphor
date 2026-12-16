@@ -47,4 +47,16 @@ import Testing
         #expect(written == 5)
         #expect(s.slot(id: "p1", version: "1") == nil)
     }
+    @Test func aWipeMidFillEndsIt() async {
+        let s = store()
+        let image = picture
+        var asked = 0
+        let written = await SquareFill.run(count: 2_000, store: s, item: item, picture: { _ in
+            asked += 1
+            if asked == 40 { s.wipe() }                    // sign-out while the fill runs
+            return image
+        }, pause: { false }, stop: { false })
+        #expect(asked < 60)                                // it stopped asking for the old account's pictures
+        #expect(written < 40 && s.filled == 0)             // and wrote nothing after the wipe
+    }
 }
