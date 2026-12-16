@@ -367,3 +367,27 @@ tiles.
 - **The bar's zooms on the Simulator (debug, test library):** 15 → 5 81 ms/s, 5 → 3 110 ms/s. Those levels are the CALayer
   tiles; no earlier figure (they were not measured). The phone's numbers decide what is next.
 
+**On the operator's phone, 2026-12-17 04:21 and 04:33 (`d3311927`):**
+- **Filling works:** `leer` is down from 11,308 to 17–244 per gesture.
+- **No freeze lines.**
+- **The backup sent 45 photos at 1–4 MB/s alongside.**
+- **Stutter still too high in places:**
+  - years: 0–12 ms/s on most scrolls, but 51 and 67 (a 112 ms frame);
+  - months: 24 and 43;
+  - 5 columns: 16;
+  - a zoom out of 5 columns: 110;
+  - a zoom out of 15: 15.
+- **Not yet better than the old build's** 5–7 ms/s (spikes to 71).
+- **Next:** a CPU profile on the phone while the operator scrolls.
+  - Tried 04:35: `xctrace record --template 'Time Profiler' --instrument Hangs --device <phone> --launch --
+    uz.daemonclient.photos`. The phone stayed locked, so the recording waited and was cancelled. The installed release
+    build has `get-task-allow` (development signing), so attaching works once the phone is unlocked.
+  - Attaching to the Simulator's app during `testMosaicLevels` failed twice, both on this setup:
+    - "Cannot find process for provided pid";
+    - with `--device`, the recorder hung after the app exited and saved nothing.
+- **Suspects, by reading only (to confirm with the profile):**
+  - `SquareStore.flush` writes the 3 MB index file under the store's lock, while `render()` takes that lock every
+    frame (`generation`, `slot`);
+  - `presentsWithTransaction` needs `waitUntilScheduled` on the main thread each frame;
+  - the 5 and 3 column tiles (CALayers, sharp pictures decoded per tile) during bar zooms (Simulator: 81–110 ms/s).
+
