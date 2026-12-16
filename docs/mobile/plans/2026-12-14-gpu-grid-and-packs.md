@@ -325,3 +325,26 @@ cell grey for the session; phone photos seen before the first scan are written t
 After the fixes, 40,000 sample photos on the Simulator: scrolls 0–4 ms/s at every level, zooms 11–22 ms/s (debug build),
 `leer 0`. **Next:** the operator's phone (release build) for the real numbers; Gate 3 on tasks 4–5 running.
 
+**Gate 3, tasks 4–5 and the fixes (two reviews, 2026-12-17):** spec HIGH + security MEDIUM: the fill and the repack
+used whichever grid was alive (an album, a search, Hidden), and a repack dropped every square not in its list (a
+month not loaded yet) or emptied the packs from an empty library. Fixed: only the library's own grid (the one with
+the header, `TimelineView.keepsPacks`) fills and tidies; a repack keeps squares it was not told about and refuses an
+empty list. MEDIUM (both): after iOS's deadline the night chain restarted the fill and repack: fixed (`expired`,
+armed at the task's start). Also fixed: the fill scans 256 a pass; items with no version yet are left for later;
+the index is encoded outside the lock; an off-screen grid holds no GPU memory; 5 slices after a memory warning (8 on
+return); a picture change clears only that photo's cells; the fill stops at a wipe; an unreadable index keeps its
+pages; the repack keeps few files open, checks free space, and moves the old folder aside under the lock.
+**Reversed:** the fill runs on Wi-Fi only (a new phone's cloud squares are hundreds of MB). All in `3eafae15`.
+After them, 40,000 sample photos on the Simulator: scrolls 0–11 ms/s, zooms 0–14 ms/s (15 → 5 and 5 → 1: 0),
+`leer 0`. On the operator's phone 2026-12-17 (release build); its numbers next.
+
+**Rulings taken while building (the ledger):** no worktree (the Xcode project is generated); Gate 3 after every
+task pair; the cell math in `Core/GridCells.swift` shared with the tiles; the shader compiled at run time (no Metal
+toolchain in builds); pages as a private texture array filled by blits (the Simulator has no shared textures); the
+GPU's own delegate hands over final or ≥ 64 px pictures only; `SquareFill` closure-based (testable on the Mac);
+`repack(order:)` takes an array; crash safety by a new pages folder switched by the index; the planned UI tests for
+sign-out, library change and memory warning not written (reading, unit tests and Gate 3 instead); task 6 deferred.
+Deferred LOWs: a 1 px offset between tiles and squares after a rebase; a failed write leaves a cell grey for the
+session; the version uses the ThumbHash's first 10 characters (pre-existing); `leer` also counts cells under sharp
+tiles.
+
