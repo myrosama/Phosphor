@@ -348,3 +348,22 @@ Deferred LOWs: a 1 px offset between tiles and squares after a rebase; a failed 
 session; the version uses the ThumbHash's first 10 characters (pre-existing); `leer` also counts cells under sharp
 tiles.
 
+**On the operator's phone, 2026-12-17 04:14 (release `3eafae15`, first use, packs empty):**
+- **No freeze line at all.**
+- **Photo opening:** a phone photo opened sharp in 73 ms.
+- **5 and 15 columns:** scrolls at 0–2 and 1 ms/s.
+- **First visit to the year level:** **151 ms/s**, longest frame 68 ms, `leer` 11,308. Then 0–5 ms/s, `leer` 17–34; one
+  later scroll 19 ms/s with `leer 0`.
+- **Two causes:**
+  1. The phone was on mobile data at launch, and the Wi-Fi-only rule (from Gate 3) skipped the whole fill, phone
+     photos included. Nothing restarted it when Wi-Fi came back.
+  2. With empty packs the GPU grid asked for ~4,700 pictures at once (screen plus margin). The replies held the main
+     thread.
+- **Fixed in `d3311927`:**
+  - phone photos fill on any network, cloud-only ones on Wi-Fi, and the fill restarts when Wi-Fi returns;
+  - at most 48 pictures asked for at a time and 400 looked up a frame, the screen's first;
+  - the margin is a quarter screen (it was half);
+  - zooms with the Years · Months · All bar are logged too (they were not).
+- **The bar's zooms on the Simulator (debug, test library):** 15 → 5 81 ms/s, 5 → 3 110 ms/s. Those levels are the CALayer
+  tiles; no earlier figure (they were not measured). The phone's numbers decide what is next.
+
