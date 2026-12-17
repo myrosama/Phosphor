@@ -536,3 +536,30 @@ tiles.
   5. the unexplained 425 ms launch freeze at one launch.
 - **Gate 3** on `3eafae15..e7934793` started 2026-12-17.
 - **The app's signing ends 2026-12-21 12:47 UTC:** rebuild and install before then.
+
+**Gate 3 on `3eafae15..e7934793` (two reviews, 2026-12-17 evening), all fixed in the next commit:**
+- **Security MEDIUM:** the untracked texture could take a copy into a slice still being drawn or copied → a slice is
+  reused only when every frame that drew it has finished on the GPU (`finishedFrame`) and no square copy into it runs
+  (`copying`).
+- **Spec HIGH:** square requests that never answer (offline, cloud-only off Wi-Fi) held the 48 places, and the budget
+  then redrew every frame at rest (heat) → the per-frame budget is gone (the packs' answers are free); cells waiting
+  for a place are kept in `unasked`, not looked up again; declined requests take no place; unanswered ones give their
+  place back after 5 s (their cells stay grey until the next visit or library change); one retry frame 5 s later
+  instead of frames at rest.
+- **Spec MEDIUMs:**
+  - the "clear" frame now counts only once presented;
+  - Years/Months groups are worked out off the main thread whenever the library changes (keyed on its version;
+    stale cards and the sign-out leak gone), the hidden page jumping to its newest end after its rows are in;
+  - the fill reruns when Wi-Fi comes back during a run.
+- **LOWs:**
+  - tile squares are read off the main thread on one serial queue, by id and version under one lock (a nightly repack
+    can't hand back another photo's), kept 24 MB in memory;
+  - a square beats a smaller stand-in;
+  - a refused login forgets its account before the timeline reads it;
+  - index saves are numbered (never an older one last);
+  - the launch's early phone-list step skips the full scan;
+  - uploads before page loads;
+  - the core's comment corrected and a failed cache-measuring start logged;
+  - the tests' cleanup works off the main thread.
+- **Checked:** core 325 tests, package 49, app 39 unit + testMosaicLevels, testZoomFlash, testBarSwitches,
+  testStutter40k. The bar's switches all 0 ms/s on the Simulator (the first ones too, main thread ≤ 10 ms).
