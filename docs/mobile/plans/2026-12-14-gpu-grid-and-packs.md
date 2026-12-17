@@ -445,3 +445,12 @@ tiles.
   - the GPU base draws only the years and months levels and the zooms into them;
   - with neither on screen it clears once, then draws no frames.
 - **Checked:** Simulator 41 checks pass; 5 columns screenshot correct.
+
+**On the phone, 13:34 (`afd74302`, the phone not warm):**
+- **Months:** 0 ms/s on 8 of 10 scrolls (one of 13 s), the others 5 and 24 (that one outside our frame: "Takt max
+  1.7").
+- **All (5 columns):** 0–9 ms/s after the first scroll after launch (28); no GPU frames there now.
+- **The pinch from months into 5 columns: 293 ms/s.** Both levels are on screen, and the GPU frame waited for a
+  drawable tied to the tiles' commit (26 ms).
+- **Fixed in `e36334ee`:** the GPU base presents on its own (`commandBuffer.present`) while any tile level is on
+  screen. It stays in the Core Animation commit (with the month labels) when only the years and months are.
