@@ -873,6 +873,7 @@ extension ViewerController {
             let player = AVPlayer(playerItem: playerItem)
             player.isMuted = muted
             playback.player = player
+            page.playerView.playerLayer.videoGravity = .resizeAspect
             page.playerView.player = player
             observeReady(page, playback)
             playback.timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30), queue: .main) { [weak self] t in
@@ -958,6 +959,10 @@ extension ViewerController {
             let player = AVPlayer(playerItem: motion)
             player.isMuted = hint
             playback.player = player
+            // the motion fills its photo's frame, as in Photos: a 16:9 photo's motion is recorded 4:3, and fitted it left
+            // the photo showing above and below (the operator, 2026-12-17)
+            page.playerView.playerLayer.videoGravity = .resizeAspectFill
+            page.playerView.clipsToBounds = true
             page.playerView.player = player
             observeReady(page, playback)
             playback.endObserver = NotificationCenter.default.addObserver(forName: AVPlayerItem.didPlayToEndTimeNotification,

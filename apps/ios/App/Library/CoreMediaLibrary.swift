@@ -452,12 +452,17 @@ final class CoreMediaLibrary: MediaLibrary {
     }
 
     /// The paired clip of a phone Live Photo, written once to the caches (PhotoKit hands it over as a resource).
+    /// The edited clip when there is one: a 16:9 or square photo is a 4:3 original with a crop, and its original clip
+    /// played over the cropped still showed the still above and below (the operator, 2026-12-17).
     nonisolated private static func phoneMotion(_ lid: String) async -> AVPlayerItem? {
-        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [lid], options: nil).firstObject,
-              let clip = PHAssetResource.assetResources(for: asset).first(where: { $0.type == .pairedVideo }) else { return nil }
+        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [lid], options: nil).firstObject else { return nil }
+        let resources = PHAssetResource.assetResources(for: asset)
+        let edited = resources.first { $0.type == .fullSizePairedVideo }
+        guard let clip = edited ?? resources.first(where: { $0.type == .pairedVideo }) else { return nil }
         let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("live-phone", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let file = dir.appendingPathComponent(String(lid.unicodeScalars.filter(CharacterSet.alphanumerics.contains)) + ".mov")
+        let version = edited == nil ? "" : "-e\(Int(asset.modificationDate?.timeIntervalSince1970 ?? 0))"   // a new edit, a new file
+        let file = dir.appendingPathComponent(String(lid.unicodeScalars.filter(CharacterSet.alphanumerics.contains)) + version + ".mov")
         if !FileManager.default.fileExists(atPath: file.path) {
             let o = PHAssetResourceRequestOptions()
             o.isNetworkAccessAllowed = true
