@@ -506,3 +506,17 @@ tiles.
 - **These freezes are blocked time, not work:** in the 12:48 profile the log's 0.35 s freeze had no main-thread run
   longer than 58 ms. A Time Profiler only samples a thread that is running.
 - **Next:** a System Trace on the phone (thread states and what they wait on) while the operator uses the app.
+
+**A thread-activity recording on the phone (2026-12-17 15:01; Time Profiler + Thread Activity + Hangs, 40 s):**
+- **The first try ran out of disk:** a full System Trace for 90 s wrote 3.6 GB to the temporary folder, and the Mac's
+  disk filled.
+  - Freed: the operator deleted the trace; then my leftover recordings and 147 test folders went (5.5 GB).
+  - The packs' tests now delete their folders (`8ddf36df`).
+- **The launch freeze (449 ms in the log):** the main thread was switched out 309 times in `fstatat`, under
+  `dc_core::disk_cache::DiskCache::entries`. `DiskCache::open` read the whole media cache folder twice (leftovers, then
+  sizes) while the app created the core on its main thread.
+- **Fixed in `4c2473e4`:**
+  - the core opens the cache without reading it, and measures it on its own thread;
+  - only leftover temporary files older than the opening go, so a write in progress is never removed;
+  - test `measuring_happens_apart_from_opening_and_spares_new_temporary_files`;
+  - 325 core tests, 40 app checks.
