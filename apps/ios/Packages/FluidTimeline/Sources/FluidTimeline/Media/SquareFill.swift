@@ -43,9 +43,10 @@ enum SquareFill {
                 written += n
                 unflushed += n
             }
-            if unflushed >= 200 { store.flush(); unflushed = 0 }
+            // saved off the main thread: encoding the index froze the phone 0.66 s (log 2026-12-17 12:45)
+            if unflushed >= 200 { Task.detached(priority: .utility) { store.flush() }; unflushed = 0 }
         }
-        if unflushed > 0 { store.flush() }
+        if unflushed > 0 { await Task.detached(priority: .utility) { store.flush() }.value }
         return written
     }
 

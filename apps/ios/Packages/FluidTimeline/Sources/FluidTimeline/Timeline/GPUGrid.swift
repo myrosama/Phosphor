@@ -35,6 +35,10 @@ final class GPUGrid {
     private weak var delegate: GPUGridDelegate?
     private let device = MTLCreateSystemDefaultDevice()
     private let queue: MTLCommandQueue?
+    /// Pages and squares are copied on their own queue, into a texture the GPU does not track: a frame never waits for
+    /// a copy (a page is 1,024 squares; waiting for one held the main thread up to 53 ms on the phone, 2026-12-17). A
+    /// page or square counts as there only once its copy has completed; until then its cells are grey.
+    private let uploadQueue: MTLCommandQueue?
     private var pipeline: MTLRenderPipelineState?
     private var sampler: MTLSamplerState?
     private var pages: MTLTexture?
@@ -107,6 +111,7 @@ final class GPUGrid {
         self.delegate = delegate
         storeGeneration = store.generation
         queue = device?.makeCommandQueue()
+        uploadQueue = device?.makeCommandQueue()
         layer.device = device
         layer.pixelFormat = .bgra8Unorm
         layer.colorspace = SquareStore.space
@@ -285,9 +290,8 @@ final class GPUGrid {
             known[index] = nil      // asked again when it comes back
         }
 
-        guard let commands = queue.makeCommandBuffer() else { return }
-        encode(copies, into: pages, commands: commands, device: device)
-        guard let drawable = layer.nextDrawable() else { return commands.commit() }
+        upload(copies, into: pages, device: device)
+        guard let commands = queue.makeCommandBuffer(), let drawable = layer.nextDrawable() else { return }
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = drawable.texture
         pass.colorAttachments[0].loadAction = .clear
@@ -378,13 +382,13 @@ final class GPUGrid {
         return false
     }
 
-    /// The squares to copy into resident pages with this frame (counted as in the texture from now on).
+    /// The squares to copy into resident pages now (in the texture once their copy completes).
     private func takeArrivals() -> [(slice: Int, slot: SquareStore.Slot, bytes: Data)] {
         var ready: [(slice: Int, slot: SquareStore.Slot, bytes: Data)] = []
         for upload in uploads {
             if let slice = resident[upload.slot.page] {
                 ready.append((slice, upload.slot, upload.bytes))
-                refreshed[upload.slot.page, default: []].insert(upload.slot.index)
+                refreshing.insert(upload.slot)   // not asked for again while its copy runs
             } else if loading[upload.slot.page] != nil {
                 loading[upload.slot.page]?.append(upload)
             }
@@ -394,16 +398,35 @@ final class GPUGrid {
         return ready
     }
 
-    private func encode(_ ready: [(slice: Int, slot: SquareStore.Slot, bytes: Data)], into texture: MTLTexture,
-                        commands: MTLCommandBuffer, device: MTLDevice) {
-        guard !ready.isEmpty,
-              let staging = device.makeBuffer(length: ready.count * SquareStore.squareBytes, options: .storageModeShared),
-              let blit = commands.makeBlitCommandEncoder() else { return }
+    private func upload(_ ready: [(slice: Int, slot: SquareStore.Slot, bytes: Data)], into texture: MTLTexture, device: MTLDevice) {
+        guard !ready.isEmpty else { return }
+        guard let staging = device.makeBuffer(length: ready.count * SquareStore.squareBytes, options: .storageModeShared),
+              let commands = uploadQueue?.makeCommandBuffer(), let blit = commands.makeBlitCommandEncoder() else {
+            for item in ready { refreshing.remove(item.slot) }   // asked for again
+            return
+        }
         for (n, item) in ready.enumerated() {
             item.bytes.withUnsafeBytes { staging.contents().advanced(by: n * SquareStore.squareBytes).copyMemory(from: $0.baseAddress!, byteCount: SquareStore.squareBytes) }
             Self.copySquare(from: staging, offset: n * SquareStore.squareBytes, cell: Int(item.slot.index), slice: item.slice, to: texture, blit: blit)
         }
         blit.endEncoding()
+        let epoch = textureEpoch, done = ready.map { (slice: $0.slice, slot: $0.slot) }
+        commands.addCompletedHandler { _ in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { [weak self] in
+                    guard let self else { return }
+                    for item in done {
+                        refreshing.remove(item.slot)
+                        // the same page still in the same slice: the square is there to draw
+                        if epoch == textureEpoch, resident[item.slot.page] == item.slice {
+                            refreshed[item.slot.page, default: []].insert(item.slot.index)
+                        }
+                    }
+                    setNeedsRender()
+                }
+            }
+        }
+        commands.commit()
     }
 
     nonisolated private static func copySquare(from buffer: MTLBuffer, offset: Int, cell: Int, slice: Int, to texture: MTLTexture,
@@ -419,7 +442,7 @@ final class GPUGrid {
     /// Brings a page into GPU memory, in a free slice or (`evicting`) the one drawn longest ago, never one drawn in the
     /// last three frames: a screen wanting more pages than there are slices shows grey, it never reloads in a loop.
     private func load(_ page: Int32, evicting: Bool) {
-        guard loading[page] == nil, resident[page] == nil, let device, let queue, let texture = pages else { return }
+        guard loading[page] == nil, resident[page] == nil, let device, let queue = uploadQueue, let texture = pages else { return }
         let free = slicePage.firstIndex { $0 == nil }
         let oldest = !evicting ? nil : slicePage.indices
             .filter { s in sliceUse[s] < frameNumber - 2 && slicePage[s].map { resident[$0] == s } == true }
@@ -443,10 +466,12 @@ final class GPUGrid {
                 Self.copySquare(from: buffer, offset: cell * SquareStore.squareBytes, cell: cell, slice: slice, to: texture, blit: blit)
             }
             blit.endEncoding()
-            commands.commit()
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated { [weak self] in self?.landed(page, slice: slice, epoch: epoch, filled: filled) }
+            commands.addCompletedHandler { _ in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { [weak self] in self?.landed(page, slice: slice, epoch: epoch, filled: filled) }
+                }
             }
+            commands.commit()
         }
     }
 
@@ -513,6 +538,7 @@ final class GPUGrid {
         d.arrayLength = sliceCount
         d.usage = .shaderRead
         d.storageMode = .private
+        d.hazardTrackingMode = .untracked   // copies and frames never touch the same cells at once (see `uploadQueue`)
         return device.makeTexture(descriptor: d)
     }
 
