@@ -248,6 +248,8 @@ final class BackupEngine {
     /// Kurzer Auftrag (iOS gibt ~30 s): neue Fotos prüfen und an die Hintergrund-Übertragung übergeben – die läuft
     /// nach dem Ende des Auftrags im System weiter, `adopt` trägt das Ergebnis später ein.
     private func handleRefresh(_ t: BGTask) {
+        // a refused session: nothing runs for that account; its wipe waits for the app's next opening (Gate 3)
+        guard !CoreBridge.refused else { return t.setTaskCompleted(success: true) }
         t.expirationHandler = { Task { @MainActor in if UIApplication.shared.applicationState != .active { BackupEngine.shared.cancel() } } }
         Task {
             // Nur einen Lauf beenden, den dieser Auftrag selbst gestartet hat – und nie, solange die App offen ist.
@@ -266,6 +268,7 @@ final class BackupEngine {
 
     private func handle(_ t: BGTask) {
         let once = TaskCompletion(t)
+        guard !CoreBridge.refused else { return once.complete(true) }   // as in `handleRefresh`
         SquareFiller.armNight()
         t.expirationHandler = { Task { @MainActor in
             CoreBridge.stopTidy()   // a running tidy-up stops at its next message (Gate 3: it ran past iOS's end)

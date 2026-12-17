@@ -352,6 +352,22 @@
           }
         }
       }
+    },
+    "Play Live Photo": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Play Live Photo"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Воспроизвести Live Photo"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

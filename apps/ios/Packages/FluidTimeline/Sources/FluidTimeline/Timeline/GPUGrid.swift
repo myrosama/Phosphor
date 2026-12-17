@@ -175,6 +175,7 @@ final class GPUGrid {
         requests.removeAll()
         asked.removeAll()
         givenUp.removeAll()
+        waiting.removeAll()
         known.removeAll()
         fades.removeAll()
     }
@@ -248,6 +249,7 @@ final class GPUGrid {
         let margin = f.viewport.height * 0.25
         dropUnanswered()
         lookupDeadline = now + Self.lookupTime
+        lookedUp = 0
         moreToLookUp = false
         waitingForPlace = false
         func add(_ placement: ZoomEngine.Placement, opacity: CGFloat) {
@@ -297,19 +299,25 @@ final class GPUGrid {
             add(shifted(fade), opacity: fade.placement.opacity * (1 - (now - fade.start) / fade.duration))
         }
         Self.emptyCells += empty
-        if moreToLookUp { needsRender = true }   // the next frame looks up more (cells waiting for a place don't count)
-        if waitingForPlace { retrySoon() }
-        for page in screenPages { load(page, evicting: true) }
-        for page in marginPages { load(page, evicting: false) }
-        if fades.isEmpty, !needsRender { driver.stop() } else if !driver.isRunning { driver.start() }
+        // requests of cells gone from the screen give their places back before the next frame is decided: after a
+        // fling, waiting cells take them at once (Gate 3: they waited 5 s)
+        var freed = false
         for index in requests.keys where !wanted.contains(index) {
             requests.removeValue(forKey: index)?.cancel()
             asked[index] = nil
             known[index] = nil      // asked again when it comes back
+            freed = true
         }
         let gone = givenUp.subtracting(wanted)
         for index in gone { known[index] = nil }   // looked up again when it comes back: filled since, maybe
         givenUp.subtract(gone)
+        waiting.formIntersection(wanted)
+        // the next frame looks up more (cells waiting for a place don't count, unless a place was just freed)
+        if moreToLookUp || (freed && waitingForPlace) { needsRender = true }
+        if waitingForPlace { retrySoon() }
+        for page in screenPages { load(page, evicting: true) }
+        for page in marginPages { load(page, evicting: false) }
+        if fades.isEmpty, !needsRender { driver.stop() } else if !driver.isRunning { driver.start() }
 
         // nothing of the years or months on screen: one empty frame clears the layer, then no frames at all
         if instances.isEmpty, cleared { return }
@@ -355,22 +363,37 @@ final class GPUGrid {
     /// frame on the phone, 2026-12-17 19:09); the rest in the next frames, the screen's first.
     private static let lookupTime: CFTimeInterval = 0.003
     private var lookupDeadline: CFTimeInterval = 0
+    private var lookedUp = 0
     private var moreToLookUp = false, waitingForPlace = false
+    /// Not in the packs when looked up, and no place free: not looked up again (nor their photos read) until one is.
+    /// Indices only: the photo is read afresh then, as the library may have changed meanwhile (Gate 3).
+    private var waiting: Set<Int> = []
     /// Asked, but nothing came (declined, unanswered for 5 s, not written): grey until they leave the screen.
     private var givenUp: Set<Int> = []
     private var retryQueued = false
 
     private func lookup(_ index: Int) -> SquareStore.Slot? {
         if let entry = known[index] { return entry }
-        guard requests.count < Self.inFlight else { waitingForPlace = true; return nil }
-        guard CACurrentMediaTime() < lookupDeadline, let delegate else { moreToLookUp = true; return nil }
+        if waiting.contains(index), requests.count >= Self.inFlight { waitingForPlace = true; return nil }
+        guard let delegate else { return nil }
+        // a few always: a slow frame (a hot phone, two levels mid-zoom) still gets on rather than redrawing for nothing
+        guard lookedUp < 8 || CACurrentMediaTime() < lookupDeadline else { moreToLookUp = true; return nil }
+        lookedUp += 1
         let item = delegate.gridItem(at: index)
         guard !item.id.isEmpty else { return nil }
         let id = item.id, version = item.pictureVersion ?? ""
+        // the packs first: a square on the phone never waits behind slow requests (Gate 3)
         if let slot = store.slot(id: id, version: version) {
             known[index] = slot
+            waiting.remove(index)
             return slot
         }
+        guard requests.count < Self.inFlight else {
+            waiting.insert(index)
+            waitingForPlace = true
+            return nil
+        }
+        waiting.remove(index)
         ask(index, id, version)
         return nil
     }
@@ -577,6 +600,7 @@ final class GPUGrid {
                         grid.requests.removeValue(forKey: index)?.cancel()
                         grid.asked[index] = nil
                         grid.givenUp.remove(index)
+                        grid.waiting.remove(index)
                     }
                     grid.setNeedsRender()
                 }

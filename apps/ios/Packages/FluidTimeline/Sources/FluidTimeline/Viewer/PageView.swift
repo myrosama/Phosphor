@@ -65,7 +65,10 @@ final class PageView: UIView {
         aspect = item.aspectRatio
         imagePixels = 0
         imageView.image = nil
-        imageView.accessibilityLabel = item.isVideo ? localized("Video") : localized("Photo")
+        imageView.accessibilityLabel = item.isVideo ? localized("Video") : item.isLivePhoto ? localized("Live Photo") : localized("Photo")
+        imageView.accessibilityCustomActions = item.isLivePhoto && !item.isVideo
+            ? [UIAccessibilityCustomAction(name: localized("Play Live Photo")) { [weak self] _ in self?.onPlayLive?(); return true }]
+            : nil
         isVideo = item.isVideo
         playButton.isHidden = !item.isVideo
         scrollView.zoomScale = 1
@@ -95,12 +98,23 @@ final class PageView: UIView {
     /// The video, or a Live Photo's motion: inside the picture, so it fills the same frame and zooms with it.
     let playerView = PlayerView()
     private var liveAnimation: UIViewPropertyAnimator?
+    private var liveGrowing = false
+    /// VoiceOver's "Play Live Photo" (a hold is out of reach for it).
+    var onPlayLive: (() -> Void)?
 
     /// A held Live Photo as Photos plays it (measured on the Simulator, 2026-12-17): the motion grows to ~107.5 % about
     /// the screen's centre in ~0.3 s, inside the photo's frame (the picture clips it), fading in over the first 0.1 s;
     /// let go, it shrinks back the same way, fading out over the last 0.1 s.
-    func showLive(_ held: Bool) {
-        liveAnimation?.stopAnimation(true)   // a new press or a release mid-way goes on from where it is
+    /// `done`: once shrunk back (not when a new press cut it short).
+    func showLive(_ held: Bool, done: (() -> Void)? = nil) {
+        // let go while it grows: Photos lets the growth finish, then shrinks (measured, a 0.6 s press)
+        if !held, liveGrowing, let growth = liveAnimation, growth.isRunning {
+            liveGrowing = false
+            growth.addCompletion { [weak self] position in if position == .end { self?.showLive(false, done: done) } }
+            return
+        }
+        liveAnimation?.stopAnimation(true)   // a new press goes on from where it is (no completion runs)
+        liveGrowing = held
         var target = CGAffineTransform.identity
         if held {
             let centre = imageView.convert(CGPoint(x: bounds.midX, y: bounds.midY), from: self)
@@ -110,6 +124,9 @@ final class PageView: UIView {
         }
         let animation = UIViewPropertyAnimator(duration: 0.32, curve: .easeInOut) { self.playerView.transform = target }
         if !held { animation.addAnimations({ self.playerView.alpha = 0 }, delayFactor: 0.7) }
+        animation.addCompletion { [weak self] position in
+            if held { self?.liveGrowing = false } else if position == .end { done?() }
+        }
         animation.startAnimation()
         liveAnimation = animation
     }
@@ -118,6 +135,7 @@ final class PageView: UIView {
     func showPlayer(_ visible: Bool, duration: TimeInterval = 0.2) {
         liveAnimation?.stopAnimation(true)
         liveAnimation = nil
+        liveGrowing = false
         playerView.transform = .identity
         UIView.animate(withDuration: duration) { self.playerView.alpha = visible ? 1 : 0 }
         playButton.isHidden = !isVideo || visible || playerView.player != nil
@@ -157,6 +175,7 @@ final class PageView: UIView {
         playerView.player = nil
         liveAnimation?.stopAnimation(true)
         liveAnimation = nil
+        liveGrowing = false
         playerView.transform = .identity
         playerView.alpha = 0
     }

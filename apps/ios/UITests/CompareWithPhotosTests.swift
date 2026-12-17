@@ -197,7 +197,6 @@ final class CompareWithPhotosTests: XCTestCase {
         if app.buttons["Library"].exists { app.buttons["Library"].tap(); sleep(1) }
     }
 
-    /// The buttons and texts on screen with their frames, for exact comparison.
     /// Live Photos, side by side with Photos (the operator, 2026-12-17: "what would the real Apple app do … for all the
     /// cases of interacting with the live photos"). Needs the synthetic Live Photo (magenta-framed still, green-framed
     /// clip) as the newest photo; the screen is recorded outside the test and read frame by frame. `LIVE-STEP` lines
@@ -292,6 +291,7 @@ final class CompareWithPhotosTests: XCTestCase {
         step("end")
     }
 
+    /// The buttons and texts on screen with their frames, for exact comparison.
     private func frames(_ app: XCUIApplication, _ title: String) {
         var out = ["FRAMES \(title):"]
         for e in app.buttons.allElementsBoundByIndex.prefix(40) where !e.frame.isEmpty && e.frame.width < 600 && !e.label.hasPrefix("Photo,") {

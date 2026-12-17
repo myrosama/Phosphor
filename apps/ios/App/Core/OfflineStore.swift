@@ -144,13 +144,14 @@ final class Connectivity {
             let constrained = p.isConstrained
             Task { @MainActor in
                 let c = Connectivity.shared
+                let cameBack = wifi && !c.onWiFi
                 c.onWiFi = wifi
                 c.constrained = constrained
                 c.pathUp = p.status == .satisfied
                 BackupEngine.shared.reconsider()
                 if !c.pathUp { c.set(offline: true) } else if c.serverOffline { c.probe() }
                 OfflineSync.shared.kick()
-                if wifi { SquareFiller.wifiReturned() }   // the cloud-only squares it skipped off Wi-Fi
+                if cameBack { SquareFiller.wifiReturned() }   // the cloud-only squares it skipped off Wi-Fi
             }
         }
         monitor.start(queue: .global(qos: .utility))

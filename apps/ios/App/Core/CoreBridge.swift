@@ -47,8 +47,8 @@ enum CoreBridge {
         // a session the core refuses is dropped, and with it whatever the core kept for it (the library index); the
         // app's own copies of that account go with the full sign-out once its screens exist (`refused`, FotosApp)
         do { try core.restore(session: s) } catch {
+            UserDefaults.standard.set(true, forKey: refusedKey)   // first: a kill between the two still wipes (Gate 3)
             save(nil); try? core.signOut()
-            UserDefaults.standard.set(true, forKey: refusedKey)
             return false
         }
         adopt(s); sessionInCore = true; warm()

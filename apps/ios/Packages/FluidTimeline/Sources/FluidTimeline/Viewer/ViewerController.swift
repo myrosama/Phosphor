@@ -112,6 +112,10 @@ public final class ViewerController: UIViewController {
         var held = false
         /// The clip's still-image time: the hint ends on it.
         var still = CMTime.zero
+        /// Shown when its first frame is in (a Live Photo's: only while it plays: a paused frame never covers the photo).
+        var showing = true
+        /// Each start and end of a Live Photo's motion: a timer of an earlier one leaves a later one alone.
+        var run = 0
         init(index: Int, id: String, isLive: Bool) { self.index = index; self.id = id; self.isLive = isLive }
     }
     /// The Live Photo whose hint played on arriving at it: never again until another photo was shown (Photos plays
@@ -176,6 +180,7 @@ public final class ViewerController: UIViewController {
         topBar.addSubview(muteButton)
         muteButton.addAction(UIAction { [weak self] _ in self?.toggleMute() }, for: .primaryActionTriggered)
         liveBadge.isUserInteractionEnabled = false
+        liveBadge.accessibilityTraits = .staticText   // a label here, not a button that does nothing
         liveBadge.configuration?.imagePadding = 4
         liveBadge.configuration?.preferredSymbolConfigurationForImage = .init(pointSize: 11, weight: .bold)
         liveBadge.configuration?.attributedTitle = AttributedString("LIVE", attributes: AttributeContainer([.font: UIFont.systemFont(ofSize: 11, weight: .bold)]))
@@ -752,6 +757,7 @@ public final class ViewerController: UIViewController {
 
     private func makePage() -> PageView {
         let page = PageView()
+        page.onPlayLive = { [weak self] in self?.playLive(hint: false) }
         page.playButton.addAction(UIAction { [weak self] _ in self?.togglePlayback() }, for: .primaryActionTriggered)
         // A pinch that starts by closing the fingers belongs to dismissal, not to zoom.
         page.scrollView.pinchGestureRecognizer?.require(toFail: dismissPinch)
@@ -913,10 +919,12 @@ extension ViewerController {
 
     /// The player's first frame is there: it fades in over the picture (never a flash of black).
     private func observeReady(_ page: PageView, _ playback: VideoPlayback) {
-        playback.ready = page.playerView.playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak page] layer, _ in
+        playback.ready = page.playerView.playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self, weak page] layer, _ in
             guard layer.isReadyForDisplay else { return }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
+                    // not one detached or ended meanwhile (Gate 3: a paused frame stayed over the photo)
+                    guard let self, self.video === playback, playback.showing else { return }
                     if playback.held { page?.showLive(true) } else { page?.showPlayer(true, duration: playback.isLive ? 0.1 : 0.2) }
                 }
             }
@@ -959,6 +967,8 @@ extension ViewerController {
         let index = currentIndex, item = library.item(at: index)
         guard item.isLivePhoto else { return }
         if hint { hintedID = item.id }
+        // Photos plays no hint with Reduce Motion on (measured) or Auto-Play Video Previews off; a hold still plays
+        if hint, UIAccessibility.isReduceMotionEnabled || !UIAccessibility.isVideoAutoplayEnabled { return }
         if let video, video.isLive, video.id == item.id, let player = video.player, let page = pages[index] {
             // the clip is here already: play it again
             video.held = !hint
@@ -971,13 +981,19 @@ extension ViewerController {
         video = playback
         playback.task = Task { [weak self, library] in
             guard let motion = await library.livePhotoMotion(at: index) else { return }
-            let asset = motion.asset
-            let marked = await LiveStill.time(of: asset)
-            let duration = try? await asset.load(.duration)
+            // the still's moment for a hint only (a hold starts at once); no mark (a streamed cloud clip): the middle,
+            // where the camera puts the still
+            var still: CMTime?
+            if !playback.held {
+                let asset = motion.asset
+                still = await LiveStill.time(of: asset)
+                if still == nil, let duration = try? await asset.load(.duration) {
+                    still = CMTimeMultiplyByRatio(duration, multiplier: 1, divisor: 2)
+                }
+            }
             guard let self, video === playback, state == .open, currentID == playback.id,
                   let page = pages[currentIndex] else { return }
-            // no mark (a streamed cloud clip): the middle, where the camera puts the still
-            playback.still = marked ?? duration.map { CMTimeMultiplyByRatio($0, multiplier: 1, divisor: 2) } ?? .zero
+            playback.still = still ?? .zero
             let player = AVPlayer(playerItem: motion)
             playback.player = player
             // the motion fills its photo's frame, as in Photos (a 16:9 photo's clip is 4:3). Not animated: a change of
@@ -1001,6 +1017,9 @@ extension ViewerController {
     /// still's own frame, ending on it, so the motion settles into the photo with no jump (Photos, measured).
     private func startLive(_ playback: VideoPlayback, _ player: AVPlayer, _ page: PageView) {
         if let t = playback.timeObserver { player.removeTimeObserver(t); playback.timeObserver = nil }
+        playback.run += 1
+        playback.showing = true
+        let run = playback.run
         player.isMuted = !playback.held
         if playback.held {
             library.videoPlaybackChanged(true)
@@ -1022,29 +1041,33 @@ extension ViewerController {
         // a clip that stalls (a slow cloud read) never holds the photo hidden
         Task { [weak self] in
             try? await Task.sleep(for: .seconds(1.5))
-            guard let self, video === playback, !playback.held else { return }
+            guard let self, video === playback, playback.run == run else { return }
             endLive(playback)
         }
     }
 
     private func endLive(_ playback: VideoPlayback) {
         guard video === playback else { return }
+        // let go before the clip came: nothing plays after the finger has lifted (Gate 3)
+        guard playback.player != nil else { return detachVideo() }
         if let t = playback.timeObserver { playback.player?.removeTimeObserver(t); playback.timeObserver = nil }
+        playback.run += 1
+        playback.showing = false
         let page = pages[playback.index]
         if playback.held {
             playback.held = false
-            page?.showLive(false)
-            // the motion goes on while it shrinks back, then stops (unless held again meanwhile)
-            Task { [weak self] in
-                try? await Task.sleep(for: .milliseconds(300))
-                guard let self, video === playback, !playback.held else { return }
+            let run = playback.run
+            // the motion goes on while it shrinks back, then stops; the sound's session is given back after it stops
+            // (Gate 3: given back while it still played)
+            page?.showLive(false) { [weak self] in
+                guard let self, video === playback, playback.run == run else { return }
                 playback.player?.pause()
+                library.videoPlaybackChanged(false)
             }
         } else {
             playback.player?.pause()
             page?.showPlayer(false, duration: 0.1)
         }
-        library.videoPlaybackChanged(false)
     }
 
     @objc private func handleLivePress(_ gesture: UILongPressGestureRecognizer) {
