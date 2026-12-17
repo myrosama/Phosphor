@@ -108,8 +108,15 @@ public final class ViewerController: UIViewController {
         var timeObserver: Any?
         var endObserver: (any NSObjectProtocol)?
         var atEnd = false
+        /// A Live Photo held (from the start, with sound, larger) rather than its hint on arrival.
+        var held = false
+        /// The clip's still-image time: the hint ends on it.
+        var still = CMTime.zero
         init(index: Int, id: String, isLive: Bool) { self.index = index; self.id = id; self.isLive = isLive }
     }
+    /// The Live Photo whose hint played on arriving at it: never again until another photo was shown (Photos plays
+    /// nothing on a bounce at the end of the library).
+    private var hintedID: String?
     /// Sound on or off for every video this visit, as in Photos.
     private var muted = false
 
@@ -360,6 +367,7 @@ public final class ViewerController: UIViewController {
         filmstrip.setPosition(CGFloat(currentIndex))
 
         state = .opening
+        hintedID = nil   // opened: its hint plays
         transitionStart = start
         transitionStartAlpha = 0
         heroRect = SpringRect(start)
@@ -764,6 +772,7 @@ public final class ViewerController: UIViewController {
 
     private func setCurrent(_ index: Int) {
         guard index != currentIndex else { return }
+        hintedID = nil   // another photo: coming back is an arrival again (a bounce at the end is not)
         detachVideo()
         pages[currentIndex]?.scrollView.setZoomScale(1, animated: false)
         currentIndex = index
@@ -855,7 +864,10 @@ extension ViewerController {
         settled()
         guard state == .open, library.count > 0 else { return }
         let item = library.item(at: currentIndex)
-        if item.isLivePhoto, !item.isVideo { return playLive(hint: true) }
+        if item.isLivePhoto, !item.isVideo {
+            if hintedID != item.id { playLive(hint: true) }
+            return
+        }
         guard item.isVideo else { return }
         // back from a drag that did not close: the same player goes on (paused stays paused)
         if let video, video.id == currentID, let player = video.player, pages[currentIndex]?.playerView.player === player {
@@ -873,7 +885,10 @@ extension ViewerController {
             let player = AVPlayer(playerItem: playerItem)
             player.isMuted = muted
             playback.player = player
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)   // from a Live Photo's fill on a reused page: no animated change
             page.playerView.playerLayer.videoGravity = .resizeAspect
+            CATransaction.commit()
             page.playerView.player = player
             observeReady(page, playback)
             playback.timeObserver = player.addPeriodicTimeObserver(forInterval: CMTime(value: 1, timescale: 30), queue: .main) { [weak self] t in
@@ -898,10 +913,13 @@ extension ViewerController {
 
     /// The player's first frame is there: it fades in over the picture (never a flash of black).
     private func observeReady(_ page: PageView, _ playback: VideoPlayback) {
-        let fade = playback.isLive ? 0.12 : 0.2
         playback.ready = page.playerView.playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak page] layer, _ in
             guard layer.isReadyForDisplay else { return }
-            DispatchQueue.main.async { MainActor.assumeIsolated { page?.showPlayer(true, duration: fade) } }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    if playback.held { page?.showLive(true) } else { page?.showPlayer(true, duration: playback.isLive ? 0.1 : 0.2) }
+                }
+            }
         }
     }
 
@@ -940,28 +958,34 @@ extension ViewerController {
         guard state == .open, library.count > 0 else { return }
         let index = currentIndex, item = library.item(at: index)
         guard item.isLivePhoto else { return }
+        if hint { hintedID = item.id }
         if let video, video.isLive, video.id == item.id, let player = video.player, let page = pages[index] {
             // the clip is here already: play it again
-            player.isMuted = hint
-            player.seek(to: .zero)
-            player.play()
-            page.showPlayer(true, duration: 0.12)
-            scheduleLiveEnd(video, hint: hint)
+            video.held = !hint
+            startLive(video, player, page)
             return
         }
         detachVideo()
         let playback = VideoPlayback(index: index, id: item.id, isLive: true)
+        playback.held = !hint
         video = playback
         playback.task = Task { [weak self, library] in
-            let motion = await library.livePhotoMotion(at: index)
-            guard let self, let motion, video === playback, state == .open, currentID == playback.id,
+            guard let motion = await library.livePhotoMotion(at: index) else { return }
+            let asset = motion.asset
+            let marked = await LiveStill.time(of: asset)
+            let duration = try? await asset.load(.duration)
+            guard let self, video === playback, state == .open, currentID == playback.id,
                   let page = pages[currentIndex] else { return }
+            // no mark (a streamed cloud clip): the middle, where the camera puts the still
+            playback.still = marked ?? duration.map { CMTimeMultiplyByRatio($0, multiplier: 1, divisor: 2) } ?? .zero
             let player = AVPlayer(playerItem: motion)
-            player.isMuted = hint
             playback.player = player
-            // the motion fills its photo's frame, as in Photos: a 16:9 photo's motion is recorded 4:3, and fitted it left
-            // the photo showing above and below (the operator, 2026-12-17)
+            // the motion fills its photo's frame, as in Photos (a 16:9 photo's clip is 4:3). Not animated: a change of
+            // gravity animates, and the clip grew from fitted to filled (the operator's "zoom out and in", 2026-12-17)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
             page.playerView.playerLayer.videoGravity = .resizeAspectFill
+            CATransaction.commit()
             page.playerView.clipsToBounds = true
             page.playerView.player = player
             observeReady(page, playback)
@@ -969,26 +993,57 @@ extension ViewerController {
                                                                           object: motion, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.endLive(playback) }
             }
-            if !hint { library.videoPlaybackChanged(true) }
-            player.play()
-            scheduleLiveEnd(playback, hint: hint)
+            startLive(playback, player, page)
         }
     }
 
-    /// The hint stops after a moment (Photos' "vitality" is a breath, not the whole clip).
-    private func scheduleLiveEnd(_ playback: VideoPlayback, hint: Bool) {
-        guard hint else { return }
+    /// Held: from the clip's start, with sound, larger (`PageView.showLive`). The hint: muted, the 0.45 s before the
+    /// still's own frame, ending on it, so the motion settles into the photo with no jump (Photos, measured).
+    private func startLive(_ playback: VideoPlayback, _ player: AVPlayer, _ page: PageView) {
+        if let t = playback.timeObserver { player.removeTimeObserver(t); playback.timeObserver = nil }
+        player.isMuted = !playback.held
+        if playback.held {
+            library.videoPlaybackChanged(true)
+            player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
+            player.play()
+            if page.playerView.playerLayer.isReadyForDisplay { page.showLive(true) }   // else when its first frame is in
+            return
+        }
+        let still = playback.still
+        player.seek(to: CMTimeMaximum(.zero, CMTimeSubtract(still, CMTime(value: 45, timescale: 100))),
+                     toleranceBefore: .zero, toleranceAfter: .zero)
+        if still > .zero {
+            playback.timeObserver = player.addBoundaryTimeObserver(forTimes: [NSValue(time: still)], queue: .main) { [weak self] in
+                MainActor.assumeIsolated { self?.endLive(playback) }
+            }
+        }
+        player.play()
+        if page.playerView.playerLayer.isReadyForDisplay { page.showPlayer(true, duration: 0.1) }
+        // a clip that stalls (a slow cloud read) never holds the photo hidden
         Task { [weak self] in
-            try? await Task.sleep(for: .seconds(1.4))
-            guard let self, video === playback, playback.player?.isMuted == true else { return }
+            try? await Task.sleep(for: .seconds(1.5))
+            guard let self, video === playback, !playback.held else { return }
             endLive(playback)
         }
     }
 
     private func endLive(_ playback: VideoPlayback) {
         guard video === playback else { return }
-        playback.player?.pause()
-        pages[playback.index]?.showPlayer(false, duration: 0.3)
+        if let t = playback.timeObserver { playback.player?.removeTimeObserver(t); playback.timeObserver = nil }
+        let page = pages[playback.index]
+        if playback.held {
+            playback.held = false
+            page?.showLive(false)
+            // the motion goes on while it shrinks back, then stops (unless held again meanwhile)
+            Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(300))
+                guard let self, video === playback, !playback.held else { return }
+                playback.player?.pause()
+            }
+        } else {
+            playback.player?.pause()
+            page?.showPlayer(false, duration: 0.1)
+        }
         library.videoPlaybackChanged(false)
     }
 
@@ -998,7 +1053,7 @@ extension ViewerController {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             playLive(hint: false)
         case .ended, .cancelled, .failed:
-            if let video, video.isLive { endLive(video) }
+            if let video, video.isLive, video.held { endLive(video) }
         default: break
         }
     }
@@ -1043,7 +1098,13 @@ extension ViewerController: UIScrollViewDelegate {
         let stride = view.bounds.width + Self.pageGap
         let position = scrollView.contentOffset.x / stride
         filmstrip.setPosition(position)
+        let before = currentIndex
         setCurrent(MotionMath.clamp(Int(position.rounded()), 0...(library.count - 1)))
+        // the finger has let go onto a Live Photo: its hint plays as it slides in, as in Photos
+        if currentIndex != before, scrollView.isDecelerating {
+            let item = library.item(at: currentIndex)
+            if item.isLivePhoto, !item.isVideo, hintedID != item.id { playLive(hint: true) }
+        }
     }
 
     public func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {

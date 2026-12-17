@@ -198,6 +198,100 @@ final class CompareWithPhotosTests: XCTestCase {
     }
 
     /// The buttons and texts on screen with their frames, for exact comparison.
+    /// Live Photos, side by side with Photos (the operator, 2026-12-17: "what would the real Apple app do … for all the
+    /// cases of interacting with the live photos"). Needs the synthetic Live Photo (magenta-framed still, green-framed
+    /// clip) as the newest photo; the screen is recorded outside the test and read frame by frame. `LIVE-STEP` lines
+    /// give each step's wall-clock time.
+    func testPhotosLive() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        liveWalk(XCUIApplication(bundleIdentifier: "com.apple.mobileslideshow"), prefix: "apple")
+    }
+
+    func testOurLive() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(en)"]
+        liveWalk(app, prefix: "ours")
+    }
+
+    /// Photos with its buttons showing: does a hold hide them, and what the LIVE PHOTO button offers.
+    func testPhotosLiveMenu() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        let app = XCUIApplication(bundleIdentifier: "com.apple.mobileslideshow")
+        func step(_ name: String) { print(String(format: "LIVE-STEP %.3f %@", Date().timeIntervalSince1970, name)) }
+        app.launch()
+        sleep(4)
+        if app.buttons["Library"].exists { app.buttons["Library"].tap(); sleep(2) }
+        let tiles = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'Photo,'"))
+        XCTAssert(tiles.firstMatch.waitForExistence(timeout: 20))
+        let bottom = app.frame.height * 0.84
+        guard let newest = tiles.allElementsBoundByIndex.map({ $0.frame }).filter({ !$0.isEmpty && $0.minY < bottom })
+            .max(by: { ($0.minY, $0.minX) < ($1.minY, $1.minX) }) else { return XCTFail("no tile") }
+        let middle = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: newest.midX, dy: (newest.minY + min(newest.maxY, bottom)) / 2)).tap()
+        sleep(2)
+        for _ in 0..<3 { app.swipeLeft(); sleep(1) }
+        let live = app.buttons["LIVE PHOTO"]
+        if !live.isHittable { middle.tap(); sleep(2) }   // the buttons back (a run before may have hidden them)
+        step("buttons \(live.isHittable ? "showing" : "hidden")")
+        frames(app, "apple live buttons")
+        step("hold 2.5 s"); middle.press(forDuration: 2.5)
+        step("released"); sleep(2)
+        if live.isHittable {
+            step("live button"); live.tap(); sleep(2)
+            frames(app, "apple live menu")
+            shot(app, "apple-live-menu")
+            for e in app.descendants(matching: .any).allElementsBoundByIndex.prefix(200) where !e.label.isEmpty && e.frame.minY > 100 && e.frame.minY < 500 {
+                print("MENU \(e.elementType.rawValue) '\(e.label)' \(Int(e.frame.minX)),\(Int(e.frame.minY))")
+            }
+        }
+        step("end")
+    }
+
+    private func liveWalk(_ app: XCUIApplication, prefix: String) {
+        func step(_ name: String) { print(String(format: "LIVE-STEP %.3f %@", Date().timeIntervalSince1970, name)) }
+        app.launch()
+        sleep(5)
+        for name in ["Continue", "Not Now", "OK"] where app.buttons[name].exists { app.buttons[name].tap(); sleep(1) }
+        if app.buttons["Library"].exists { app.buttons["Library"].tap(); sleep(2) }
+        let tiles = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'Photo,'"))
+        XCTAssert(tiles.firstMatch.waitForExistence(timeout: 20))
+        let bottom = app.frame.height * 0.84
+        guard let newest = tiles.allElementsBoundByIndex.map { $0.frame }.filter({ !$0.isEmpty && $0.minY < bottom })
+            .max(by: { ($0.minY, $0.minX) < ($1.minY, $1.minX) }) else { return XCTFail("no tile") }
+        let middle = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        step("open")
+        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: newest.midX, dy: (newest.minY + min(newest.maxY, bottom)) / 2)).tap()
+        sleep(2)
+        for _ in 0..<3 { app.swipeLeft(); sleep(1) }   // on to the newest (its row may be under the tab bar)
+        step("on the newest")
+        sleep(3)
+        frames(app, "\(prefix) live viewer")
+        shot(app, "\(prefix)-live-1-viewer")
+        step("swipe away"); app.swipeRight(); sleep(2)
+        step("swipe back"); app.swipeLeft(); sleep(3)
+        step("hold 2.5 s"); middle.press(forDuration: 2.5)
+        step("released"); sleep(2)
+        step("hold 0.6 s"); middle.press(forDuration: 0.6)
+        step("released"); sleep(3)
+        step("pinch in"); app.pinch(withScale: 3, velocity: 3); sleep(2)
+        step("hold zoomed 2 s"); middle.press(forDuration: 2)
+        step("released"); sleep(2)
+        step("pinch out"); app.pinch(withScale: 0.3, velocity: -3); sleep(2)
+        step("swipe away"); app.swipeRight(); sleep(2)
+        step("swipe back + pinch in"); app.swipeLeft(); app.pinch(withScale: 2.5, velocity: 3); sleep(3)
+        step("pinch out"); app.pinch(withScale: 0.3, velocity: -3); sleep(2)
+        let live = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] 'live'")).firstMatch
+        if live.exists, live.isHittable {
+            step("live button"); live.tap(); sleep(2)
+            frames(app, "\(prefix) live menu")
+            shot(app, "\(prefix)-live-2-menu")
+        } else {
+            print("LIVE-STEP no hittable live button")
+        }
+        step("end")
+    }
+
     private func frames(_ app: XCUIApplication, _ title: String) {
         var out = ["FRAMES \(title):"]
         for e in app.buttons.allElementsBoundByIndex.prefix(40) where !e.frame.isEmpty && e.frame.width < 600 && !e.label.hasPrefix("Photo,") {

@@ -94,9 +94,31 @@ final class PageView: UIView {
 
     /// The video, or a Live Photo's motion: inside the picture, so it fills the same frame and zooms with it.
     let playerView = PlayerView()
+    private var liveAnimation: UIViewPropertyAnimator?
+
+    /// A held Live Photo as Photos plays it (measured on the Simulator, 2026-12-17): the motion grows to ~107.5 % about
+    /// the screen's centre in ~0.3 s, inside the photo's frame (the picture clips it), fading in over the first 0.1 s;
+    /// let go, it shrinks back the same way, fading out over the last 0.1 s.
+    func showLive(_ held: Bool) {
+        liveAnimation?.stopAnimation(true)   // a new press or a release mid-way goes on from where it is
+        var target = CGAffineTransform.identity
+        if held {
+            let centre = imageView.convert(CGPoint(x: bounds.midX, y: bounds.midY), from: self)
+            let d = CGPoint(x: centre.x - playerView.center.x, y: centre.y - playerView.center.y)
+            target = CGAffineTransform(translationX: d.x, y: d.y).scaledBy(x: 1.075, y: 1.075).translatedBy(x: -d.x, y: -d.y)
+            UIView.animate(withDuration: 0.1, delay: 0, options: .beginFromCurrentState) { self.playerView.alpha = 1 }
+        }
+        let animation = UIViewPropertyAnimator(duration: 0.32, curve: .easeInOut) { self.playerView.transform = target }
+        if !held { animation.addAnimations({ self.playerView.alpha = 0 }, delayFactor: 0.7) }
+        animation.startAnimation()
+        liveAnimation = animation
+    }
 
     /// Shows the player's first frame over the picture once it is ready (no flash of black).
     func showPlayer(_ visible: Bool, duration: TimeInterval = 0.2) {
+        liveAnimation?.stopAnimation(true)
+        liveAnimation = nil
+        playerView.transform = .identity
         UIView.animate(withDuration: duration) { self.playerView.alpha = visible ? 1 : 0 }
         playButton.isHidden = !isVideo || visible || playerView.player != nil
     }
@@ -133,6 +155,9 @@ final class PageView: UIView {
         itemID = nil
         imageView.image = nil
         playerView.player = nil
+        liveAnimation?.stopAnimation(true)
+        liveAnimation = nil
+        playerView.transform = .identity
         playerView.alpha = 0
     }
 
@@ -198,6 +223,7 @@ final class PageView: UIView {
             scrollView.maximumZoomScale = 1
             scrollView.zoomScale = 1
             imageView.frame = CGRect(origin: .zero, size: fit)
+            playerView.transform = .identity   // a frame under a transform is undefined
             playerView.frame = imageView.bounds
             scrollView.contentSize = fit
             scrollView.maximumZoomScale = max(4, fillScale * 1.6)
