@@ -105,12 +105,29 @@ private final class HitchMeter: NSObject {
     private var longest: CFTimeInterval = 0
     private var frames = 0
     private var what = ""
+    /// The main thread's longest busy stretch (from waking to going back to sleep): a long one means the lag is work on
+    /// the main thread, a short one while frames still come late means it is the GPU's drawing (the log's "Haupt").
+    private var busy: CFRunLoopObserver?
+    private var wokeAt: CFTimeInterval = 0
+    private var busiest: CFTimeInterval = 0
 
     func begin(_ w: String) {
         what = w
         guard link == nil else { return }
-        hitch = 0; longest = 0; frames = 0; last = 0
+        hitch = 0; longest = 0; frames = 0; last = 0; busiest = 0; wokeAt = 0
         started = CACurrentMediaTime()
+        let observer = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.afterWaiting.rawValue | CFRunLoopActivity.beforeWaiting.rawValue,
+                                                          true, 0) { [weak self] _, activity in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let now = CACurrentMediaTime()
+                if activity == .afterWaiting { self.wokeAt = now }
+                else if self.wokeAt > 0 { self.busiest = max(self.busiest, now - self.wokeAt); self.wokeAt = 0 }
+            }
+        }
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+        busy = observer
+        wokeAt = started   // begun mid-turn (a tap's handler): this turn's work counts too
         let l = CADisplayLink(target: self, selector: #selector(tick(_:)))
         l.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
         l.add(to: .main, forMode: .common)
@@ -129,11 +146,12 @@ private final class HitchMeter: NSObject {
     func end() -> String? {
         guard let l = link else { return nil }
         l.invalidate(); link = nil
+        if let busy { CFRunLoopRemoveObserver(CFRunLoopGetMain(), busy, .commonModes); self.busy = nil }
         let dur = CACurrentMediaTime() - started
         guard dur > 0.3, frames > 10 else { return nil }
         let rate = hitch * 1000 / dur
         // unter 5 ms/s merkt man nichts (Apple: „gut“) – dann nur kurz
-        return String(format: "%@ %.1f s · Ruckler %.0f ms/s · längstes Bild %.0f ms%@", what, dur, rate, longest * 1000,
-                      rate >= 10 ? " · RUCKELT" : "")
+        return String(format: "%@ %.1f s · Ruckler %.0f ms/s · längstes Bild %.0f ms · Haupt max %.0f ms%@", what, dur, rate,
+                      longest * 1000, busiest * 1000, rate >= 10 ? " · RUCKELT" : "")
     }
 }
