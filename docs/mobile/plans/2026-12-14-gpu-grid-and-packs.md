@@ -454,3 +454,23 @@ tiles.
   drawable tied to the tiles' commit (26 ms).
 - **Fixed in `e36334ee`:** the GPU base presents on its own (`commandBuffer.present`) while any tile level is on
   screen. It stays in the Core Animation commit (with the month labels) when only the years and months are.
+
+**The operator's recording 13:51 and the phone's log, 13:43–13:51 (the phone mostly hot: "tooWarm"):**
+- **Hot phone:** months stuttered 255–296 ms/s with drawable waits of 50–60 ms. Not hot (13:48): months 1–5 ms/s,
+  5 columns mostly 0.
+- **`e36334ee` reverted (`62c44092`):** a zoom from 5 columns waited 1,004 ms for a drawable right where the GPU base
+  switched presenting modes.
+- **Found:**
+  - a 3.8 s freeze while scrolling 5 columns, with the GPU base idle;
+  - a phone photo that took 22.5 s to open;
+  - up to 170,000 grey cell-frames at the year level (cloud squares not filled off Wi-Fi).
+- **The operator, the recording:**
+  1. **Launch:** about 1–1.5 s of a white screen, then "Library 0 Items" with a spinner, then the grid (the year level
+     with grey lower months for ~1 s). The log has a 0.95 s main-thread freeze at launch. Photos shows its grid at
+     once.
+  2. **Zoom at the newest end:** frames with the lower half of the screen white mid-pinch (the newest rows leave the
+     bottom).
+  3. **The bar's Years · Months · All:** a crossfade between the card pages and the grid (both half-transparent).
+     Photos zooms between them (the photos move into their cards).
+- **Next, in that order:** the launch (profile it on the phone), the zoom's newest end, the bar's transitions as
+  zooms.
