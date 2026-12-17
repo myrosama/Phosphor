@@ -11,12 +11,15 @@ import UIKit
 @MainActor
 enum SquareFiller {
     private static var task: Task<Void, Never>?
+    /// Kicked while a run went on (Wi-Fi came back): one more run when it ends, for the cloud-only squares it skipped.
+    private static var again = false
     /// Read by the repack off the main thread. `halt` stops the run going; `expired` (iOS's deadline for the night
     /// task) also keeps the rest of the night's chain from starting, until the next night task arms it again.
     nonisolated private static let halt = Atomic<Bool>(false)
     nonisolated private static let expired = Atomic<Bool>(false)
 
     static func kick(night: Bool = false) {
+        if task != nil, !night { again = true }
         guard task == nil, !OfflineSync.deviceStrained, !(night && expired.load(ordering: .relaxed)) else { return }
         halt.store(false, ordering: .relaxed)
         task = Task {
@@ -30,6 +33,7 @@ enum SquareFiller {
             })
             if n > 0 { PerfLog.mark(String(format: "packs: %d squares filled in %.0f s", n, Date().timeIntervalSince(start))) }
             task = nil
+            if again, !night { again = false; kick() }
         }
     }
 

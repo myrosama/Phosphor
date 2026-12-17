@@ -4,8 +4,8 @@ import Testing
 @testable import FluidTimeline
 
 @MainActor @Suite final class SquareFillTests {
-    private var made: [URL] = []
-    deinit { MainActor.assumeIsolated { made.forEach { try? FileManager.default.removeItem(at: $0) } } }
+    nonisolated(unsafe) private var made: [URL] = []   // read in deinit, which may run off the main thread
+    deinit { made.forEach { try? FileManager.default.removeItem(at: $0) } }
 
     private func store() -> SquareStore {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("fill-\(UUID().uuidString)")

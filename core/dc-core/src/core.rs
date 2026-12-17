@@ -257,9 +257,12 @@ impl Core {
         // the cache folder is read off the caller's thread: the app opens the core on its main thread
         {
             let media = media.clone();
-            let _ = std::thread::Builder::new()
+            if let Err(e) = std::thread::Builder::new()
                 .name("dc-core-cache".to_owned())
-                .spawn(move || media.measure());
+                .spawn(move || media.measure())
+            {
+                log::warn!("the media cache is not measured: {e}");
+            }
         }
         log::info!("core {} started", crate::version());
         let insights = Arc::new(crate::insights::Insights::open(config.data_dir.clone()));

@@ -49,7 +49,7 @@ struct RootView: View {
             // the phone's photos from the saved list beside the cached cloud ones, before any network: they came only
             // after the server's `me` and a reload, seconds later on mobile data (the operator's recording 2026-12-17)
             LocalPending.shared.timeline = timeline
-            LocalPending.shared.refresh()
+            LocalPending.shared.refresh(scan: false)
             var reloaded = false
             if let me = try? await ImmichClient.shared.me() {
                 app.userID = me.id; app.userName = me.name; reloaded = await timeline.setUser(me.id)

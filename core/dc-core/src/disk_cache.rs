@@ -44,7 +44,7 @@ impl DiskCache {
 
     /// Opens without reading the folder; `measure` (off the caller's thread) does that. The app opens the core on its
     /// main thread, where reading a large cache froze the launch up to a second (phone, 2026-12-17). Until measured,
-    /// nothing is evicted.
+    /// the cache counts only its new writes, so it evicts after one capacity of them (and eviction recounts from disk).
     pub(crate) fn open_unmeasured(dir: PathBuf, capacity: u64) -> Result<Self, CoreError> {
         std::fs::create_dir_all(&dir)
             .map_err(|e| CoreError::Internal(format!("cannot create the media cache: {e}")))?;

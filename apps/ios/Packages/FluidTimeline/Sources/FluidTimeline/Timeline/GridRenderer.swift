@@ -8,8 +8,9 @@ protocol GridRendererDelegate: AnyObject {
     func rendererImage(for id: String, tier: Int) -> (image: CGImage, isExact: Bool)?
     func rendererLoad(at index: Int, id: String, tier: Int, handler: @escaping @MainActor (CGImage) -> Void) -> any MediaRequest
     func rendererIsSelected(at index: Int) -> Bool
-    /// The photo's square from the phone's packs: a tile shows it while its sharp picture loads.
-    func rendererSquare(for item: MediaItem) -> CGImage?
+    /// The photo's square from the phone's packs: a tile shows it while its sharp picture loads. From memory at once,
+    /// else nil now and `handler` later (read off the main thread).
+    func rendererSquare(for item: MediaItem, handler: @escaping @MainActor (CGImage) -> Void) -> CGImage?
 }
 
 /// Draws one zoom level.
@@ -146,7 +147,16 @@ final class GridRenderer {
         tile.setSelected(delegate.rendererIsSelected(at: index), size: tile.layer.bounds.size, scale: displayScale)
         tile.setHeart(!level.isOverview && item.isFavorite, size: tile.layer.bounds.size, scale: displayScale)
         let existing = delegate.rendererImage(for: item.id, tier: tier)
-        tile.setImage(existing?.image ?? delegate.rendererSquare(for: item))
+        // a stand-in smaller than a square (a blur) gives way to the photo's square
+        let good = existing.flatMap { $0.isExact || min($0.image.width, $0.image.height) >= SquareStore.side ? $0.image : nil }
+        tile.setImage(good ?? delegate.rendererSquare(for: item) { [weak tile] square in
+            // only while the tile still shows this photo with no picture: a sharp one that came first stays
+            guard let tile, tile.index == index, tile.image == nil else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            tile.setImage(square)
+            CATransaction.commit()
+        } ?? existing?.image)
         if existing?.isExact != true {
             tile.request = delegate.rendererLoad(at: index, id: item.id, tier: tier) { [weak tile] image in
                 guard let tile, tile.index == index else { return }

@@ -59,6 +59,12 @@ final class GPUGrid {
     private var slicePage: [Int32?] = Array(repeating: nil, count: slices)
     private var sliceUse = Array(repeating: 0, count: slices)
     private var loading: [Int32: [(slot: SquareStore.Slot, bytes: Data)]] = [:]
+    /// The texture is untracked (`uploadQueue`), so a slice is reused only when no square copy into it is running and
+    /// every frame that drew it has finished on the GPU (Gate 3: an overlap would put one photo's square in another's cell).
+    private var copying: [Int: Int] = [:]
+    private var finishedFrame = 0
+    /// When each square was asked for: one never answered (offline, failed) gives its place back after a while.
+    private var asked: [Int: CFTimeInterval] = [:]
     private var uploads: [(slot: SquareStore.Slot, bytes: Data)] = []
     private var frameNumber = 0
 
@@ -167,6 +173,8 @@ final class GPUGrid {
         generation += 1
         for request in requests.values { request.cancel() }
         requests.removeAll()
+        asked.removeAll()
+        unasked.removeAll()
         known.removeAll()
         fades.removeAll()
     }
@@ -228,6 +236,7 @@ final class GPUGrid {
         lastRendered = CACurrentMediaTime()
 
         let copies = takeArrivals()
+        upload(copies, into: pages, device: device)   // before any load below can hand a slice to another page
         let now = CACurrentMediaTime()
         fades.removeAll { now - $0.start >= $0.duration }
         var instances: [Instance] = []
@@ -238,7 +247,6 @@ final class GPUGrid {
         var empty = 0
         let margin = f.viewport.height * 0.25
         // a first visit to the year level asks for ~2,400 squares: a few hundred looked up a frame, the screen's first
-        var budget = Self.lookupsPerFrame, deferred = false
         func add(_ placement: ZoomEngine.Placement, opacity: CGFloat) {
             // the years and months only: at 5, 3 and 1 columns the tiles show the squares themselves, and a GPU frame
             // beside theirs made each frame wait for a drawable on a warm phone (17 ms, the log 2026-12-17 13:22)
@@ -251,7 +259,7 @@ final class GPUGrid {
                 wanted.insert(cell.index)
                 var slice = UInt32(0xFFFF), uv = SIMD2<Float>(0, 0)
                 let onScreen = pass == 0
-                if let slot = lookup(cell.index, budget: &budget, deferred: &deferred) {
+                if let slot = lookup(cell.index) {
                     if let s = resident[slot.page] {
                         if onScreen { sliceUse[s] = frameNumber }   // margin pages never hold a slice the screen needs
                         if inTexture(slot) {
@@ -286,19 +294,17 @@ final class GPUGrid {
             add(shifted(fade), opacity: fade.placement.opacity * (1 - (now - fade.start) / fade.duration))
         }
         Self.emptyCells += empty
-        if deferred { needsRender = true }   // the rest are looked up in the next frames
         for page in screenPages { load(page, evicting: true) }
         for page in marginPages { load(page, evicting: false) }
         if fades.isEmpty, !needsRender { driver.stop() } else if !driver.isRunning { driver.start() }
         for index in requests.keys where !wanted.contains(index) {
             requests.removeValue(forKey: index)?.cancel()
+            asked[index] = nil
             known[index] = nil      // asked again when it comes back
         }
 
-        upload(copies, into: pages, device: device)
         // nothing of the years or months on screen: one empty frame clears the layer, then no frames at all
         if instances.isEmpty, cleared { return }
-        cleared = instances.isEmpty
         let asked = CACurrentMediaTime()
         guard let commands = queue.makeCommandBuffer(), let drawable = layer.nextDrawable() else { return }
         Self.drawableWait.add(CACurrentMediaTime() - asked)
@@ -319,24 +325,31 @@ final class GPUGrid {
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: instances.count)
         }
         encoder.endEncoding()
+        let drawn = frameNumber
+        commands.addCompletedHandler { _ in
+            DispatchQueue.main.async { MainActor.assumeIsolated { [weak self] in self?.frameFinished(drawn) } }
+        }
         commands.commit()
         let committed = CACurrentMediaTime()
         commands.waitUntilScheduled()
         Self.scheduleWait.add(CACurrentMediaTime() - committed)
         drawable.present()
+        cleared = instances.isEmpty   // only once that frame is really on its way (a drawable may not come)
     }
 
     // MARK: Squares
 
-    /// Squares looked up a frame, and asked of the library at once: thousands of replies in a few seconds held the
-    /// main thread on the phone (151 ms/s of stutter on a first visit to the year level, 2026-12-17).
-    private static let lookupsPerFrame = 400
+    /// Squares asked of the library at once: thousands of replies in a few seconds held the main thread on the phone
+    /// (151 ms/s of stutter on a first visit to the year level, 2026-12-17). Cells beyond it wait in `unasked`.
     private static let inFlight = 48
+    /// Looked up, not in the packs, not asked yet (the requests were full): not looked up again each frame.
+    private var unasked: [Int: (id: String, version: String)] = [:]
+    private var retryQueued = false
 
-    private func lookup(_ index: Int, budget: inout Int, deferred: inout Bool) -> SquareStore.Slot? {
+    private func lookup(_ index: Int) -> SquareStore.Slot? {
         if let entry = known[index] { return entry }
-        guard budget > 0, let delegate else { deferred = true; return nil }
-        budget -= 1
+        if let wanted = unasked[index] { ask(index, wanted.id, wanted.version); return nil }
+        guard let delegate else { return nil }
         let item = delegate.gridItem(at: index)
         guard !item.id.isEmpty else { return nil }
         let id = item.id, version = item.pictureVersion ?? ""
@@ -344,19 +357,45 @@ final class GPUGrid {
             known[index] = slot
             return slot
         }
-        guard requests.count < Self.inFlight else { return nil }   // asked when one comes back (each arrival draws)
+        ask(index, id, version)
+        return nil
+    }
+
+    private func ask(_ index: Int, _ id: String, _ version: String) {
+        if requests.count >= Self.inFlight { dropUnanswered() }
+        guard requests.count < Self.inFlight, let delegate else {
+            unasked[index] = (id, version)
+            retrySoon()   // asked when a reply frees a place, or when the unanswered ones time out
+            return
+        }
+        unasked[index] = nil
         known[index] = .some(nil)
         let generation = generation, wipes = store.generation
-        requests[index] = delegate.gridSquare(at: index) { [weak self] image in
+        let request = delegate.gridSquare(at: index) { [weak self] image in
             self?.arrived(image, index: index, id: id, version: version, generation: generation, wipes: wipes)
         }
-        return nil
+        guard request.isPending else { return }   // declined: nothing will come, and it holds no place
+        asked[index] = CACurrentMediaTime()
+        requests[index] = request
+    }
+
+    /// One frame 5 s on, while places are full: no frames at rest otherwise (the requests' own replies redraw).
+    private func retrySoon() {
+        guard !retryQueued else { return }
+        retryQueued = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.1) { [weak self] in
+            MainActor.assumeIsolated {
+                self?.retryQueued = false
+                self?.setNeedsRender()
+            }
+        }
     }
 
     /// A picture for a square: made and written off the main thread, then copied to the GPU with the next frame.
     private func arrived(_ image: CGImage, index: Int, id: String, version: String, generation: Int, wipes: Int) {
         guard generation == self.generation else { return }
         requests[index] = nil
+        asked[index] = nil
         let store = store, box = SendableBox(image)
         Self.work.async {
             guard let slot = try? store.put(box.value, id: id, version: version, generation: wipes),
@@ -423,10 +462,12 @@ final class GPUGrid {
         }
         blit.endEncoding()
         let epoch = textureEpoch, done = ready.map { (slice: $0.slice, slot: $0.slot) }
+        for item in done { copying[item.slice, default: 0] += 1 }
         commands.addCompletedHandler { _ in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { [weak self] in
                     guard let self else { return }
+                    if epoch == textureEpoch { for item in done { copying[item.slice, default: 1] -= 1 } }
                     for item in done {
                         refreshing.remove(item.slot)
                         // the same page still in the same slice: the square is there to draw
@@ -457,7 +498,7 @@ final class GPUGrid {
         guard loading[page] == nil, resident[page] == nil, let device, let queue = uploadQueue, let texture = pages else { return }
         let free = slicePage.firstIndex { $0 == nil }
         let oldest = !evicting ? nil : slicePage.indices
-            .filter { s in sliceUse[s] < frameNumber - 2 && slicePage[s].map { resident[$0] == s } == true }
+            .filter { s in sliceUse[s] < finishedFrame && copying[s, default: 0] == 0 && slicePage[s].map { resident[$0] == s } == true }
             .min { sliceUse[$0] < sliceUse[$1] }
         guard let slice = free ?? oldest else { return }
         if let old = slicePage[slice] { resident[old] = nil; residentFilled[old] = nil; refreshed[old] = nil }
@@ -522,6 +563,8 @@ final class GPUGrid {
                         guard let index = grid.delegate?.gridIndex(of: id) else { continue }
                         grid.known[index] = nil
                         grid.requests.removeValue(forKey: index)?.cancel()
+                        grid.asked[index] = nil
+                        grid.unasked[index] = nil
                     }
                     grid.setNeedsRender()
                 }
@@ -530,6 +573,18 @@ final class GPUGrid {
     }
     private static var changedPictures: Set<String> = []
 
+    private func frameFinished(_ frame: Int) { finishedFrame = max(finishedFrame, frame) }
+
+    /// Requests unanswered for 5 s (offline, a failed download) give their place back. Their cells stay grey until
+    /// the library changes or they leave the screen and come back: never asked again in a loop.
+    private func dropUnanswered() {
+        let now = CACurrentMediaTime()
+        for (index, at) in asked where now - at > 5 {
+            requests.removeValue(forKey: index)?.cancel()
+            asked[index] = nil
+        }
+    }
+
     private func releaseTexture() {
         textureEpoch += 1
         pages = nil
@@ -537,6 +592,7 @@ final class GPUGrid {
         residentFilled.removeAll()
         refreshed.removeAll()
         loading.removeAll()
+        copying.removeAll()
         slicePage = Array(repeating: nil, count: sliceCount)
         sliceUse = Array(repeating: 0, count: sliceCount)
     }

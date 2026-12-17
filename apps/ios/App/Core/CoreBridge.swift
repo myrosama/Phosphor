@@ -48,7 +48,10 @@ enum CoreBridge {
         // grid's squares of that account (Gate 3: this path skipped the sign-out's wipe)
         do { try core.restore(session: s) } catch {
             save(nil); try? core.signOut()
-            Task { @MainActor in SquareFiller.stop(); TimelineView.wipeSquares() }
+            // the timeline (made after this) must not start as that account: its saved phone list and marks would show
+            // before the next sign-in's `me` (Gate 3)
+            UserDefaults.standard.removeObject(forKey: "timeline.user")
+            Task { @MainActor in SquareFiller.stop(); TimelineView.wipeSquares(); LocalPending.shared.clear() }
             return false
         }
         adopt(s); sessionInCore = true; warm()

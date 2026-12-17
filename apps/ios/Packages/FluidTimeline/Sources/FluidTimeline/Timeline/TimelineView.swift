@@ -733,9 +733,33 @@ extension TimelineView: GridRendererDelegate {
         store.bestImage(for: id, tier: tier)
     }
 
-    func rendererSquare(for item: MediaItem) -> CGImage? {
-        Self.squares.slot(id: item.id, version: item.pictureVersion ?? "").flatMap { Self.squares.square($0) }
+    /// Read on the main thread per new tile, the squares cost 5-column frames up to 24–45 ms on the phone (2026-12-17).
+    func rendererSquare(for item: MediaItem, handler: @escaping @MainActor (CGImage) -> Void) -> CGImage? {
+        let id = item.id, version = item.pictureVersion ?? ""
+        guard Self.squares.slot(id: id, version: version) != nil else { return nil }
+        let key = "\(id)|\(version)|\(Self.squares.generation)"
+        if let kept = Self.squareImages.object(forKey: key as NSString) { return kept }
+        let store = Self.squares
+        Self.squareQueue.async {
+            guard let square = store.square(id: id, version: version) else { return }
+            let box = SendableBox(square)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    Self.squareImages.setObject(box.value, forKey: key as NSString, cost: SquareStore.squareBytes)
+                    handler(box.value)
+                }
+            }
+        }
+        return nil
     }
+    /// One queue: a zoom into 5 columns makes ~75 tiles at once, which must not start 75 threads (Gate 3).
+    private static let squareQueue = DispatchQueue(label: "FluidTimeline.TileSquares", qos: .userInitiated)
+    /// Squares shown lately (16 KiB each): a tile coming back takes its square in the first frame.
+    private static let squareImages: NSCache<NSString, CGImage> = {
+        let cache = NSCache<NSString, CGImage>()
+        cache.totalCostLimit = 24 << 20
+        return cache
+    }()
 
     func rendererIsSelected(at index: Int) -> Bool {
         isSelecting && delegate?.timelineView(self, isItemSelectedAt: index) == true

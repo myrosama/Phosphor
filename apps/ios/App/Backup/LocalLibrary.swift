@@ -93,12 +93,15 @@ final class LocalPending {
         return (s.items.map { ($0, s.waiting.contains($0.id) ? Badge.waiting : .processing) }, s.copies)
     }
 
-    func refresh() {
+    /// `scan: false` (the launch's first call, before the network): the saved list only; the full scan follows with
+    /// the next refresh (Gate 3: two scans and two grid rebuilds at launch).
+    func refresh(scan: Bool = true) {
         task?.cancel()
         task = Task { @MainActor in
             if !restoredList, let user = timeline?.account, !user.isEmpty {
                 restoredList = true
                 let saved = await Task.detached(priority: .userInitiated) { Self.loadList(user) }.value
+                guard !Task.isCancelled else { restoredList = false; return }   // a newer refresh restores instead
                 if let saved, badges.isEmpty {
                     apply(saved, save: false)
                     // their PhotoKit objects in one fetch: tiles must not look photos up one by one until the scan is in
@@ -107,6 +110,7 @@ final class LocalPending {
                     if phoneAssets.isEmpty { phoneAssets = found.assets }
                 }
             }
+            guard scan else { return }
             try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled else { return }   // a newer refresh runs instead (never "no photos" for this)
             guard let input = snapshot() else { return apply(([], [:])) }

@@ -31,6 +31,8 @@ final class SquareStore: @unchecked Sendable {
     private var index = Index()
     /// Bumped by `wipe`: an index encoded, or a square asked for, before it must not be written after it.
     private var wipes = 0
+    /// Saves of the index, numbered: two running at once never leave the older one on disk.
+    private var flushes = 0, written = 0
     var generation: Int { lock.withLock { wipes } }
 
     init(folder: URL) {
@@ -114,8 +116,21 @@ final class SquareStore: @unchecked Sendable {
         _ = pread(fd, buffer, Self.pageBytes, 0)
     }
 
-    func square(_ slot: Slot) -> CGImage? {
-        let fd = open(lock.withLock { pageFile(slot.page) }.path, O_RDONLY)
+    /// A photo's square by its id and version: looked up and located under one lock, so a repack switching folders in
+    /// between can never hand back another photo's (Gate 3); nil when it moved meanwhile.
+    func square(id: String, version: String) -> CGImage? {
+        let found: (Slot, URL)? = lock.withLock {
+            guard let e = index.squares[id], e.v == version else { return nil }
+            return (Slot(page: e.p, index: e.i), pageFile(e.p))
+        }
+        guard let (slot, file) = found else { return nil }
+        return square(slot, in: file)
+    }
+
+    func square(_ slot: Slot) -> CGImage? { square(slot, in: lock.withLock { pageFile(slot.page) }) }
+
+    private func square(_ slot: Slot, in file: URL) -> CGImage? {
+        let fd = open(file.path, O_RDONLY)
         guard fd >= 0 else { return nil }
         defer { close(fd) }
         var data = Data(count: Self.squareBytes)
@@ -128,15 +143,21 @@ final class SquareStore: @unchecked Sendable {
 
     /// Writes the index whole and atomically. Callers debounce it (every few hundred puts, and when the app leaves).
     func flush() {
-        let (snapshot, gen) = lock.withLock { (index, wipes) }
+        let (snapshot, gen, sequence) = lock.withLock { () -> (Index, Int, Int) in
+            flushes += 1
+            return (index, wipes, flushes)
+        }
         // encoded outside the lock: 40,000 entries take a while, and the grid asks for slots every frame
         guard let data = try? JSONEncoder().encode(snapshot) else { return }
         // written outside the lock too (3 MB at 40,000 photos): only the rename, which is atomic, happens under it
         let fresh = folder.appendingPathComponent("index-\(UUID().uuidString.prefix(8)).json")
         guard (try? data.write(to: fresh)) != nil else { return }
         let moved = lock.withLock {
-            guard wipes == gen, (try? makeFolders()) != nil else { return false }   // wiped meanwhile: never the old index back
-            return rename(fresh.path, indexFile.path) == 0
+            // wiped meanwhile, or a newer save already in: never an older index back
+            guard wipes == gen, sequence > written, (try? makeFolders()) != nil else { return false }
+            guard rename(fresh.path, indexFile.path) == 0 else { return false }
+            written = sequence
+            return true
         }
         if !moved { try? FileManager.default.removeItem(at: fresh) }
     }
