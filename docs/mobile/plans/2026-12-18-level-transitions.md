@@ -6,8 +6,8 @@ photos app like the zoom out and zoom in."
 ## Measured (Simulator, `CompareWithPhotosTests.testPhotosScales` / `testOurScales` under `simctl io recordVideo`)
 
 Each switch read frame by frame (spans found by a frame-difference reader, contact sheets at 30 fps). Photos' library on
-the Simulator; ours on the sample library for All (its Years and Months pages come from the signed-in account; the
-recordings stay on the Mac and are deleted).
+the Simulator; ours on the signed-in library (the sample library has none of the cards' photos, so nothing could land;
+the recordings stayed on the Mac and were deleted after reading).
 
 | Change | Photos | Ours (before) |
 |---|---|---|
@@ -76,3 +76,38 @@ Per change:
   `testBarSwitches` folds the bar again when All opened at the newest end.
 - **Not done (step 4):** the bar's selection already slides with the switch (its matched pill runs on the same
   animation). Reduce Motion: no flight (a crossfade) — Photos not measured with it.
+
+## Gate 3 (two independent reviews of `81fa39e3..12b0ea08`), 2026-12-18 — no HIGH; fixed in the next commit
+
+- **MEDIUM (both):** leaving All opened the month (or year) before the right one east of UTC: the grid's middle date
+  had already been moved into the phone's zone and was then read in UTC. Now the photo's own date; a unit test
+  (`WallClockTests.testScaleCardMonths`) pins the months, late on the 31st included.
+- **MEDIUM (both):** a switch's late task (its `leavingScale` reset) and its flight acted on a newer switch (quick
+  A→B→A→B: a page jumped to 1.08×, two flights at once). Now a switch counter, and one flight at a time.
+- **MEDIUM:** Reduce Motion still zoomed the page in; now a crossfade (no flight, no zoom).
+- **MEDIUM:** the photo showed twice during Months → All (the tile under the flying copy); the tile is hidden until
+  the copy lands.
+- **LOW–MEDIUM:** a card's photo was taken from its frame changes, so a new cover that didn't move the card was missed;
+  now every card's photo and month are set with each library's groups (worked out off the main thread).
+- **LOWs:**
+  - durations per change as Photos measured (year → month 0.3 s, month → year 0.35 s, to/from All 0.4 s); recorded:
+    0.30, 0.33–0.35, 0.35–0.38 s;
+  - a year card's month comes up where the year card was, as Photos (it was centred);
+  - a reveal that misses falls back to the grid's own reveal;
+  - the launch's saved place no longer pulls the grid back after a jump;
+  - a `scrollTarget` that matched nothing is cleared;
+  - "Today"/"Yesterday" follow a change of time zone;
+  - comments and the tests' reasons corrected.
+- **Acceptance, stated plainly:**
+  - **Motion and duration:** met for every change (recorded again after the fixes).
+  - **"Stutter stays at 0 ms/s on the Simulator": not met.** The bar test's switches were 0–53 ms/s (mostly one dropped
+    frame) against 0–13 before; the cost is the grid's jump to the card's photo and the page's scroll to the matching
+    card on the switch's first frame. Open: measure on the phone; if it shows there, move that scroll a frame later.
+  - **Reduce Motion:** a crossfade now (Photos itself not measured with it).
+- **Behaviour changes users will see** (all as Photos does them):
+  - All from the bar moves the grid to the month that was in the middle of Months (it kept its old place);
+  - a month card opens All at its photo (it opened at the month's first photo);
+  - a year card opens its newest month with a picture (it opened its first month);
+  - "Show in Library" centres the photo even when it was on screen;
+  - the grid is hidden from VoiceOver at Years and Months (it is covered there).
+- Not measured against Photos: Years → All by the bar (it flies the year card's photo to its tile, as Months → All).
