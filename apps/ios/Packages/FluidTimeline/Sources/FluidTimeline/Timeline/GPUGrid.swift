@@ -299,6 +299,11 @@ final class GPUGrid {
         // nothing of the years or months on screen: one empty frame clears the layer, then no frames at all
         if instances.isEmpty, cleared { return }
         cleared = instances.isEmpty
+        // In step with the tiles and labels (one Core Animation commit) when only the years and months are on screen;
+        // on its own while a level of tiles is on screen too (a zoom into 5 columns), where waiting on the same commit
+        // for a drawable cost up to 26 ms a frame (293 ms/s of stutter on the phone, 2026-12-17 13:34)
+        let withTiles = f.placements.contains { $0.opacity > 0.01 && f.levels.indices.contains($0.level) && !f.levels[$0.level].isOverview }
+        if layer.presentsWithTransaction == withTiles { layer.presentsWithTransaction = !withTiles }
         let asked = CACurrentMediaTime()
         guard let commands = queue.makeCommandBuffer(), let drawable = layer.nextDrawable() else { return }
         Self.drawableWait.add(CACurrentMediaTime() - asked)
@@ -319,6 +324,11 @@ final class GPUGrid {
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4, instanceCount: instances.count)
         }
         encoder.endEncoding()
+        guard layer.presentsWithTransaction else {
+            commands.present(drawable)
+            commands.commit()
+            return
+        }
         commands.commit()
         let committed = CACurrentMediaTime()
         commands.waitUntilScheduled()
