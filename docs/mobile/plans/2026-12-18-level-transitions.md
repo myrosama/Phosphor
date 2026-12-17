@@ -111,3 +111,19 @@ Per change:
   - "Show in Library" centres the photo even when it was on screen;
   - the grid is hidden from VoiceOver at Years and Months (it is covered there).
 - Not measured against Photos: Years → All by the bar (it flies the year card's photo to its tile, as Months → All).
+
+## The operator on the phone, 2026-12-18: "moving through screens from months to years or all while scrolling has bug"
+
+- **Reproduced on the Simulator** (`CompareWithPhotosTests.testOurScrollSwitches`: a fling on each page, then a switch
+  tapped where the switcher was): from Years with 2022 in the middle, Months stayed at June 2024 and the flying photo
+  faded where it was; intermittent (2 of 5 runs).
+- **Not the cause:** the anchor (debug lines: the right card every time) and the "where the card was" position (a custom
+  `UnitPoint`; centring failed the same way). **The cause:** the review fix had the page scroll to its card in the
+  switch's own update, and the `List` sometimes dropped that scroll. Now 20 ms later (50 ms for a page not built yet):
+  3 of 3 runs land every switch on its card (debug lines name the card asked for and the card in the middle 0.6 s on).
+  Centred, as a `List` stops only at its top, middle or end (Photos puts a year's month where the year card was).
+- The phone's session (01:39): switches 0–27 ms/s, the worst Months → All 61 ms/s (one 37 ms frame); scrolls in All
+  still freeze 72 ms (and 162 ms in an earlier session): the operator's "30 fps", next.
+- **Also seen:** at 33 columns, a library shorter than the screen sits at the top with white below (Photos keeps the
+  newest at the bottom): the "white lower half", open.
+- Checked: app 39 + UI (testMosaicLevels, testZoomFlash, testBarSwitches, ViewerFeelTests) 43 passed; on the phone.
