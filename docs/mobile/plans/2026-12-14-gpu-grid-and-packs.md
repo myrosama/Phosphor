@@ -403,3 +403,23 @@ tiles.
     present), not the cells;
   - stutter at 33 columns (33 ms/s) came with frames of at most 6.6 ms: some of it lies outside the grid's drawing.
 - **On the phone next.**
+
+**2026-12-17 12:48: a CPU profile on the phone (Time Profiler + Hangs, 150 s)**
+- **The grid's own work is not the stall:**
+  - the timeline frame averages 0.4–2.6 ms;
+  - in the worst scroll windows the main thread ran only 19–24 % of the time;
+  - only 5–12 stretches ran past a frame.
+- **The 12–60 ms stalls were:**
+  - SwiftUI (14 of 33 medium ones): the bar's Years · Months · All brings in `ScalePage` and rebuilds `RootView`, with
+    spring animations and a collection view's layout;
+  - UIKit's long-press menu on every touch-down;
+  - Core Animation commits.
+- **But the app's own figures showed GPU-base frames of 13–53 ms while the main thread was not running, so it was
+  waiting.** Every frame waits for its draw to be scheduled (`presentsWithTransaction`), and all pages share one
+  tracked texture. A page copy in flight (1,024 squares) therefore held the next draws back.
+- **Fixed in `3c1ad8e8`:** pages and squares are copied on their own queue into an untracked texture, and count as there
+  only when their copy has completed (until then grey). Also the fill's index save moved off the main thread (a 0.66 s
+  freeze in the log).
+- **Still to do:**
+  - the SwiftUI cost of the bar's level switch (`ScalePage`, `RootView`);
+  - the long-press menu's work on touch-down.
