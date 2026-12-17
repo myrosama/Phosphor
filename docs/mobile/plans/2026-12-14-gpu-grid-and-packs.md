@@ -483,3 +483,18 @@ tiles.
 - **Fixed in `f421a886`:** the saved phone list is applied right after the cached index, before any network (the account
   comes from storage). The later refresh stays, so an account switch still rebuilds.
 - **Not yet explained:** the 0.95 s main-thread freeze at one launch (13:51). It was not in this trace.
+
+**The bar's Years · Months · All switch (the operator: "the month grid to the all grid switch animation lags a lot"),
+2026-12-17:**
+- **Measured:** each switch is now logged like a gesture ("Wechsel Alle → Monate …"); new UI check
+  `testBarSwitches`.
+- **Cause:** every switch removed or rebuilt the Years/Months page (a SwiftUI `List` of cards) inside its 0.25 s
+  animation. Its body worked out every photo's month again on each update.
+- **Simulator before:** 46–125 ms/s per switch.
+- **Fixed in `bca60d49`:**
+  - two pages, Years and Months, kept alive and only faded;
+  - their groups worked out once per list (a known limit, noted in the code: a swap mid-list keeping the count and
+    both ends keeps the old cards);
+  - both built 3 s after launch and scrolled to their newest end while hidden.
+- **Simulator after:** every switch 0 ms/s, the first ones too; the Months page shows the newest months at the bottom.
+- **Still different from Photos:** a fade, where Photos zooms the photos into their cards.
