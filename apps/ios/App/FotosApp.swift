@@ -119,7 +119,17 @@ final class AppModel {
     var showSettings = false
     /// Backup-Fenster (aus der Mediathek-Fußzeile)
     var showBackup = false
-    var scale: LibraryScale = .all
+    var scale: LibraryScale = .all {
+        // the log measures each switch between Years, Months and All like a gesture (its stutter, the operator 2026-12-17)
+        didSet {
+            guard scale != oldValue else { return }
+            if oldValue != .all || scale != .all { scaleSeen = true }
+            PerfLog.motionBegan("Wechsel \(oldValue.rawValue) → \(scale.rawValue)")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { PerfLog.motionEnded() }
+        }
+    }
+    /// Years or Months was shown once: their page stays alive (faded) from then on, rebuilt by no switch.
+    var scaleSeen = false
     /// The grid is away from its newest end: the bar folds into Years · Months · All, as Photos (D8).
     var libraryAway = false
     var viewer: ViewerRequest?

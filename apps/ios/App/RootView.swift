@@ -12,7 +12,17 @@ struct RootView: View {
         TabView(selection: $app.tab) {
             SwiftUI.Tab(value: Tab.library) {
                 // Years and Months over the grid, which keeps its place underneath (D8)
-                ZStack { LibraryScreen(); if app.scale != .all { ScalePage() } }.tabContent()
+                // the Years and Months page, once shown, is kept and faded: tearing it down and building it again in
+                // each switch's animation stalled the main thread 33–58 ms (phone profile 2026-12-17)
+                ZStack {
+                    LibraryScreen()
+                    if app.scaleSeen {
+                        ForEach([LibraryScale.years, .months], id: \.self) { s in
+                            ScalePage(years: s == .years).opacity(app.scale == s ? 1 : 0)
+                                .allowsHitTesting(app.scale == s).accessibilityHidden(app.scale != s)
+                        }
+                    }
+                }.tabContent()
             }
             SwiftUI.Tab(value: Tab.collections) { CollectionsScreen().tabContent() }
             SwiftUI.Tab(value: Tab.search) { SearchScreen().tabContent() }
@@ -56,6 +66,8 @@ struct RootView: View {
             OfflineSync.shared.timeline = timeline
             OfflineSync.shared.kick()
             SquareFiller.kick()
+            // the Years and Months pages built while nothing else happens, so even the first switch only fades
+            Task { try? await Task.sleep(for: .seconds(3)); app.scaleSeen = true }
             // D44 on the phone without a tap: `devicectl device process launch … -- -d44.measure YES` (a launch argument,
             // never set by a normal launch); the result goes to the performance log
             if UserDefaults.standard.bool(forKey: "d44.measure") { Task { PerfLog.mark(await ImageEngine.measurePreviews()) } }

@@ -3,6 +3,8 @@ import SwiftUI
 /// Photos' Years and Months (D8, measured 2026-12-13): a card per year or month, the newest at the bottom, from the
 /// grid's own list (cloud and phone-only photos). A year opens its months; a month opens All at it.
 struct ScalePage: View {
+    /// Years or Months: one page each, both kept alive (RootView), so a switch only fades.
+    let years: Bool
     @Environment(AppModel.self) private var app
     @Environment(TimelineStore.self) private var timeline
 
@@ -11,6 +13,21 @@ struct ScalePage: View {
         let date: Date
         let first: Asset
         var key: Asset
+    }
+
+    /// `groups`, worked out once per list: a date for each of the library's photos on every view update cost the
+    /// switches' frames (the page updates through their animation).
+    @MainActor private static var memo: [Bool: (count: Int, first: String?, last: String?, groups: [Group])] = [:]
+    @MainActor static func cached(_ cells: [GridItemRef], byYear: Bool) -> [Group] {
+        func id(_ c: GridItemRef?) -> String? { if case .asset(let a, _)? = c { a.id } else { nil } }
+        // shortcut: a change keeping the count and both ends (a photo swapped mid-list) keeps the old cards until the
+        // count changes; key on a list version if that ever shows
+        if let m = memo[byYear], m.count == cells.count, m.first == id(cells.first), m.last == id(cells.last) {
+            return m.groups
+        }
+        let g = groups(cells, byYear: byYear)
+        memo[byYear] = (cells.count, id(cells.first), id(cells.last), g)
+        return g
     }
 
     /// The grid's photos in groups, oldest first; the card shows the group's newest photo (a picture, not a video).
@@ -29,8 +46,7 @@ struct ScalePage: View {
     }
 
     var body: some View {
-        let years = app.scale == .years
-        let groups = Self.groups(timeline.gridCells, byYear: years)
+        let groups = Self.cached(timeline.gridCells, byYear: years)
         ScrollViewReader { proxy in
             List {
                 Color.clear.frame(height: 56).plainRow()
@@ -44,7 +60,10 @@ struct ScalePage: View {
             .scrollIndicators(.hidden)
             .environment(\.defaultMinListRowHeight, 0)
             .ignoresSafeArea(edges: .top)
+            // built hidden (RootView): at the newest end already, so its first showing builds no cards mid-fade
+            .onAppear { proxy.scrollTo("end", anchor: .bottom) }
             .task(id: app.scale) {
+                guard app.scale == (years ? .years : .months) else { return }   // only the page coming into view
                 try? await Task.sleep(for: .milliseconds(50))
                 // from a year: its first month; else the newest, as Photos
                 if let year = app.scrollTarget, let m = groups.first(where: { $0.id.hasPrefix(year) }) {

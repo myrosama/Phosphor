@@ -461,6 +461,23 @@ final class LibraryK8Tests: XCTestCase {
         sleep(2)
     }
 
+    /// The operator, 2026-12-17: "the month grid to the all grid switch animation lags a lot". The bar's Years · Months
+    /// · All, switched back and forth; the app's log measures each switch ("Wechsel …").
+    func testBarSwitches() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(en)"]
+        app.launch()
+        XCTAssert(app.staticTexts["Library"].waitForExistence(timeout: 30))
+        sleep(3)
+        app.swipeDown(velocity: .fast); sleep(1); app.swipeDown(velocity: .fast); sleep(2)   // away from the end: the bar folds
+        XCTAssert(app.buttons["Months"].waitForExistence(timeout: 5), "no Years · Months · All bar")
+        for level in ["Months", "All", "Months", "All", "Years", "Months", "All"] {
+            app.buttons[level].tap(); sleep(2)
+            shot("bar-\(level)")
+        }
+    }
+
     /// To the newest photos: with the bar folded (D8) the first tap only unfolds it.
     private func toNewest(_ app: XCUIApplication) {
         if !app.buttons["Collections"].exists { app.buttons["Library"].tap(); sleep(1) }
