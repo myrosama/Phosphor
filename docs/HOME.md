@@ -46,7 +46,11 @@ plain Markdown, so it reads the same on GitHub. Updated 2026-11-30.
 - [I1 identity](mobile/plans/I1-identity.md) · [I2/I3 v1 scope](mobile/plans/I2-I3-v1-scope.md) ·
   [I4 the core bridge](mobile/plans/I4-core-bridge.md) ·
   [I5 media from the core](mobile/plans/I5-media-from-core.md) ·
-  [V1 the viewer and grid](mobile/plans/V1-viewer-feel.md)
+  [V1 the viewer and grid](mobile/plans/V1-viewer-feel.md) ·
+  [K8 the app rewrite](mobile/plans/K8-app-rewrite.md) · [K8 bugs](mobile/plans/K8-bugs.md) ·
+  [K8 grid engine](mobile/plans/K8-grid-engine.md) ·
+  [P3 the GPU grid and packs](mobile/plans/2026-12-14-gpu-grid-and-packs.md) ·
+  [Live Photos as Photos plays them](mobile/plans/2026-12-17-live-photos-like-photos.md)
 
 ## Products
 
