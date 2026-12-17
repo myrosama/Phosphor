@@ -87,6 +87,7 @@ final class GPUGrid {
     /// several `nextDrawable` calls before a commit could block the main thread (Gate 3).
     private lazy var driver = DisplayLinkDriver { [weak self] _ in self?.tick() }
     private var needsRender = false
+    private var cleared = false
     private var lastRendered: CFTimeInterval = 0
     /// Off screen (another tab, a closed album): nothing drawn and no GPU memory held until the timeline draws again.
     private var offScreen = false
@@ -239,7 +240,9 @@ final class GPUGrid {
         // a first visit to the year level asks for ~2,400 squares: a few hundred looked up a frame, the screen's first
         var budget = Self.lookupsPerFrame, deferred = false
         func add(_ placement: ZoomEngine.Placement, opacity: CGFloat) {
-            guard opacity > 0.001, f.levels.indices.contains(placement.level) else { return }
+            // the years and months only: at 5, 3 and 1 columns the tiles show the squares themselves, and a GPU frame
+            // beside theirs made each frame wait for a drawable on a warm phone (17 ms, the log 2026-12-17 13:22)
+            guard opacity > 0.001, f.levels.indices.contains(placement.level), f.levels[placement.level].isOverview else { return }
             let level = f.levels[placement.level]
             let cells = GridCells.visible(placement, pitch: f.pitches[placement.level], spacing: level.spacing, scale: f.scale,
                                           viewport: f.viewport, margin: margin)
@@ -293,6 +296,9 @@ final class GPUGrid {
         }
 
         upload(copies, into: pages, device: device)
+        // nothing of the years or months on screen: one empty frame clears the layer, then no frames at all
+        if instances.isEmpty, cleared { return }
+        cleared = instances.isEmpty
         let asked = CACurrentMediaTime()
         guard let commands = queue.makeCommandBuffer(), let drawable = layer.nextDrawable() else { return }
         Self.drawableWait.add(CACurrentMediaTime() - asked)

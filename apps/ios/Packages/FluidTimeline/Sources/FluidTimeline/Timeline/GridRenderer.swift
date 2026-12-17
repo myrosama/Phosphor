@@ -8,6 +8,8 @@ protocol GridRendererDelegate: AnyObject {
     func rendererImage(for id: String, tier: Int) -> (image: CGImage, isExact: Bool)?
     func rendererLoad(at index: Int, id: String, tier: Int, handler: @escaping @MainActor (CGImage) -> Void) -> any MediaRequest
     func rendererIsSelected(at index: Int) -> Bool
+    /// The photo's square from the phone's packs: a tile shows it while its sharp picture loads.
+    func rendererSquare(for item: MediaItem) -> CGImage?
 }
 
 /// Draws one zoom level.
@@ -144,7 +146,7 @@ final class GridRenderer {
         tile.setSelected(delegate.rendererIsSelected(at: index), size: tile.layer.bounds.size, scale: displayScale)
         tile.setHeart(!level.isOverview && item.isFavorite, size: tile.layer.bounds.size, scale: displayScale)
         let existing = delegate.rendererImage(for: item.id, tier: tier)
-        tile.setImage(existing?.image)
+        tile.setImage(existing?.image ?? delegate.rendererSquare(for: item))
         if existing?.isExact != true {
             tile.request = delegate.rendererLoad(at: index, id: item.id, tier: tier) { [weak tile] image in
                 guard let tile, tile.index == index else { return }
@@ -216,12 +218,15 @@ private final class Tile {
     private var heart: CALayer?
 
     init() {
-        layer.contentsGravity = .resize   // clear until its picture comes: the GPU base shows the photo's square below
+        layer.contentsGravity = .resize
+        layer.backgroundColor = Self.grey   // until a picture: the photo's square, then its sharp picture
     }
+    private static let grey = UIColor(white: 0.5, alpha: 0.18).cgColor
 
     func setImage(_ image: CGImage?) {
         self.image = image
         layer.contents = image
+        layer.backgroundColor = image == nil ? Self.grey : nil
         guard let image, image.width > 0, image.height > 0 else { return }
         // Crop to the middle square by sampling, which is free, rather than by masking.
         let side = CGFloat(min(image.width, image.height))
@@ -380,6 +385,7 @@ private final class Tile {
         index = -1
         image = nil
         layer.contents = nil
+        layer.backgroundColor = Self.grey
     }
 
     private static func format(_ duration: TimeInterval) -> String {

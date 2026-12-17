@@ -733,6 +733,10 @@ extension TimelineView: GridRendererDelegate {
         store.bestImage(for: id, tier: tier)
     }
 
+    func rendererSquare(for item: MediaItem) -> CGImage? {
+        Self.squares.slot(id: item.id, version: item.pictureVersion ?? "").flatMap { Self.squares.square($0) }
+    }
+
     func rendererIsSelected(at index: Int) -> Bool {
         isSelecting && delegate?.timelineView(self, isItemSelectedAt: index) == true
     }
