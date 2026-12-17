@@ -37,7 +37,11 @@ struct FotosApp: App {
             .environment(app)
             .environment(timeline)
             .appTheme(app.theme)
-            .onAppear { if CoreBridge.refused { CoreBridge.refused = false; app.signOut(timeline) } }
+            .onAppear {
+                guard CoreBridge.refused else { return }
+                app.signOut(timeline)
+                UserDefaults.standard.removeObject(forKey: CoreBridge.refusedKey)   // only once wiped
+            }
             // The worker refused the session: forget it everywhere, or the next launch restores it again.
             .onReceive(NotificationCenter.default.publisher(for: .sessionExpired)) { _ in
                 if app.loggedIn { app.signOut(timeline) }
@@ -86,7 +90,7 @@ struct ViewerRequest: Identifiable {
 
 @MainActor @Observable
 final class AppModel {
-    var loggedIn = CoreBridge.restore() || ImmichClient.shared.isLoggedIn
+    var loggedIn = (CoreBridge.restore() || ImmichClient.shared.isLoggedIn) && !CoreBridge.refused   // restore first: it sets it
     /// Abmelden (Konto-Menü, oder „Server nicht erreichbar“ in der Mediathek → anderen Server wählen)
     func signOut(_ timeline: TimelineStore) {
         CoreBridge.signOut(); ImmichClient.shared.logout(); timeline.clearCache(); LocalCopy.reset()

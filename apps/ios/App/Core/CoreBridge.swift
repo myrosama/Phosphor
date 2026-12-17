@@ -48,7 +48,7 @@ enum CoreBridge {
         // app's own copies of that account go with the full sign-out once its screens exist (`refused`, FotosApp)
         do { try core.restore(session: s) } catch {
             save(nil); try? core.signOut()
-            refused = true
+            UserDefaults.standard.set(true, forKey: refusedKey)
             return false
         }
         adopt(s); sessionInCore = true; warm()
@@ -94,8 +94,10 @@ enum CoreBridge {
     /// The core holds the session (signed in or restored through it), so its media server can serve.
     nonisolated(unsafe) private static var sessionInCore = false
     /// The launch's session was refused: FotosApp signs out fully (timeline cache, previews, squares, phone list) before
-    /// anything shows (Gate 3: a partial wipe here left that account's caches on the phone). Set once, at launch.
-    nonisolated(unsafe) static var refused = false
+    /// anything shows (Gate 3: a partial wipe here left that account's caches on the phone). Kept on disk until that
+    /// sign-out is done, so a launch killed before it still wipes on the next (fail closed); signed out meanwhile.
+    static let refusedKey = "session.refused"
+    static var refused: Bool { UserDefaults.standard.bool(forKey: refusedKey) }
 
     // MARK: The library index (K2, I6)
 
