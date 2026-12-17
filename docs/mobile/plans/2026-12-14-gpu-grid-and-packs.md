@@ -520,3 +520,19 @@ tiles.
   - only leftover temporary files older than the opening go, so a write in progress is never removed;
   - test `measuring_happens_apart_from_opening_and_spares_new_temporary_files`;
   - 325 core tests, 40 app checks.
+
+**On the phone, 16:29 (`e7934793`, "Haupt max" = the main thread's longest busy stretch per gesture):**
+- **The operator: "the app overall looks good for now".**
+- **Most scrolls:** 0–11 ms/s, the main thread at most 5–14 ms busy at a stretch.
+- **Every stutter left comes with a long busy stretch (21–56 ms): main-thread work, not the GPU:**
+  - 5 columns: the timeline frame took up to 24–45 ms while new tiles were made (each new tile reads its square from
+    disk on the main thread, `rendererSquare` → `SquareStore.square`): 41 and 119 ms/s;
+  - the bar's switches: 21–27 ms of SwiftUI work each (Months → All 66 ms/s, All → Years 40).
+- **Next, in order:**
+  1. the tile squares read off the main thread (or kept in memory);
+  2. the bar switch's SwiftUI work;
+  3. the zoom's white lower half at the newest end;
+  4. the bar's transitions as zooms (as Photos);
+  5. the unexplained 425 ms launch freeze at one launch.
+- **Gate 3** on `3eafae15..e7934793` started 2026-12-17.
+- **The app's signing ends 2026-12-21 12:47 UTC:** rebuild and install before then.
