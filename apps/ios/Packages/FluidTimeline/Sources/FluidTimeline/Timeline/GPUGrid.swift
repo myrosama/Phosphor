@@ -88,6 +88,9 @@ final class GPUGrid {
     private var offScreen = false
     private var flushQueued = false
 
+    /// Main-thread time of the GPU frames since the last call (the log's "GPU").
+    static var cost = FrameCost()
+
     /// Cells drawn without their square since the last call (the log's "leer").
     private(set) static var emptyCells = 0
     static func takeEmptyCells() -> Int { defer { emptyCells = 0 }; return emptyCells }
@@ -211,6 +214,8 @@ final class GPUGrid {
         }
         if pages == nil { pages = makeTexture(device) }
         guard let pages else { return }
+        let started = CACurrentMediaTime()
+        defer { Self.cost.add(CACurrentMediaTime() - started) }
         frameNumber += 1
         lastRendered = CACurrentMediaTime()
 

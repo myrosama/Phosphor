@@ -50,6 +50,15 @@ public final class TimelineView: UIView {
     public static var motion: ((String?) -> Void)?
     /// Cells drawn without their square since the last call: 0 once the phone's packs hold the library (the log's "leer").
     public static func takeEmptyCells() -> Int { GPUGrid.takeEmptyCells() }
+    /// The main thread's time per frame since the last call: the whole timeline frame, and the GPU base's part of it
+    /// (the log's "Bild … · GPU …"), so a stutter on the phone says where it came from without a profiler.
+    public static func takeFrameCosts() -> String {
+        defer { frameCost = FrameCost(); GPUGrid.cost = FrameCost() }
+        let gpu = GPUGrid.cost
+        return String(format: "Takt %d× Ø %.1f max %.1f ms · GPU %d× Ø %.1f max %.1f ms", frameCost.count,
+                      frameCost.average * 1000, frameCost.longest * 1000, gpu.count, gpu.average * 1000, gpu.longest * 1000)
+    }
+    private static var frameCost = FrameCost()
     /// Sign-out or another account: every square goes, from disk and from GPU memory.
     public static func wipeSquares() { GPUGrid.wipe(squares) }
     /// A photo's picture changed (an edit, here or elsewhere): its square is made again.
@@ -347,6 +356,8 @@ public final class TimelineView: UIView {
     // MARK: - Drawing
 
     private func refresh() {
+        let started = CACurrentMediaTime()
+        defer { Self.frameCost.add(CACurrentMediaTime() - started) }
         accessibilityCache = nil   // the tiles moved: their elements are made again when next asked
         guard !engine.levels.isEmpty else { return }
         engine.contentOffsetY = scrollView.contentOffset.y

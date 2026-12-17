@@ -43,7 +43,8 @@ final class SquareStore: @unchecked Sendable {
         }
         // leftovers of a repack that did not finish, and pages written after the index was last saved: never referenced
         let current = index.dir ?? "pages", count = pageCount
-        for name in (try? fm.contentsOfDirectory(atPath: folder.path)) ?? [] where name.hasPrefix("pages") && name != current {
+        for name in (try? fm.contentsOfDirectory(atPath: folder.path)) ?? []
+        where (name.hasPrefix("pages") && name != current) || name.hasPrefix("index-") {   // an index saved but not renamed
             try? fm.removeItem(at: folder.appendingPathComponent(name))
         }
         for name in (try? fm.contentsOfDirectory(atPath: pages.path)) ?? [] where (Int32(name) ?? -1) >= count {
@@ -130,10 +131,14 @@ final class SquareStore: @unchecked Sendable {
         let (snapshot, gen) = lock.withLock { (index, wipes) }
         // encoded outside the lock: 40,000 entries take a while, and the grid asks for slots every frame
         guard let data = try? JSONEncoder().encode(snapshot) else { return }
-        lock.withLock {
-            guard wipes == gen, (try? makeFolders()) != nil else { return }   // wiped meanwhile: never the old index back
-            try? data.write(to: indexFile, options: .atomic)
+        // written outside the lock too (3 MB at 40,000 photos): only the rename, which is atomic, happens under it
+        let fresh = folder.appendingPathComponent("index-\(UUID().uuidString.prefix(8)).json")
+        guard (try? data.write(to: fresh)) != nil else { return }
+        let moved = lock.withLock {
+            guard wipes == gen, (try? makeFolders()) != nil else { return false }   // wiped meanwhile: never the old index back
+            return rename(fresh.path, indexFile.path) == 0
         }
+        if !moved { try? FileManager.default.removeItem(at: fresh) }
     }
 
     /// Everything gone, on disk and in memory (sign-out, another account).

@@ -83,13 +83,14 @@ enum PerfLog {
     @MainActor private static let meter = HitchMeter()
     /// Scrollen/Zoomen beginnt (`what` erscheint im Protokoll).
     @MainActor static func motionBegan(_ what: String) {
-        if activity.isEmpty { _ = TimelineView.takeEmptyCells() }   // count this gesture's empty cells only
+        if activity.isEmpty { _ = TimelineView.takeEmptyCells(); _ = TimelineView.takeFrameCosts() }   // this gesture's only
         activity = what
         meter.begin(what)
     }
     @MainActor static func motionEnded() {
         // "leer": cells the GPU drew without their square (grey); 0 once the phone's packs hold the library
-        if let r = meter.end() { line(r + " · leer \(TimelineView.takeEmptyCells())") }
+        // "Takt": the timeline's main-thread time per frame (tiles, labels and the GPU base), "GPU": the GPU base's part
+        if let r = meter.end() { line(r + " · leer \(TimelineView.takeEmptyCells()) · \(TimelineView.takeFrameCosts())") }
         activity = ""
     }
 }
