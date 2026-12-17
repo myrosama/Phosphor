@@ -423,3 +423,13 @@ tiles.
 - **Still to do:**
   - the SwiftUI cost of the bar's level switch (`ScalePage`, `RootView`);
   - the long-press menu's work on touch-down.
+
+**On the phone, 13:15 (`3c1ad8e8`, the phone hot: "backup holds: tooWarm"):**
+- **Years:** 0–5 ms/s, except the first scroll after launch (23, pages still loading).
+- **Months:** 0–9 ms/s.
+- **All (5 columns):** 8–35 ms/s.
+- **The GPU base's longest frame is 18 ms (was 53).**
+- **Two freezes (0.96 and 0.38 s) were in the viewer, after a video's audio session started** (the known video-open
+  freeze, not the grid).
+- **Where 5 columns still waits:** the base draws ~70 cells there, so its 17 ms frames are waits. `74bbebea` logs
+  which: "Drawable max" (a drawable from the system) and "Planung max" (the GPU scheduling the frame).
