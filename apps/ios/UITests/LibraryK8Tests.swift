@@ -461,6 +461,59 @@ final class LibraryK8Tests: XCTestCase {
         sleep(2)
     }
 
+    /// The operator, 2026-12-17: a 16:9 Live Photo played its motion 4:3, the photo showing above and below. A driver for
+    /// a look, not a check: back through the newest photos to the first four Live Photos, shots while each plays its
+    /// motion on arrival (read the shots: the motion must fill the photo's frame).
+    func testLivePhotoFill() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(en)"]
+        app.launch()
+        XCTAssert(app.staticTexts["Library"].waitForExistence(timeout: 30))
+        sleep(3)
+        go(to: 5, app)
+        toNewest(app)
+        let bar = min(app.buttons["Library"].frame.minY, app.buttons["Collections"].frame.minY) - 8
+        let tiles = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'Photo,'"))
+        XCTAssert(tiles.firstMatch.waitForExistence(timeout: 10))
+        let f = try XCTUnwrap(tiles.allElementsBoundByIndex.map { $0.frame }.filter { !$0.isEmpty && $0.minY < bar }
+            .max { ($0.minY, $0.minX) < ($1.minY, $1.minX) })
+        app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: f.midX, dy: (f.minY + min(f.maxY, bar)) / 2)).tap()
+        // back through the newest photos to the first Live Photos; each plays its motion briefly on arrival
+        var found = 0
+        for _ in 0..<30 where found < 4 {
+            app.swipeRight()
+            usleep(300_000)
+            guard app.buttons["Live Photo"].exists else { continue }
+            for i in 0..<3 { usleep(250_000); shot("live-\(found)-\(i)") }
+            found += 1
+        }
+        XCTAssertGreaterThan(found, 0, "no Live Photo among the newest 30")
+    }
+
+    /// The operator, 2026-12-17: "the all level lags, around 30 fps, on the local photos; 120 fps on our cloud pics".
+    /// A driver for the phone's log (`Scrollen … Ruckler`), not a check: 5 and 3 columns at the newest end, where the
+    /// phone's own photos are, dragged at a finger's pace and flung.
+    func testScrollAllNewest() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(en)"]
+        app.launch()
+        XCTAssert(app.staticTexts["Library"].waitForExistence(timeout: 30))
+        sleep(3)
+        // a finger's pace (dragged, then held still: no fling) and flings, at 5 and at 3 columns
+        let top = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3))
+        let bottom = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.75))
+        for columns in [5, 3] {
+            go(to: columns, app)
+            toNewest(app)
+            sleep(2)
+            for _ in 0..<8 { top.press(forDuration: 0.05, thenDragTo: bottom, withVelocity: 500, thenHoldForDuration: 0.3) }
+            for _ in 0..<4 { app.swipeDown(velocity: .fast); sleep(1) }
+            for _ in 0..<4 { app.swipeUp(velocity: .fast); sleep(1) }
+        }
+    }
+
     /// The operator, 2026-12-17: "the month grid to the all grid switch animation lags a lot". The bar's Years · Months
     /// · All, switched back and forth; the app's log measures each switch ("Wechsel …").
     func testBarSwitches() throws {
@@ -497,10 +550,11 @@ final class LibraryK8Tests: XCTestCase {
     private func go(to want: Int, _ app: XCUIApplication) {
         for _ in 0..<5 {
             let now = columns(app)
-            guard now != want, now != 0 else { return }
+            guard now != want, now != 0 else { break }
             app.buttons["View Options"].tap(); sleep(1)
             app.buttons[now > want ? "Zoom In" : "Zoom Out"].firstMatch.tap(); sleep(2)
         }
+        XCTAssertEqual(columns(app), want, "not at \(want) columns")
     }
 
     private func shot(_ name: String) {

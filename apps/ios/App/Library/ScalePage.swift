@@ -48,12 +48,15 @@ struct ScalePage: View {
             .environment(\.defaultMinListRowHeight, 0)
             .ignoresSafeArea(edges: .top)
             .task(id: timeline.version) {
-                let cells = timeline.gridCells, years = years
-                groups = await Task.detached(priority: .utility) { Self.groups(cells, byYear: years) }.value
+                let cells = timeline.gridCells, years = years, first = groups.isEmpty
+                let made = await Task.detached(priority: .utility) { Self.groups(cells, byYear: years) }.value
+                guard !Task.isCancelled else { return }   // a newer library's run follows
+                groups = made
                 // built hidden (RootView): at the newest end already, so its first showing builds no cards mid-fade
-                // (after the list has its new rows: at once, the jump found none and the first switch built them, 75 ms/s)
+                // (after the list has its new rows: at once, the jump found none and the first switch built them, 75 ms/s);
+                // a page shown before its first groups opens at the newest end too, as Photos does
                 try? await Task.sleep(for: .milliseconds(50))
-                if app.scale != (years ? .years : .months) { proxy.scrollTo("end", anchor: .bottom) }
+                if first || app.scale != (years ? .years : .months) { proxy.scrollTo("end", anchor: .bottom) }
             }
             .task(id: app.scale) {
                 guard app.scale == (years ? .years : .months) else { return }   // only the page coming into view

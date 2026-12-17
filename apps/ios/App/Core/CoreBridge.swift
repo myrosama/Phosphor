@@ -44,14 +44,11 @@ enum CoreBridge {
         // and the core signs out so the master key it kept goes too (K4 Gate 3). Not in the guard above: before the
         // first unlock nothing may be wiped.
         guard UserDefaults.standard.bool(forKey: installKey) else { save(nil); try? core.signOut(); return false }
-        // a session the core refuses is dropped, and with it whatever the core kept for it (the library index) and the
-        // grid's squares of that account (Gate 3: this path skipped the sign-out's wipe)
+        // a session the core refuses is dropped, and with it whatever the core kept for it (the library index); the
+        // app's own copies of that account go with the full sign-out once its screens exist (`refused`, FotosApp)
         do { try core.restore(session: s) } catch {
             save(nil); try? core.signOut()
-            // the timeline (made after this) must not start as that account: its saved phone list and marks would show
-            // before the next sign-in's `me` (Gate 3)
-            UserDefaults.standard.removeObject(forKey: "timeline.user")
-            Task { @MainActor in SquareFiller.stop(); TimelineView.wipeSquares(); LocalPending.shared.clear() }
+            refused = true
             return false
         }
         adopt(s); sessionInCore = true; warm()
@@ -96,6 +93,9 @@ enum CoreBridge {
     private static let refreshing = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
     /// The core holds the session (signed in or restored through it), so its media server can serve.
     nonisolated(unsafe) private static var sessionInCore = false
+    /// The launch's session was refused: FotosApp signs out fully (timeline cache, previews, squares, phone list) before
+    /// anything shows (Gate 3: a partial wipe here left that account's caches on the phone). Set once, at launch.
+    nonisolated(unsafe) static var refused = false
 
     // MARK: The library index (K2, I6)
 

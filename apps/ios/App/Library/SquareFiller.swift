@@ -18,8 +18,12 @@ enum SquareFiller {
     nonisolated private static let halt = Atomic<Bool>(false)
     nonisolated private static let expired = Atomic<Bool>(false)
 
+    /// Wi-Fi came back: the cloud-only squares the fill skipped off Wi-Fi, now or after the run going on.
+    static func wifiReturned() {
+        if task != nil { again = true } else { kick() }
+    }
+
     static func kick(night: Bool = false) {
-        if task != nil, !night { again = true }
         guard task == nil, !OfflineSync.deviceStrained, !(night && expired.load(ordering: .relaxed)) else { return }
         halt.store(false, ordering: .relaxed)
         task = Task {
@@ -33,11 +37,11 @@ enum SquareFiller {
             })
             if n > 0 { PerfLog.mark(String(format: "packs: %d squares filled in %.0f s", n, Date().timeIntervalSince(start))) }
             task = nil
-            if again, !night { again = false; kick() }
+            if again, !night, !halt.load(ordering: .relaxed) { again = false; kick() }
         }
     }
 
-    static func stop() { halt.store(true, ordering: .relaxed) }
+    static func stop() { halt.store(true, ordering: .relaxed); again = false }
 
     /// The night task begins: its chain may run.
     static func armNight() { expired.store(false, ordering: .relaxed) }

@@ -150,8 +150,8 @@ final class GridRenderer {
         // a stand-in smaller than a square (a blur) gives way to the photo's square
         let good = existing.flatMap { $0.isExact || min($0.image.width, $0.image.height) >= SquareStore.side ? $0.image : nil }
         tile.setImage(good ?? delegate.rendererSquare(for: item) { [weak tile] square in
-            // only while the tile still shows this photo with no picture: a sharp one that came first stays
-            guard let tile, tile.index == index, tile.image == nil else { return }
+            // only while the tile still shows this photo with no picture or a blur: a sharp one that came first stays
+            guard let tile, tile.index == index, tile.image.map({ min($0.width, $0.height) < SquareStore.side }) ?? true else { return }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             tile.setImage(square)

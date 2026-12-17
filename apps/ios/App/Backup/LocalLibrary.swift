@@ -107,7 +107,7 @@ final class LocalPending {
                     // their PhotoKit objects in one fetch: tiles must not look photos up one by one until the scan is in
                     let ids = saved.items.map { String($0.0.id.dropFirst(Self.prefix.count)) } + saved.copies.values
                     let found = await Task.detached(priority: .userInitiated) { Self.lookUp(ids) }.value
-                    if phoneAssets.isEmpty { phoneAssets = found.assets }
+                    if !Task.isCancelled, phoneAssets.isEmpty { phoneAssets = found.assets }   // a sign-out's `clear` meanwhile
                 }
             }
             guard scan else { return }

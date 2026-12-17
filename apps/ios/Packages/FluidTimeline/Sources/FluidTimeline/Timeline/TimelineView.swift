@@ -63,7 +63,10 @@ public final class TimelineView: UIView {
     }
     private static var frameCost = FrameCost()
     /// Sign-out or another account: every square goes, from disk and from GPU memory.
-    public static func wipeSquares() { GPUGrid.wipe(squares) }
+    public static func wipeSquares() {
+        GPUGrid.wipe(squares)
+        squareImages.removeAllObjects()   // the tiles' squares in memory: not the next account's to hold
+    }
     /// A photo's picture changed (an edit, here or elsewhere): its square is made again.
     public static func pictureChanged(_ id: String) { GPUGrid.pictureChanged(id) }
     /// The library's own grid: the phone's packs are filled and tidied from it, never from an album, a search or

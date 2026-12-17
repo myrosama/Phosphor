@@ -37,6 +37,7 @@ struct FotosApp: App {
             .environment(app)
             .environment(timeline)
             .appTheme(app.theme)
+            .onAppear { if CoreBridge.refused { CoreBridge.refused = false; app.signOut(timeline) } }
             // The worker refused the session: forget it everywhere, or the next launch restores it again.
             .onReceive(NotificationCenter.default.publisher(for: .sessionExpired)) { _ in
                 if app.loggedIn { app.signOut(timeline) }
