@@ -433,3 +433,15 @@ tiles.
   freeze, not the grid).
 - **Where 5 columns still waits:** the base draws ~70 cells there, so its 17 ms frames are waits. `74bbebea` logs
   which: "Drawable max" (a drawable from the system) and "Planung max" (the GPU scheduling the frame).
+
+**On the phone, 13:22 (`74bbebea`, the phone warm again):**
+- **The waits at 5 columns are for a drawable:** "Drawable max" 16.7–17.6 ms. The GPU scheduling wait is gone ("Planung"
+  ≤ 0.7 ms after the copy fix).
+- **Why:** at the tile levels each frame committed both the tiles and a GPU frame presented with them. On a warm phone
+  the system freed drawables too slowly.
+- **Fixed in the next commit:**
+  - at 5, 3 and 1 columns the tiles show the photo's square from the packs while their sharp picture loads (grey when
+    there is none yet);
+  - the GPU base draws only the years and months levels and the zooms into them;
+  - with neither on screen it clears once, then draws no frames.
+- **Checked:** Simulator 41 checks pass; 5 columns screenshot correct.
