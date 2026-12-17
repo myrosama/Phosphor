@@ -563,3 +563,51 @@ tiles.
   - the tests' cleanup works off the main thread.
 - **Checked:** core 325 tests, package 49, app 39 unit + testMosaicLevels, testZoomFlash, testBarSwitches,
   testStutter40k. The bar's switches all 0 ms/s on the Simulator (the first ones too, main thread ≤ 10 ms).
+
+## On the phone and Gate 3 again, 2026-12-17 night (`19a587e6`, `1b890d04`, `9aa29157`)
+
+- **First year visit, 110 ms in one frame** (phone log 19:09, `Haupt max 110 ms`): the lookup rework had dropped the
+  per-frame limit, so ~2,400 photos were looked up in one frame. `19a587e6` put back 300 a frame; Gate 3 below
+  replaced that with **3 ms of looking up a frame** (300 × ~46 µs was still ~14 ms).
+- **The operator: "the All level lags, ~30 fps, on the local photos; 120 fps on our cloud pics."** On the phone,
+  `testScrollAllNewest` (5 columns, newest end, then 25 flings back) logged **0 ms/s, longest frame 8 ms, main thread
+  ≤ 12 ms** in every scroll line (19:14, 19:24), both among phone photos and cloud ones. So whatever the operator sees
+  is not on our main thread. Not explained yet; the next step is the operator's own scroll in the log (a render-server
+  hitch shows as 0 ms/s there).
+  - **Do not record "Animation Hitches" with `--all-processes` on this phone:** its raw kernel trace reached 4.7 GB in
+    the Mac's temp folder in a few minutes and filled the disk (ENOSPC for both reviewers). The leftover was deleted.
+- **The operator: a 16:9 Live Photo played its motion at 4:3, the still showing above and below.** Cause: an iPhone's
+  16:9 (or square) photo is a 4:3 original with a crop edit; the viewer showed the edited still but played
+  `.pairedVideo`, the original clip, fitted. Fix (`1b890d04`): the edited clip (`.fullSizePairedVideo`) when there is
+  one (cached under a name with the edit's date), and the motion fills its photo's frame (`.resizeAspectFill`,
+  clipped), as Photos does; videos keep `.resizeAspect`. On the Simulator four cloud Live Photos (all 4:3) filled their
+  frames. **Open:** the photo the operator opened on the Simulator came from the cloud at 1536×2048 (4:3), so the cloud
+  shows the uncropped original of a cropped photo. The backup sends originals and an edit as its own version on top;
+  whether that version went up for this photo (backup held "tooWarm") is not checked.
+- **Gate 3 on `689085c9..19a587e6` + the Live Photo change (two independent reviews):**
+  - **HIGH:** a cell waiting for a request place kept the photo id read when it was first looked up. If the library
+    shifted before a place freed (a sync during a pinch or a bar switch, when `libraryChanged` waits), the square
+    request went to whatever photo was at that index now, and its picture was written into the packs under the old id,
+    for good. **Fixed:** waiting cells are not remembered at all; when a place is free they are looked up afresh
+    (photo, version, packs, then the request), in the same call.
+  - **MEDIUM:** cells whose request was declined, unanswered for 5 s or not written stayed grey for the session.
+    **Fixed:** they are forgotten once they leave the screen, and looked up again (the packs first) when they come back.
+  - **MEDIUM:** 300 lookups a frame was still ~14 ms. **Fixed:** 3 ms a frame.
+  - **MEDIUM:** the fill's rerun undid a `stop()` (a sign-out started a new run) and could swallow the night fill.
+    **Fixed:** the rerun is only for Wi-Fi coming back (`wifiReturned`), `stop()` clears it, and a halted run never reruns.
+  - **MEDIUM (privacy):** a session refused at launch wiped less than a sign-out (timeline cache, previews, image
+    caches, private-photo lists stayed). **Fixed:** the refusal sets `CoreBridge.refused`; the app runs the full
+    `signOut` as its first screen appears.
+  - **LOWs fixed:**
+    - Years/Months write no cancelled result and open at the newest end when shown before their first groups;
+    - a square replaces a blur that came first;
+    - the tiles' squares in memory go at sign-out;
+    - the phone list's PhotoKit objects are not written after a cancel;
+    - waiting cells cost nothing per frame (the places are checked once, unanswered ones dropped once a frame);
+    - comments: memory-warning slices, a shadowed name;
+    - `go(to:)` asserts its level; the two new UI tests say they are drivers for the log and the shots, not checks.
+  - **LOW left (older than this work):** a page refused a slice only because its frames are still on the GPU asks
+    for no later frame (grey until the next movement, mostly after a memory warning). A retry from `frameFinished`
+    could loop at rest when the screen needs more pages than slices; left for now.
+- **Checked:** package 49, app 39 unit and testMosaicLevels, testZoomFlash, testBarSwitches, testStutter40k (43);
+  bar switches 0–13 ms/s on the Simulator. Installed on the operator's phone; signing ends 2026-12-21 12:47 UTC.
