@@ -50,7 +50,8 @@ plain Markdown, so it reads the same on GitHub. Updated 2026-11-30.
   [K8 the app rewrite](mobile/plans/K8-app-rewrite.md) · [K8 bugs](mobile/plans/K8-bugs.md) ·
   [K8 grid engine](mobile/plans/K8-grid-engine.md) ·
   [P3 the GPU grid and packs](mobile/plans/2026-12-14-gpu-grid-and-packs.md) ·
-  [Live Photos as Photos plays them](mobile/plans/2026-12-17-live-photos-like-photos.md)
+  [Live Photos as Photos plays them](mobile/plans/2026-12-17-live-photos-like-photos.md) ·
+  [Years · Months · All transitions](mobile/plans/2026-12-18-level-transitions.md)
 
 ## Products
 
