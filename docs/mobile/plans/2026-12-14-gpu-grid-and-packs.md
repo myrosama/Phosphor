@@ -391,3 +391,15 @@ tiles.
   - `presentsWithTransaction` needs `waitUntilScheduled` on the main thread each frame;
   - the 5 and 3 column tiles (CALayers, sharp pictures decoded per tile) during bar zooms (Simulator: 81–110 ms/s).
 
+
+**2026-12-17 12:40 (`f487c30b`), the app measures itself:**
+- **Why:** the phone profile failed again (the recorder timed out waiting for the phone).
+- **The new numbers:** every gesture's log line now ends with "Takt n× Ø a max b ms · GPU n× Ø c max d ms". That is
+  the main-thread time per frame of the whole timeline frame, and the GPU base's part of it.
+- **One fix from reading:** the index is now written outside the store's lock (only the atomic rename is under it).
+- **Simulator, `testMosaicLevels`:**
+  - the timeline frame costs Ø 1.4–7.3 ms, at most 38.7 ms, nearly all of it the GPU base's;
+  - at 5 and 3 columns (~100 cells) it is still Ø 7 ms, so the cost is the frame's hand-off (drawable, scheduling,
+    present), not the cells;
+  - stutter at 33 columns (33 ms/s) came with frames of at most 6.6 ms: some of it lies outside the grid's drawing.
+- **On the phone next.**
