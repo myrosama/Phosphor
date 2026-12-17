@@ -53,10 +53,13 @@ public final class TimelineView: UIView {
     /// The main thread's time per frame since the last call: the whole timeline frame, and the GPU base's part of it
     /// (the log's "Bild … · GPU …"), so a stutter on the phone says where it came from without a profiler.
     public static func takeFrameCosts() -> String {
-        defer { frameCost = FrameCost(); GPUGrid.cost = FrameCost() }
+        defer {
+            frameCost = FrameCost(); GPUGrid.cost = FrameCost(); GPUGrid.drawableWait = FrameCost(); GPUGrid.scheduleWait = FrameCost()
+        }
         let gpu = GPUGrid.cost
-        return String(format: "Takt %d× Ø %.1f max %.1f ms · GPU %d× Ø %.1f max %.1f ms", frameCost.count,
-                      frameCost.average * 1000, frameCost.longest * 1000, gpu.count, gpu.average * 1000, gpu.longest * 1000)
+        return String(format: "Takt %d× Ø %.1f max %.1f ms · GPU %d× Ø %.1f max %.1f ms (Drawable max %.1f, Planung max %.1f)",
+                      frameCost.count, frameCost.average * 1000, frameCost.longest * 1000, gpu.count, gpu.average * 1000,
+                      gpu.longest * 1000, GPUGrid.drawableWait.longest * 1000, GPUGrid.scheduleWait.longest * 1000)
     }
     private static var frameCost = FrameCost()
     /// Sign-out or another account: every square goes, from disk and from GPU memory.

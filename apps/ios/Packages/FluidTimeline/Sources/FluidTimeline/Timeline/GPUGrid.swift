@@ -94,6 +94,8 @@ final class GPUGrid {
 
     /// Main-thread time of the GPU frames since the last call (the log's "GPU").
     static var cost = FrameCost()
+    /// Of that, the waits: for a drawable from the system, and for the GPU to schedule the frame.
+    static var drawableWait = FrameCost(), scheduleWait = FrameCost()
 
     /// Cells drawn without their square since the last call (the log's "leer").
     private(set) static var emptyCells = 0
@@ -291,7 +293,9 @@ final class GPUGrid {
         }
 
         upload(copies, into: pages, device: device)
+        let asked = CACurrentMediaTime()
         guard let commands = queue.makeCommandBuffer(), let drawable = layer.nextDrawable() else { return }
+        Self.drawableWait.add(CACurrentMediaTime() - asked)
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = drawable.texture
         pass.colorAttachments[0].loadAction = .clear
@@ -310,7 +314,9 @@ final class GPUGrid {
         }
         encoder.endEncoding()
         commands.commit()
+        let committed = CACurrentMediaTime()
         commands.waitUntilScheduled()
+        Self.scheduleWait.add(CACurrentMediaTime() - committed)
         drawable.present()
     }
 
