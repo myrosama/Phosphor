@@ -138,6 +138,9 @@ final class AppModel {
     }
     /// Years or Months was shown once: their page stays alive (faded) from then on, rebuilt by no switch.
     var scaleSeen = false
+    /// The level being left, during its switch: its page fades out at its size (only the one coming in grows into
+    /// place, as Photos).
+    var leavingScale: LibraryScale?
     /// The grid is away from its newest end: the bar folds into Years · Months · All, as Photos (D8).
     var libraryAway = false
     var viewer: ViewerRequest?

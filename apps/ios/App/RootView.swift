@@ -15,10 +15,17 @@ struct RootView: View {
                 // the Years and Months page, once shown, is kept and faded: tearing it down and building it again in
                 // each switch's animation stalled the main thread 33–58 ms (phone profile 2026-12-17)
                 ZStack {
-                    LibraryScreen()
+                    LibraryScreen().accessibilityHidden(app.scale != .all)
+                    // over the grid while neither side of a switch is All: it showed through Months ⇄ Years' crossfade.
+                    // A plain fill fades, not the grid (its hundreds of tiles faded as a group cost frames)
+                    Color.appBackground.ignoresSafeArea()
+                        .opacity(app.scale == .all || app.leavingScale == .all ? 0 : 1)
+                        .allowsHitTesting(false)
                     if app.scaleSeen {
                         ForEach([LibraryScale.years, .months], id: \.self) { s in
                             ScalePage(years: s == .years).opacity(app.scale == s ? 1 : 0)
+                                // in from slightly larger, as Photos zooms out; the page leaving fades at its size
+                                .scaleEffect(app.scale == s || app.leavingScale == s ? 1 : 1.08)
                                 .allowsHitTesting(app.scale == s).accessibilityHidden(app.scale != s)
                         }
                     }
@@ -251,7 +258,7 @@ struct ScaleSwitcher: View {
                 Button {
                     // wie Apple: „Alle“ erneut antippen springt zum Neuesten ganz unten
                     if s == .all && app.scale == .all { NotificationCenter.default.post(name: .scrollToNewest, object: nil) }
-                    withAnimation(.snappy(duration: 0.25)) { app.scale = s }
+                    app.switchLevel(to: s)
                     if s != .all { Insights.feature(s == .years ? "years" : "months") }
                 } label: {
                     Text(L(s.rawValue))

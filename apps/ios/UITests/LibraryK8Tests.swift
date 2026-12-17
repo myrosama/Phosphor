@@ -526,6 +526,8 @@ final class LibraryK8Tests: XCTestCase {
         app.swipeDown(velocity: .fast); sleep(1); app.swipeDown(velocity: .fast); sleep(2)   // away from the end: the bar folds
         XCTAssert(app.buttons["Months"].waitForExistence(timeout: 5), "no Years · Months · All bar")
         for level in ["Months", "All", "Months", "All", "Years", "Months", "All"] {
+            // All opens at the month that was in the middle (Photos): at the newest end the bar is the tabs again
+            if !app.buttons[level].isHittable { app.swipeDown(velocity: .fast); sleep(2) }
             app.buttons[level].tap(); sleep(2)
             shot("bar-\(level)")
         }
@@ -548,6 +550,8 @@ final class LibraryK8Tests: XCTestCase {
 
     /// To a level through the "…" menu, steered by the columns on screen (never a blind tap: on the grid it zooms).
     private func go(to want: Int, _ app: XCUIApplication) {
+        // a run before may have left Years or Months (the app keeps the level): the grid's buttons are All's
+        if !app.buttons["View Options"].exists, app.buttons["All"].exists { app.buttons["All"].tap(); sleep(2) }
         for _ in 0..<5 {
             let now = columns(app)
             guard now != want, now != 0 else { break }

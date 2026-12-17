@@ -73,6 +73,32 @@ struct FluidGrid: UIViewControllerRepresentable {
 /// The grid and the viewer it opens. The viewer is presented over everything (the tab bar too) without UIKit's own
 /// animation: it flies out of its tile and back into it by itself.
 final class PhotoGridController: UIViewController {
+    /// The library's own grid (not an album's or search's): the level switch's flights land on its tiles.
+    static weak var main: PhotoGridController?
+
+    /// A photo's tile on screen, in window coordinates; nil when it isn't laid out there.
+    func tileFrame(of id: String) -> CGRect? {
+        guard let i = timelineView.library?.index(of: id), let frame = timelineView.frameForItem(at: i),
+              let window = timelineView.window else { return nil }
+        let r = timelineView.convert(frame, to: nil)
+        return r.intersects(window.bounds) ? r : nil
+    }
+
+    /// Puts a photo in the middle of the grid now and returns its tile (a level switch's flight lands there at once).
+    func revealNow(_ id: String) -> CGRect? {
+        guard let i = timelineView.library?.index(of: id) else { return nil }
+        timelineView.revealItem(at: i, centered: true)
+        return tileFrame(of: id)
+    }
+
+    /// The date of the photo in the middle of the grid (between the bars).
+    var middleDate: Date? {
+        let safe = timelineView.bounds.inset(by: timelineView.contentInsets)
+        guard let lib = timelineView.library, let i = timelineView.item(nearest: CGPoint(x: safe.midX, y: safe.midY)),
+              (0..<lib.count).contains(i) else { return nil }
+        return lib.item(at: i).creationDate
+    }
+
     private let timelineView = FluidTimeline.TimelineView()
     let library: CoreMediaLibrary
     private let header: LibraryHeaderView?
@@ -105,7 +131,7 @@ final class PhotoGridController: UIViewController {
         view.addSubview(timelineView)
         if let header { setUp(header) }
         library.onMarksChanged = { [weak self] in self?.timelineView.reloadItems($0) }
-        if header != nil { restorePlace() }
+        if header != nil { restorePlace(); Self.main = self }
         // the stutter check (UI tests, `-DCSampleLibrary 40000`): a made-up library of that many photos
         #if DEBUG
         let sample = min(UserDefaults.standard.integer(forKey: "DCSampleLibrary"), 100_000)
@@ -257,7 +283,7 @@ final class PhotoGridController: UIViewController {
         withObservationTracking {
             guard let id = app.revealID, let i = library.index(of: id) else { return }
             app.revealID = nil
-            timelineView.revealItem(at: i)
+            timelineView.revealItem(at: i, centered: true)   // in the middle, as Photos opens a month at its photo
         } onChange: { [weak self] in
             Task { @MainActor in self?.followReveal() }
         }

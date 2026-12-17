@@ -576,6 +576,8 @@ public final class TimelineView: UIView {
 
     /// Where an item is drawn, in this view's coordinates. Nil if its row is hidden.
     public func frameForItem(at index: Int) -> CGRect? { engine.frame(ofItemAt: index) }
+    /// The item at (or nearest) a point of this view.
+    public func item(nearest point: CGPoint) -> Int? { engine.nearestItem(to: point) }
 
     /// The picture on hand for an item, whatever its resolution.
     public func thumbnail(forItemAt index: Int) -> CGImage? {
@@ -644,11 +646,11 @@ public final class TimelineView: UIView {
 
     public var isAtEnd: Bool { scrollView.contentOffset.y >= engine.maximumOffsetY - 1 }
 
-    /// Scrolls an item into the clear, without animation, if any of it is covered.
-    public func revealItem(at index: Int) {
+    /// Scrolls an item into the clear, without animation, if any of it is covered; `centered`: into the middle anyway.
+    public func revealItem(at index: Int, centered: Bool = false) {
         guard engine.phase == .resting, (0..<engine.itemCount).contains(index) else { return }
         let safe = bounds.inset(by: contentInsets)
-        if let frame = frameForItem(at: index), frame.minY >= safe.minY - 1, frame.maxY <= safe.maxY + 1 { return }
+        if !centered, let frame = frameForItem(at: index), frame.minY >= safe.minY - 1, frame.maxY <= safe.maxY + 1 { return }
         let y = engine.restingRowY(of: index) + engine.restingPitch / 2 - safe.midY
         engine.contentOffsetY = MotionMath.clamp(y, engine.minimumOffsetY...engine.maximumOffsetY)
         syncScrollView()

@@ -90,7 +90,8 @@ final class CompareWithPhotosTests: XCTestCase {
 
     /// Years · Months · All, side by side with Photos (the operator, 2026-12-17: "animation differences on months and
     /// years with the original apple photos app like the zoom out and zoom in"). The screen is recorded outside the test;
-    /// `SCALE-STEP` lines give each step's wall-clock time. Ours on the sample library (nothing private recorded).
+    /// `SCALE-STEP` lines give each step's wall-clock time. Ours on the signed-in library, so a card's photo has a tile
+    /// to land on (the recordings stay on the Mac and are deleted after reading).
     func testPhotosScales() throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
         scaleWalk(XCUIApplication(bundleIdentifier: "com.apple.mobileslideshow"))
@@ -99,7 +100,7 @@ final class CompareWithPhotosTests: XCTestCase {
     func testOurScales() throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
         let app = XCUIApplication()
-        app.launchArguments = ["-AppleLanguages", "(en)", "-DCSampleLibrary", "2000", "-DCDumpAnimations", "YES"]
+        app.launchArguments = ["-AppleLanguages", "(en)"]
         scaleWalk(app)
     }
 
@@ -114,6 +115,7 @@ final class CompareWithPhotosTests: XCTestCase {
         app.swipeDown(velocity: .slow); sleep(3)   // the bar folds into Years · Months · All
         let middle = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45))
         for level in ["Months", "Years", "Months", "All", "Years"] {
+            if !app.buttons[level].isHittable { app.swipeDown(velocity: .slow); sleep(2) }   // the bar folded again
             guard app.buttons[level].exists else { print("SCALE-STEP no \(level) button"); continue }
             step("to \(level)"); app.buttons[level].tap(); sleep(3)
         }
