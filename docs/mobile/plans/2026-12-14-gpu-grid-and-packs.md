@@ -597,7 +597,9 @@ tiles.
     **Fixed:** the rerun is only for Wi-Fi coming back (`wifiReturned`), `stop()` clears it, and a halted run never reruns.
   - **MEDIUM (privacy):** a session refused at launch wiped less than a sign-out (timeline cache, previews, image
     caches, private-photo lists stayed). **Fixed:** the refusal sets `CoreBridge.refused`; the app runs the full
-    `signOut` as its first screen appears.
+    `signOut` as its first screen appears. An automated security check on that commit (MEDIUM) found the flag lived
+    in memory only, with the saved session already gone: a launch killed before the sign-out never wiped. Fixed: the
+    flag is kept in UserDefaults until the sign-out has run, and the app counts as signed out while it is set.
   - **LOWs fixed:**
     - Years/Months write no cancelled result and open at the newest end when shown before their first groups;
     - a square replaces a blur that came first;
