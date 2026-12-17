@@ -121,6 +121,12 @@ public final class ViewerController: UIViewController {
     /// The Live Photo whose hint played on arriving at it: never again until another photo was shown (Photos plays
     /// nothing on a bounce at the end of the library).
     private var hintedID: String?
+    private static let relativeDay: DateFormatter = {
+        let f = DateFormatter()
+        f.dateStyle = .medium
+        f.doesRelativeDateFormatting = true
+        return f
+    }()
     /// Sound on or off for every video this visit, as in Photos.
     private var muted = false
 
@@ -800,7 +806,9 @@ public final class ViewerController: UIViewController {
         if let date = item.creationDate {
             let calendar = Calendar.current
             let isRecent = calendar.dateComponents([.day], from: date, to: Date()).day ?? 100 < 6
-            titleLabel.text = isRecent ? date.formatted(.dateTime.weekday(.wide)) : date.formatted(.dateTime.month(.wide).day().year())
+            // "Today" and "Yesterday" as Photos titles them (seen side by side, 2026-12-17), in the phone's language
+            titleLabel.text = calendar.isDateInToday(date) || calendar.isDateInYesterday(date) ? Self.relativeDay.string(from: date)
+                : isRecent ? date.formatted(.dateTime.weekday(.wide)) : date.formatted(.dateTime.month(.wide).day().year())
             subtitleLabel.text = date.formatted(date: .omitted, time: .shortened)
         } else {
             titleLabel.text = item.isVideo ? localized("Video") : localized("Photo")
