@@ -3,9 +3,14 @@ import Foundation
 import Testing
 @testable import FluidTimeline
 
-@Suite struct SquareStoreTests {
+@Suite final class SquareStoreTests {
+    private var made: [URL] = []
+    deinit { made.forEach { try? FileManager.default.removeItem(at: $0) } }   // one instance per test: its folders go
+
     private func folder() -> URL {
-        FileManager.default.temporaryDirectory.appendingPathComponent("squares-\(UUID().uuidString)", isDirectory: true)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("squares-\(UUID().uuidString)", isDirectory: true)
+        made.append(dir)
+        return dir
     }
 
     /// A solid picture in the store's own colour space, so its pixels come back unchanged.

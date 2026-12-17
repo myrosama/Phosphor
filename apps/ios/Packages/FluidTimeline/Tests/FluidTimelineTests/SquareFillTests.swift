@@ -3,9 +3,14 @@ import Foundation
 import Testing
 @testable import FluidTimeline
 
-@MainActor @Suite struct SquareFillTests {
+@MainActor @Suite final class SquareFillTests {
+    private var made: [URL] = []
+    deinit { MainActor.assumeIsolated { made.forEach { try? FileManager.default.removeItem(at: $0) } } }
+
     private func store() -> SquareStore {
-        SquareStore(folder: FileManager.default.temporaryDirectory.appendingPathComponent("fill-\(UUID().uuidString)"))
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("fill-\(UUID().uuidString)")
+        made.append(dir)
+        return SquareStore(folder: dir)
     }
 
     private let picture: CGImage = {
