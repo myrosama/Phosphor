@@ -246,6 +246,9 @@ final class GPUGrid {
         var screenPages: [Int32] = [], marginPages: [Int32] = []
         var empty = 0
         let margin = f.viewport.height * 0.25
+        // a first visit to the year level looks ~2,400 photos up; on the phone that is PhotoKit work per photo (110 ms in
+        // one frame, 2026-12-17 19:09): a few hundred a frame, the screen's first, until all are known (then no frames)
+        var budget = Self.lookupsPerFrame
         // a first visit to the year level asks for ~2,400 squares: a few hundred looked up a frame, the screen's first
         func add(_ placement: ZoomEngine.Placement, opacity: CGFloat) {
             // the years and months only: at 5, 3 and 1 columns the tiles show the squares themselves, and a GPU frame
@@ -259,7 +262,7 @@ final class GPUGrid {
                 wanted.insert(cell.index)
                 var slice = UInt32(0xFFFF), uv = SIMD2<Float>(0, 0)
                 let onScreen = pass == 0
-                if let slot = lookup(cell.index) {
+                if let slot = lookup(cell.index, budget: &budget) {
                     if let s = resident[slot.page] {
                         if onScreen { sliceUse[s] = frameNumber }   // margin pages never hold a slice the screen needs
                         if inTexture(slot) {
@@ -294,6 +297,7 @@ final class GPUGrid {
             add(shifted(fade), opacity: fade.placement.opacity * (1 - (now - fade.start) / fade.duration))
         }
         Self.emptyCells += empty
+        if budget <= 0 { needsRender = true }   // more to look up: the next frame goes on (cells waiting for a place don't count)
         for page in screenPages { load(page, evicting: true) }
         for page in marginPages { load(page, evicting: false) }
         if fades.isEmpty, !needsRender { driver.stop() } else if !driver.isRunning { driver.start() }
@@ -342,14 +346,16 @@ final class GPUGrid {
     /// Squares asked of the library at once: thousands of replies in a few seconds held the main thread on the phone
     /// (151 ms/s of stutter on a first visit to the year level, 2026-12-17). Cells beyond it wait in `unasked`.
     private static let inFlight = 48
+    private static let lookupsPerFrame = 300
     /// Looked up, not in the packs, not asked yet (the requests were full): not looked up again each frame.
     private var unasked: [Int: (id: String, version: String)] = [:]
     private var retryQueued = false
 
-    private func lookup(_ index: Int) -> SquareStore.Slot? {
+    private func lookup(_ index: Int, budget: inout Int) -> SquareStore.Slot? {
         if let entry = known[index] { return entry }
         if let wanted = unasked[index] { ask(index, wanted.id, wanted.version); return nil }
-        guard let delegate else { return nil }
+        guard budget > 0, let delegate else { return nil }
+        budget -= 1
         let item = delegate.gridItem(at: index)
         guard !item.id.isEmpty else { return nil }
         let id = item.id, version = item.pictureVersion ?? ""
