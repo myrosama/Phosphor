@@ -53,3 +53,26 @@ Per change:
 - Each change, recorded, shows the same motion as Photos (anchor, direction, radius) within ±0.05 s of its duration.
 - No frame at rest after a switch (the flight layer is removed), the bar switch's stutter stays at 0 ms/s on the
   Simulator, and nothing of the flight shows when Reduce Motion is on: a plain crossfade then, as Photos (to measure).
+
+## Built and checked on the Simulator, 2026-12-18 (steps 1–3)
+
+- **Months/Years → All** (bar or a month card): the card's photo flies from the card to its tile (radius 28 → 0,
+  0.40 s ease in-out); the grid puts that photo in the middle first (`PhotoGridController.revealNow`), so the flight
+  starts at once (the first try waited ~0.2 s for an observation hop). Recorded: the card shrinks into its tile from
+  the first frames, as Photos. At the newest end the bar turns back into the tabs (D8), as it should.
+- **All → Months/Years:** the page comes in from 1.08× and fades in, 0.40 s; the page leaving fades at its size
+  (`leavingScale`). Months opens at the month of the grid's middle photo, centred.
+- **Months → Years / Years → Months** (bar or a year card): the middle (or tapped) card's photo flies to its year's
+  card, or to its year's newest month's card, crossfading onto that card's photo over the last 45 %; the page scrolls
+  that card to the middle at once (a built page no longer waits 50 ms). Recorded: the morph starts within ~0.1 s and
+  ends at 0.38 s (Photos 0.33–0.35 s).
+- **The grid behind Months ⇄ Years:** it showed through the crossfade. First fix (fading the grid itself) cost a frame
+  or two per switch: the grid's tiles faded as a group. Now a plain fill between the grid and the pages fades instead.
+- **Durations:** every switch 0.35–0.42 s (Photos 0.28–0.40 s); before, 0.15–0.18 s.
+- **Cost:** the bar test's switches 0–53 ms/s on the Simulator (mostly one dropped frame, main thread ≤ 16 ms), before
+  0–13 ms/s: the grid's jump to the card's photo and the page's scroll to the matching card, both on the switch's
+  first frame. To measure on the phone.
+- **Tests:** `go(to:)` goes to All first (the grid is hidden from VoiceOver at Years and Months now, as it is covered);
+  `testBarSwitches` folds the bar again when All opened at the newest end.
+- **Not done (step 4):** the bar's selection already slides with the switch (its matched pill runs on the same
+  animation). Reduce Motion: no flight (a crossfade) — Photos not measured with it.
