@@ -81,6 +81,26 @@ final class WallClockTests: XCTestCase {
         XCTAssertEqual(c.day, 7)
         XCTAssertEqual(c.hour, 21)
     }
+
+    /// Years ⇄ Months (Gate 3, 2026-12-18): a card's month is its photo's own date read as the groups read it (UTC,
+    /// `Calendar.wall`), in any zone the phone is in; a year card turns into its newest month with a picture.
+    @MainActor func testScaleCardMonths() {
+        func asset(_ id: String, _ iso: String, image: Bool = true) -> Asset {
+            Asset(id: id, isImage: image, isFavorite: false, date: ISO8601DateFormatter().date(from: iso)!, ratio: 1,
+                  durationMs: image ? nil : 3000, livePhotoVideoId: nil, city: nil, country: nil)
+        }
+        let assets = [asset("a", "2021-01-31T23:30:00Z"), asset("b", "2021-02-10T10:00:00Z"),
+                      asset("c", "2021-03-05T10:00:00Z", image: false)]
+        let cells: [GridItemRef] = assets.map { .asset($0, bucket: "x") }
+        let months = ScalePage.groups(cells, byYear: false)
+        XCTAssertEqual(months.map(\.id), ["2021-01", "2021-02", "2021-03"])
+        XCTAssertEqual(ScaleCards.month(of: assets[0].date), "2021-01")   // late on the 31st stays January
+        XCTAssertEqual(months.map(\.keyMonth), months.map(\.id))
+        let years = ScalePage.groups(cells, byYear: true)
+        XCTAssertEqual(years.map(\.id), ["2021"])
+        XCTAssertEqual(years[0].key.id, "b")             // the newest picture, not the newer video
+        XCTAssertEqual(years[0].keyMonth, "2021-02")
+    }
 }
 
 /// What the grid and the viewer ask for (K8 plan, Gate 1): thumbnails up to 480 px, previews above, originals only

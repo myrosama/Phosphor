@@ -550,7 +550,7 @@ final class LibraryK8Tests: XCTestCase {
 
     /// To a level through the "…" menu, steered by the columns on screen (never a blind tap: on the grid it zooms).
     private func go(to want: Int, _ app: XCUIApplication) {
-        // a run before may have left Years or Months (the app keeps the level): the grid's buttons are All's
+        // a step before may have left Years or Months showing: the grid's buttons are All's (hidden there)
         if !app.buttons["View Options"].exists, app.buttons["All"].exists { app.buttons["All"].tap(); sleep(2) }
         for _ in 0..<5 {
             let now = columns(app)

@@ -141,6 +141,10 @@ final class AppModel {
     /// The level being left, during its switch: its page fades out at its size (only the one coming in grows into
     /// place, as Photos).
     var leavingScale: LibraryScale?
+    /// Each level switch: a switch's late tasks leave a newer one alone.
+    @ObservationIgnored var levelSwitch = 0
+    /// Where `scrollTarget`'s card comes up: where the card it came from was (Years ⇄ Months), else the middle.
+    @ObservationIgnored var scrollAnchor: UnitPoint = .center
     /// The grid is away from its newest end: the bar folds into Years · Months · All, as Photos (D8).
     var libraryAway = false
     var viewer: ViewerRequest?

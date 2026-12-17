@@ -5,13 +5,15 @@ struct RootView: View {
     @Environment(AppModel.self) private var app
     @Environment(TimelineStore.self) private var timeline
     @Environment(\.scenePhase) private var phase
+    /// No zoom between the levels then, a crossfade (the flights check it too).
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         @Bindable var app = app
         // K8: the tabs keep their state in a TabView; its bar is hidden for ours (tabs left, search apart on the right)
         TabView(selection: $app.tab) {
             SwiftUI.Tab(value: Tab.library) {
-                // Years and Months over the grid, which keeps its place underneath (D8)
+                // Years and Months over the grid underneath (D8); a switch to All moves it to the card's photo (Photos)
                 // the Years and Months page, once shown, is kept and faded: tearing it down and building it again in
                 // each switch's animation stalled the main thread 33–58 ms (phone profile 2026-12-17)
                 ZStack {
@@ -25,7 +27,7 @@ struct RootView: View {
                         ForEach([LibraryScale.years, .months], id: \.self) { s in
                             ScalePage(years: s == .years).opacity(app.scale == s ? 1 : 0)
                                 // in from slightly larger, as Photos zooms out; the page leaving fades at its size
-                                .scaleEffect(app.scale == s || app.leavingScale == s ? 1 : 1.08)
+                                .scaleEffect(reduceMotion || app.scale == s || app.leavingScale == s ? 1 : 1.08)
                                 .allowsHitTesting(app.scale == s).accessibilityHidden(app.scale != s)
                         }
                     }

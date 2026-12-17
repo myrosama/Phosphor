@@ -87,16 +87,22 @@ final class PhotoGridController: UIViewController {
     /// Puts a photo in the middle of the grid now and returns its tile (a level switch's flight lands there at once).
     func revealNow(_ id: String) -> CGRect? {
         guard let i = timelineView.library?.index(of: id) else { return nil }
+        restoreID = nil   // a launch's saved place never pulls the grid back from this jump
         timelineView.revealItem(at: i, centered: true)
         return tileFrame(of: id)
     }
 
-    /// The date of the photo in the middle of the grid (between the bars).
+    /// A photo's tile hidden while its picture flies onto it (nil: none hidden).
+    func hideTile(_ id: String?) {
+        timelineView.setHiddenItem(id.flatMap { timelineView.library?.index(of: $0) })
+    }
+
+    /// The own date (`Asset.date`) of the photo in the middle of the grid, between the bars: not the item's
+    /// `creationDate`, already moved into the phone's zone (Gate 3: east of UTC, Months opened a month early).
     var middleDate: Date? {
         let safe = timelineView.bounds.inset(by: timelineView.contentInsets)
-        guard let lib = timelineView.library, let i = timelineView.item(nearest: CGPoint(x: safe.midX, y: safe.midY)),
-              (0..<lib.count).contains(i) else { return nil }
-        return lib.item(at: i).creationDate
+        guard let i = timelineView.item(nearest: CGPoint(x: safe.midX, y: safe.midY)) else { return nil }
+        return library.asset(at: i)?.date
     }
 
     private let timelineView = FluidTimeline.TimelineView()

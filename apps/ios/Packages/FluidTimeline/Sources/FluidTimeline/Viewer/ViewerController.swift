@@ -125,6 +125,8 @@ public final class ViewerController: UIViewController {
         let f = DateFormatter()
         f.dateStyle = .medium
         f.doesRelativeDateFormatting = true
+        f.timeZone = .autoupdatingCurrent   // as `isDateInToday`, after a trip across zones too
+        f.locale = .autoupdatingCurrent
         return f
     }()
     /// Sound on or off for every video this visit, as in Photos.
