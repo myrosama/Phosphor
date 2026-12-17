@@ -250,10 +250,17 @@ impl Core {
             .map_err(|e| CoreError::Internal(format!("cannot start the core's runtime: {e}")))?;
         let handle = runtime.handle().clone();
         let http = crate::http::client()?;
-        let media = Arc::new(DiskCache::open(
+        let media = Arc::new(DiskCache::open_unmeasured(
             config.cache_dir.join("media"),
             MEDIA_CACHE,
         )?);
+        // the cache folder is read off the caller's thread: the app opens the core on its main thread
+        {
+            let media = media.clone();
+            let _ = std::thread::Builder::new()
+                .name("dc-core-cache".to_owned())
+                .spawn(move || media.measure());
+        }
         log::info!("core {} started", crate::version());
         let insights = Arc::new(crate::insights::Insights::open(config.data_dir.clone()));
         Ok(Self {

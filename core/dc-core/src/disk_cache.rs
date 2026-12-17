@@ -21,6 +21,8 @@ pub(crate) struct DiskCache {
     capacity: u64,
     state: Mutex<State>,
     next_tmp: AtomicU64,
+    /// When opened: temporary files older than this are a crash's leftovers.
+    opened: SystemTime,
 }
 
 struct State {
@@ -32,10 +34,21 @@ struct State {
 }
 
 impl DiskCache {
+    /// Opens and measures at once (the tests' way; the core measures in the background).
+    #[cfg(test)]
     pub(crate) fn open(dir: PathBuf, capacity: u64) -> Result<Self, CoreError> {
+        let cache = Self::open_unmeasured(dir, capacity)?;
+        cache.measure();
+        Ok(cache)
+    }
+
+    /// Opens without reading the folder; `measure` (off the caller's thread) does that. The app opens the core on its
+    /// main thread, where reading a large cache froze the launch up to a second (phone, 2026-12-17). Until measured,
+    /// nothing is evicted.
+    pub(crate) fn open_unmeasured(dir: PathBuf, capacity: u64) -> Result<Self, CoreError> {
         std::fs::create_dir_all(&dir)
             .map_err(|e| CoreError::Internal(format!("cannot create the media cache: {e}")))?;
-        let cache = Self {
+        Ok(Self {
             dir,
             capacity,
             state: Mutex::new(State {
@@ -44,14 +57,22 @@ impl DiskCache {
                 removed: std::collections::HashSet::new(),
             }),
             next_tmp: AtomicU64::new(0),
-        };
-        // Leftovers of a crash mid-write, then the size of what is there.
-        for (path, ..) in cache.entries(true) {
-            let _ = std::fs::remove_file(path);
+            opened: SystemTime::now(),
+        })
+    }
+
+    /// Leftovers of a crash mid-write go (only those from before opening: a write begun since may be running), then
+    /// the size of what is there is counted. Writes made meanwhile were counted already and may be counted again
+    /// here, so the larger figure stands.
+    pub(crate) fn measure(&self) {
+        for (path, modified, _) in self.entries(true) {
+            if modified < self.opened {
+                let _ = std::fs::remove_file(path);
+            }
         }
-        let used = cache.entries(false).iter().map(|(_, _, len)| len).sum();
-        cache.lock().used = used;
-        Ok(cache)
+        let used: u64 = self.entries(false).iter().map(|(_, _, len)| len).sum();
+        let mut state = self.lock();
+        state.used = state.used.max(used);
     }
 
     /// Taken before a read; handed back to `put` with what the read gave.
@@ -178,6 +199,28 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The app opens the core on its main thread: reading a big cache folder there froze the launch (phone, 2026-12-17).
+    #[test]
+    fn measuring_happens_apart_from_opening_and_spares_new_temporary_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("kept"), vec![0u8; 100]).unwrap();
+        std::fs::write(dir.path().join("0.tmp"), b"a crash's leftover").unwrap();
+        let cache = DiskCache::open_unmeasured(dir.path().to_path_buf(), 1 << 20).unwrap();
+        assert_eq!(cache.lock().used, 0, "opening reads nothing");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(dir.path().join("1.tmp"), b"a write in progress").unwrap();
+        cache.measure();
+        assert_eq!(cache.lock().used, 100);
+        assert!(
+            !dir.path().join("0.tmp").exists(),
+            "an earlier run's leftover goes"
+        );
+        assert!(
+            dir.path().join("1.tmp").exists(),
+            "a write begun since opening is left alone"
+        );
+    }
 
     #[test]
     fn a_removed_picture_is_never_written_back() {
