@@ -498,3 +498,11 @@ tiles.
   - both built 3 s after launch and scrolled to their newest end while hidden.
 - **Simulator after:** every switch 0 ms/s, the first ones too; the Months page shows the newest months at the bottom.
 - **Still different from Photos:** a fade, where Photos zooms the photos into their cards.
+
+**On the phone, 14:27 (`bca60d49`, hot again from 187 s: "tooWarm"):**
+- **The bar's switches:** All → Months 0 ms/s, Years → Months 13; the others 59–72 (Simulator: all 0).
+- **Three freezes of 0.8–1.1 s on the year level with no gesture:** at 28 s, 188 s and 190 s, the second just after
+  "backup holds: tooWarm".
+- **These freezes are blocked time, not work:** in the 12:48 profile the log's 0.35 s freeze had no main-thread run
+  longer than 58 ms. A Time Profiler only samples a thread that is running.
+- **Next:** a System Trace on the phone (thread states and what they wait on) while the operator uses the app.
