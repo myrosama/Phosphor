@@ -474,3 +474,12 @@ tiles.
      Photos zooms between them (the photos move into their cards).
 - **Next, in that order:** the launch (profile it on the phone), the zoom's newest end, the bar's transitions as
   zooms.
+
+**The launch, profiled on the phone (2026-12-17 14:00, Time Profiler + Hangs, launched by the recorder):**
+- **The main thread** was busy 159 ms in the first 250 ms (the core's session restore, dyld, SwiftUI), then nearly idle
+  from 0.75 to 3.75 s. The phone's photos were merged only at ~4–5.5 s (`LocalPending.refresh`).
+- **Cause:** `RootView`'s start task showed the phone's saved list only after `ImmichClient.me()` and a reload, both
+  network calls. That is the operator's "cloud ones first, then the local photos".
+- **Fixed in `f421a886`:** the saved phone list is applied right after the cached index, before any network (the account
+  comes from storage). The later refresh stays, so an account switch still rebuilds.
+- **Not yet explained:** the 0.95 s main-thread freeze at one launch (13:51). It was not in this trace.
