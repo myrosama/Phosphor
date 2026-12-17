@@ -13,6 +13,9 @@ struct FotosApp: App {
         BackupEngine.shared.watchDevice()   // D54: power, heat, battery and network can make the backup wait
         BackgroundUploader.shared.reconnect()   // Ergebnisse von Übertragungen aus früheren Sitzungen abholen
         PerfLog.start()
+        #if DEBUG
+        if UserDefaults.standard.bool(forKey: "DCDumpAnimations") { AnimationProbe.start() }
+        #endif
         TimelineView.log = { PerfLog.mark($0) }   // slow mosaic blocks (the year level)
         TimelineView.motion = { what in
             if let what { PerfLog.motionBegan(what); OfflineSync.shared.userBusy(true) }

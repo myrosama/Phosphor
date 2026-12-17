@@ -155,3 +155,28 @@ private final class HitchMeter: NSObject {
                       longest * 1000, busiest * 1000, rate >= 10 ? " · RUCKELT" : "")
     }
 }
+
+#if DEBUG
+/// UI tests (`-DCDumpAnimations YES`): which layers keep animating, every 3 s, into the log. XCUITest waited 30 s for
+/// the app to idle whenever the Months page was hidden (2026-12-18), with nothing moving on screen.
+@MainActor enum AnimationProbe {
+    static func start() {
+        Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { _ in MainActor.assumeIsolated { dump() } }
+    }
+
+    private static func dump() {
+        var found: [String] = []
+        func walk(_ layer: CALayer, _ path: String) {
+            let name = layer.delegate.map { String(describing: type(of: $0)) } ?? String(describing: type(of: layer))
+            if let keys = layer.animationKeys(), !keys.isEmpty {
+                found.append("\(path)/\(name) [\(keys.joined(separator: ","))] hidden \(layer.isHidden) opacity \(layer.opacity)")
+            }
+            for sub in layer.sublayers ?? [] { walk(sub, String(name.prefix(24))) }
+        }
+        for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
+            for window in scene.windows { walk(window.layer, "w") }
+        }
+        PerfLog.mark("animating: " + (found.isEmpty ? "none" : "\(found.count): " + found.prefix(6).joined(separator: " | ")))
+    }
+}
+#endif

@@ -88,6 +88,40 @@ final class CompareWithPhotosTests: XCTestCase {
         foldWalk(app)
     }
 
+    /// Years · Months · All, side by side with Photos (the operator, 2026-12-17: "animation differences on months and
+    /// years with the original apple photos app like the zoom out and zoom in"). The screen is recorded outside the test;
+    /// `SCALE-STEP` lines give each step's wall-clock time. Ours on the sample library (nothing private recorded).
+    func testPhotosScales() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        scaleWalk(XCUIApplication(bundleIdentifier: "com.apple.mobileslideshow"))
+    }
+
+    func testOurScales() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(en)", "-DCSampleLibrary", "2000", "-DCDumpAnimations", "YES"]
+        scaleWalk(app)
+    }
+
+    private func scaleWalk(_ app: XCUIApplication) {
+        func step(_ name: String) { print(String(format: "SCALE-STEP %.3f %@", Date().timeIntervalSince1970, name)) }
+        app.launch()
+        sleep(4)
+        if app.buttons["Back"].exists { app.buttons["Back"].tap(); sleep(2) }
+        if !app.buttons["Collections"].exists { app.buttons["Library"].tap(); sleep(1) }
+        app.buttons["Library"].tap(); sleep(2)
+        app.buttons["Library"].tap(); sleep(3)     // the newest end
+        app.swipeDown(velocity: .slow); sleep(3)   // the bar folds into Years · Months · All
+        let middle = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45))
+        for level in ["Months", "Years", "Months", "All", "Years"] {
+            guard app.buttons[level].exists else { print("SCALE-STEP no \(level) button"); continue }
+            step("to \(level)"); app.buttons[level].tap(); sleep(3)
+        }
+        step("year card"); middle.tap(); sleep(3)
+        step("month card"); middle.tap(); sleep(3)
+        step("end")
+    }
+
     private func foldWalk(_ app: XCUIApplication) {
         app.launch()
         sleep(4)
