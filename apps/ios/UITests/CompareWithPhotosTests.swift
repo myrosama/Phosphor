@@ -104,6 +104,46 @@ final class CompareWithPhotosTests: XCTestCase {
         scaleWalk(app)
     }
 
+    /// The operator, 2026-12-18: "moving through screens from months to years or all while scrolling has bug". Switches
+    /// right after a fling, on each page; recorded outside the test.
+    func testOurScrollSwitches() throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["DC_TEST_K8"] != nil, "only for the K8 check")
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(en)"]
+        func step(_ name: String) { print(String(format: "SCALE-STEP %.3f %@", Date().timeIntervalSince1970, name)) }
+        var spots: [String: CGPoint] = [:]   // the switcher's buttons, tapped where they were (mid-fling they slide)
+        func tap(_ level: String) {
+            guard let p = spots[level] else { return step("no \(level)") }
+            step("tap \(level)")
+            app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: p.x, dy: p.y)).tap()
+        }
+        app.launch()
+        sleep(4)
+        if app.buttons["Back"].exists { app.buttons["Back"].tap(); sleep(2) }
+        for _ in 0..<4 {   // to about 5 columns (the app keeps its zoom; at 33 there is nothing to scroll away from)
+            let tile = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'Photo,'")).firstMatch
+            guard tile.exists, tile.frame.width > 0, Int((app.frame.width / tile.frame.width).rounded()) > 5 else { break }
+            app.buttons["View Options"].tap(); sleep(1)
+            app.buttons["Zoom In"].firstMatch.tap(); sleep(2)
+        }
+        if !app.buttons["Collections"].exists { app.buttons["Library"].tap(); sleep(1) }
+        app.buttons["Library"].tap(); sleep(2)
+        app.swipeDown(velocity: .fast); sleep(1); app.swipeDown(velocity: .fast); sleep(2)   // the bar folds
+        for level in ["Years", "Months", "All"] where app.buttons[level].exists {
+            let f = app.buttons[level].frame
+            spots[level] = CGPoint(x: f.midX, y: f.midY)
+        }
+        tap("Months"); sleep(2)
+        for (fling, level) in [("down", "Years"), ("down", "Months"), ("up", "All"), ("down", "Months"), ("up", "Years"),
+                               ("down", "All"), ("down", "Years"), ("down", "All")] {
+            step("fling \(fling)")
+            if fling == "up" { app.swipeUp(velocity: .fast) } else { app.swipeDown(velocity: .fast) }
+            tap(level)
+            sleep(2)
+        }
+        step("end")
+    }
+
     private func scaleWalk(_ app: XCUIApplication) {
         func step(_ name: String) { print(String(format: "SCALE-STEP %.3f %@", Date().timeIntervalSince1970, name)) }
         app.launch()

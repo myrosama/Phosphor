@@ -66,15 +66,27 @@ struct ScalePage: View {
             }
             .task(id: app.scale) {
                 guard app.scale == (years ? .years : .months) else { return }   // only the page coming into view
-                // a page built already scrolls at once: a level switch's flight lands on the card it brings to the middle
-                if groups.isEmpty { try? await Task.sleep(for: .milliseconds(50)) }
+                // not in the switch's own update: a List may drop a scroll asked for then (the operator's "bug while
+                // scrolling", 2026-12-18: Months stayed where it was), and its rows' work stays off the switch's first
+                // frame; soon enough for the flight, which looks for the card from 50 ms on
+                try? await Task.sleep(for: .milliseconds(groups.isEmpty ? 50 : 20))
+                guard !Task.isCancelled else { return }
                 // the card a switch asked for, where it asked (`switchLevel`); else the newest, as Photos
+                #if DEBUG
+                PerfLog.mark("level page \(years ? "years" : "months"): target \(app.scrollTarget ?? "-"), found \(app.scrollTarget.flatMap { t in groups.first { $0.id.hasPrefix(t) }?.id } ?? "-") of \(groups.count)")
+                #endif
                 if let target = app.scrollTarget, let m = groups.first(where: { $0.id.hasPrefix(target) }) {
-                    proxy.scrollTo(m.id, anchor: app.scrollAnchor)
+                    proxy.scrollTo(m.id, anchor: .center)
                 } else {
                     proxy.scrollTo("end", anchor: .bottom)
                 }
                 app.scrollTarget = nil   // also when none matched: never used by a later switch
+                #if DEBUG
+                try? await Task.sleep(for: .milliseconds(600))
+                guard !Task.isCancelled else { return }
+                let screen = UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first?.bounds ?? .zero
+                PerfLog.mark("level page \(years ? "years" : "months") now: middle \(ScaleCards.middle(of: years ? "y" : "m", in: screen) ?? "-")")
+                #endif
             }
         }
         .background(Color.appBackground)
@@ -231,6 +243,9 @@ extension AppModel {
         let screen = UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first?.bounds ?? .zero
         let anchor = old == .all ? nil : card ?? ScaleCards.middle(of: old == .years ? "y" : "m", in: screen)
         let id = anchor.flatMap(ScaleCards.photo)
+        #if DEBUG
+        PerfLog.mark("level switch \(old.rawValue) → \(new.rawValue): anchor \(anchor ?? "-") frame \(anchor.flatMap(ScaleCards.frame).map { "\(Int($0.minY))…\(Int($0.maxY))" } ?? "-") month \(anchor.flatMap(ScaleCards.month) ?? "-")")
+        #endif
         let image = id.flatMap { ImageCache.shared.get("\($0)-preview") ?? ImageCache.shared.get("\($0)-thumbnail") }
         let motion = !UIAccessibility.isReduceMotionEnabled
         if new == .all, let id {
@@ -245,12 +260,11 @@ extension AppModel {
                                 duration: duration, done: { grid?.hideTile(nil) })
             }
         } else if new != .all, let anchor {
-            // a month card turns into its year's card, a year card into its newest month's, where the card was (Photos)
+            // a month card turns into its year's card, a year card into its newest month's, in the middle of the page.
+            // Photos puts it where the card was; a List scrolls only to its top, middle or end (a point between them
+            // was ignored: the page stayed where it was, the operator's "bug while scrolling", 2026-12-18)
             let target = new == .years ? String(anchor.dropFirst().prefix(4)) : ScaleCards.month(anchor)
             scrollTarget = target
-            if let from = ScaleCards.frame(anchor), screen.height > 0 {
-                scrollAnchor = UnitPoint(x: 0.5, y: min(max(from.midY / screen.height, 0.15), 0.85))
-            }
             if motion, let target, let from = ScaleCards.frame(anchor), let image {
                 let card = (new == .years ? "y" : "m") + target
                 LevelFlight.fly(image, from: from, radius: ScaleCards.radius, to: { ScaleCards.frame(card) },
@@ -261,7 +275,6 @@ extension AppModel {
         if old == .all, let date = PhotoGridController.main?.middleDate {
             let month = ScaleCards.month(of: date)
             scrollTarget = new == .years ? String(month.prefix(4)) : month
-            scrollAnchor = .center
         }
         leavingScale = old
         withAnimation(.easeInOut(duration: duration)) { scale = new }
