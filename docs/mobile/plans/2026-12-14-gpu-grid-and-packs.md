@@ -613,3 +613,21 @@ tiles.
     could loop at rest when the screen needs more pages than slices; left for now.
 - **Checked:** package 49, app 39 unit and testMosaicLevels, testZoomFlash, testBarSwitches, testStutter40k (43);
   bar switches 0–13 ms/s on the Simulator. Installed on the operator's phone; signing ends 2026-12-21 12:47 UTC.
+
+## Slower phones: a first check, 2026-12-19 (the operator: "does the app also work well on lower end phones?")
+
+- **Supported floor:** iOS 26 → iPhone 11 and SE (2nd gen): A13, 3–4 GB, 60 Hz. Nothing measured on one yet.
+- **Proxy run on the operator's phone** with Low Power Mode said to be on (`testScrollAllNewest` + `testBarSwitches`,
+  build `54527ae1`):
+  - scrolling at 5 and 3 columns: 32 scrolls, all **0 ms/s**, longest frame **8 ms** — i.e. still 120 Hz, so Low
+    Power Mode either wasn't on or didn't cap the display: this run is not a slow-phone measure;
+  - level switches: 13–53 ms/s (one or two dropped frames each);
+  - **zoom 15 → 5 columns (the View Options menu): 518 ms/s, longest frame 52 ms, main thread 53 ms** — the clear
+    weak spot, older than the GPU grid (P2's 15→5 stutter): first to optimise for slower phones;
+  - ~500 ms main-thread hangs every ~0.6 s between the tests' steps: XCUITest reading the accessibility tree (slower
+    with the 15/33-column grids' many elements), not something a person meets.
+- **Expected risks on an A13 (by reasoning, unmeasured):** the scroll freezes the operator feels in All (72–162 ms on
+  the A17) roughly doubled; the switches' first-frame work (≤ 16 ms) at a 60 Hz frame's limit; memory at 3 GB with a
+  large library; the first fill of the packs taking longer.
+- **Next:** the 15→5 zoom's main-thread cost; the scroll freezes in All; a real iPhone 11/12/SE 2 for an hour
+  (added to the free team) for a true measure.
