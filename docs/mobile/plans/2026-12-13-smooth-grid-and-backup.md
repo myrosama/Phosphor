@@ -155,5 +155,5 @@ Phosphor's look). Research first, then the operator's go, then build.
 Two forms: keep only small copies on the iPhone (with a notice, reversible), or delete photos from the iPhone once
 the backup is verified. Facts to plan with: PhotoKit cannot replace a photo's original with a smaller one (an edit
 keeps the original); deleting asks the person each time (system dialog) and goes to Recently Deleted for 30 days;
-the cloud copy must be checked byte for byte before any delete (lesson from the HomeRoll review: never trust the
+the cloud copy must be checked byte for byte before any delete (never the
 server's word alone).

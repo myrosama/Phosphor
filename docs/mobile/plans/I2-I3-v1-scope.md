@@ -20,8 +20,8 @@ on the core (ENGINE.md §9, the Later list).
   video transcoding (HLS); the server statistics call.
 - **I3:** the photo and video editor (and the edited-copy route); stacks;
   date and location edits; Spotlight; **backup sends originals only** (no
-  edited versions) and **tags nothing**; **Free Up removed** (it trusted the
-  server — I0b); the backup prompt says "Phosphor", not a server address.
+  edited versions) and **tags nothing**; **Free Up removed** (I0b's requirement:
+  no delete before the core proves a backup); the backup prompt says "Phosphor", not a server address.
 
 ## Stays
 
